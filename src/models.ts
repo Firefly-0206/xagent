@@ -1,0 +1,409 @@
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { AgentId, EffortLevel } from "./types.js";
+
+export interface ModelPreset {
+  id: string; // "default" means let official CLI/SDK use its own configured default
+  label: string;
+  agent: AgentId;
+  aliases: string[];
+  description: string;
+}
+
+export const EFFORT_LEVELS: Array<{
+  id: EffortLevel | "default";
+  label: string;
+  desc: string;
+}> = [
+  { id: "default", label: "Default", desc: "跟随客户端默认推理强度" },
+  { id: "low", label: "Low", desc: "极速响应，适合简单问答与小改动" },
+  { id: "medium", label: "Medium", desc: "均衡思考深度与速度（推荐日常使用）" },
+  { id: "high", label: "High", desc: "深度推理，适合复杂重构与疑难排查" },
+  { id: "xhigh", label: "XHigh", desc: "超强深度思考，适合核心架构设计" },
+  { id: "max", label: "Max", desc: "最大推理算力" },
+];
+
+const STATIC_MODEL_CATALOG: Record<AgentId, ModelPreset[]> = {
+  claude: [
+    {
+      id: "default",
+      label: "CLI Default",
+      agent: "claude",
+      aliases: [],
+      description: "跟随本机 claude 默认配置",
+    },
+    {
+      id: "claude-opus-5-5",
+      label: "Claude Opus 5.5",
+      agent: "claude",
+      aliases: ["opus-5.5", "opus5.5", "opus-5-5", "opus"],
+      description: "最新 Opus 5.5，擅长深度推理与复杂工程编码",
+    },
+    {
+      id: "claude-fable-5-2",
+      label: "Claude Fable 5.2",
+      agent: "claude",
+      aliases: ["fable", "fable-5.2", "fable5.2", "fable-5-2"],
+      description: "旗舰级 Fable 5.2，面向重型架构与超长多文件任务",
+    },
+    {
+      id: "claude-fable-5-1",
+      label: "Claude Fable 5.1",
+      agent: "claude",
+      aliases: ["fable-5.1", "fable5.1", "fable-5-1"],
+      description: "Fable 5.1 稳定前沿推理模型",
+    },
+    {
+      id: "claude-opus-5",
+      label: "Claude Opus 5",
+      agent: "claude",
+      aliases: ["opus-5", "opus5"],
+      description: "Claude Opus 5 编码与分析模型",
+    },
+    {
+      id: "sonnet",
+      label: "Claude Sonnet (Latest)",
+      agent: "claude",
+      aliases: ["claude-sonnet", "sonnet-5.5", "claude-sonnet-5-5"],
+      description: "高响应速度与高性价比主力编码模型",
+    },
+    {
+      id: "haiku",
+      label: "Claude Haiku (Latest)",
+      agent: "claude",
+      aliases: ["claude-haiku"],
+      description: "轻量极速检索与简单修改模型",
+    },
+  ],
+  codex: [
+    {
+      id: "default",
+      label: "CLI Default",
+      agent: "codex",
+      aliases: [],
+      description: "跟随 ~/.codex/config.toml 默认模型",
+    },
+    {
+      id: "gpt-6.2-sol",
+      label: "GPT-6.2-Sol",
+      agent: "codex",
+      aliases: ["6.2-sol", "6.2sol", "sol", "gpt6.2-sol", "gpt-6.2"],
+      description: "Codex 最新主力高速编码与日常工程模型",
+    },
+    {
+      id: "gpt-6.2-astra",
+      label: "GPT-6.2-Astra",
+      agent: "codex",
+      aliases: ["6.2-astra", "6.2astra", "astra", "gpt6.2-astra"],
+      description: "OpenAI 最新旗舰重型推理与复杂架构模型",
+    },
+    {
+      id: "gpt-6.1-terra",
+      label: "GPT-6.1 Terra",
+      agent: "codex",
+      aliases: ["6.1-terra", "6.1terra", "terra", "gpt6.1-terra"],
+      description: "GPT-6.1 Terra 均衡工程与推理模型",
+    },
+    {
+      id: "gpt-6.1-sol",
+      label: "GPT-6.1-Sol",
+      agent: "codex",
+      aliases: ["6.1-sol", "6.1sol", "gpt6.1-sol"],
+      description: "GPT-6.1 Sol 稳定编码与复杂推理模型",
+    },
+    {
+      id: "gpt-6-astra",
+      label: "GPT-6-Astra",
+      agent: "codex",
+      aliases: ["6-astra", "gpt6-astra"],
+      description: "GPT-6 Astra 深度系统架构模型",
+    },
+    {
+      id: "gpt-6-luna",
+      label: "GPT-6-Luna",
+      agent: "codex",
+      aliases: ["6-luna", "luna", "gpt6-luna"],
+      description: "轻量极速高频任务模型",
+    },
+  ],
+  agy: [
+    {
+      id: "default",
+      label: "CLI Default",
+      agent: "agy",
+      aliases: [],
+      description: "跟随 Antigravity CLI 默认模型",
+    },
+    {
+      id: "gemini-4-carbon",
+      label: "Gemini 4 Carbon",
+      agent: "agy",
+      aliases: [
+        "carbon",
+        "gemini-carbon",
+        "g4-carbon",
+        "gemini4-carbon",
+        "gemini-4-carbon-high",
+        "gemini-4-carbon-medium",
+        "gemini-4-carbon-low",
+      ],
+      description: "Gemini 4 最强旗舰推理模型（自动结合 Effort 映射 low/medium/high）",
+    },
+    {
+      id: "gemini-4-neon",
+      label: "Gemini 4 Neon",
+      agent: "agy",
+      aliases: [
+        "neon",
+        "gemini-neon",
+        "g4-neon",
+        "gemini4-neon",
+        "gemini-4-neon-xhigh",
+        "gemini-4-neon-high",
+        "gemini-4-neon-medium",
+        "gemini-4-neon-low",
+      ],
+      description: "兼顾深度推理与极速多步执行的软件工程主力模型",
+    },
+    {
+      id: "gemini-4-hydrogen",
+      label: "Gemini 4 Hydrogen",
+      agent: "agy",
+      aliases: [
+        "hydrogen",
+        "gemini-hydrogen",
+        "g4-hydrogen",
+        "gemini4-hydrogen",
+      ],
+      description: "轻量极速日常编码与高频工具执行模型",
+    },
+    {
+      id: "gemini-pro-orchestrator",
+      label: "Orchestrator (Carbon)",
+      agent: "agy",
+      aliases: ["orchestrator", "orchestrator-carbon", "agy-orchestrator"],
+      description: "官方动态双模型编排（Carbon 顶配规划器 + 高速执行器）",
+    },
+    {
+      id: "gemini-pro-orchestrator-neon",
+      label: "Orchestrator (Neon)",
+      agent: "agy",
+      aliases: ["orchestrator-neon"],
+      description: "官方动态双模型编排（Neon 规划器 + 高速执行器）",
+    },
+    {
+      id: "claude-opus-5-5-high",
+      label: "Claude Opus 5.5 (via AGY)",
+      agent: "agy",
+      aliases: ["agy-opus-5.5", "claude-opus-5-5-medium", "claude-opus-5-5-low"],
+      description: "通过 Antigravity 订阅额度调用的内置 Claude Opus 5.5",
+    },
+    {
+      id: "claude-sonnet-5-5-high",
+      label: "Claude Sonnet 5.5 (via AGY)",
+      agent: "agy",
+      aliases: ["agy-sonnet-5.5", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-low"],
+      description: "通过 Antigravity 订阅额度调用的内置 Claude Sonnet 5.5",
+    },
+  ],
+};
+
+function loadDynamicCodexPresets(existing: ModelPreset[]): ModelPreset[] {
+  const cachePath = join(homedir(), ".codex", "models_cache.json");
+  if (!existsSync(cachePath)) return existing;
+  try {
+    const raw = JSON.parse(readFileSync(cachePath, "utf8")) as {
+      models?: Array<{
+        slug?: string;
+        display_name?: string;
+        description?: string;
+        visibility?: string;
+      }>;
+    };
+    if (!Array.isArray(raw.models)) return existing;
+    const knownIds = new Set(existing.map((p) => p.id.toLowerCase()));
+    const extras: ModelPreset[] = [];
+    for (const m of raw.models) {
+      if (!m.slug || m.visibility === "hide") continue;
+      if (knownIds.has(m.slug.toLowerCase())) continue;
+      knownIds.add(m.slug.toLowerCase());
+      extras.push({
+        id: m.slug,
+        label: m.display_name || m.slug,
+        agent: "codex",
+        aliases: [m.slug.replace(/^gpt-/i, ""), m.slug.replace(/[^a-z0-9]/gi, "").toLowerCase()],
+        description: (m.description || "本地 Codex 订阅可用模型").slice(0, 60),
+      });
+    }
+    return [...existing, ...extras];
+  } catch {
+    return existing;
+  }
+}
+
+export const MODEL_CATALOG: Record<AgentId, ModelPreset[]> = {
+  claude: STATIC_MODEL_CATALOG.claude,
+  codex: loadDynamicCodexPresets(STATIC_MODEL_CATALOG.codex),
+  agy: STATIC_MODEL_CATALOG.agy,
+};
+
+/**
+ * Maps a base Antigravity model family (e.g. "gemini-4-carbon") + effort level
+ * to the exact model identifier expected by `agy.exe` (e.g. "gemini-4-carbon-medium").
+ */
+export function resolveAgyCliModelFlag(
+  model?: string,
+  effort?: EffortLevel
+): { modelArg?: string; effortArg?: string } {
+  if (!model) {
+    if (!effort) return {};
+    return { effortArg: effort };
+  }
+
+  const lower = model.trim().toLowerCase();
+
+  if (lower === "orchestrator") {
+    return { modelArg: "gemini-pro-orchestrator" };
+  }
+
+  // Already has an explicit tier suffix or is an orchestrator slug
+  if (
+    /-(low|medium|high|xhigh)$/i.test(lower) ||
+    lower.startsWith("gemini-pro-orchestrator")
+  ) {
+    return { modelArg: lower };
+  }
+
+  if (lower === "gemini-4-carbon") {
+    // Carbon supports low, medium, high (map xhigh/max -> high)
+    const tier =
+      effort === "low"
+        ? "low"
+        : effort === "high" || effort === "xhigh" || effort === "max"
+        ? "high"
+        : "medium";
+    return { modelArg: `gemini-4-carbon-${tier}` };
+  }
+
+  if (lower === "gemini-4-neon" || lower === "gemini-4-hydrogen") {
+    // Neon & Hydrogen support low, medium, high, xhigh (map max -> xhigh)
+    const tier =
+      effort === "max"
+        ? "xhigh"
+        : effort ?? "high";
+    return { modelArg: `${lower}-${tier}` };
+  }
+
+  if (lower === "claude-opus-5-5" || lower === "claude-sonnet-5-5") {
+    const tier =
+      effort === "low"
+        ? "low"
+        : effort === "medium"
+        ? "medium"
+        : "high";
+    return { modelArg: `${lower}-${tier}` };
+  }
+
+  return { modelArg: model, effortArg: effort };
+}
+
+/**
+ * Resolves user-typed model shorthand (e.g. "6.2Sol", "opus-5.5", "carbon", "Gemini 4 Carbon")
+ * to its canonical `{ agent, modelId }`, or passes through any custom model ID.
+ */
+export function resolveModelInput(
+  rawInput: string,
+  explicitAgent?: AgentId
+): { agent?: AgentId; modelId: string | undefined; displayLabel: string } {
+  const cleaned = rawInput.trim();
+  const norm = cleaned.toLowerCase().replace(/\s+/g, "-");
+  const compactNorm = norm.replace(/[^a-z0-9.]/g, "");
+
+  if (norm === "default" || norm === "auto" || norm === "reset" || norm === "clear") {
+    return {
+      agent: explicitAgent,
+      modelId: undefined,
+      displayLabel: "Default",
+    };
+  }
+
+  // If user passed an exact tiered agy ID like "gemini-4-carbon-high", keep it exact for agy!
+  if (
+    (!explicitAgent || explicitAgent === "agy") &&
+    /^(gemini-4-(carbon|neon|hydrogen)-(low|medium|high|xhigh)|claude-(opus|sonnet)-5-5-(low|medium|high))$/i.test(
+      norm
+    )
+  ) {
+    return {
+      agent: "agy",
+      modelId: norm,
+      displayLabel: norm,
+    };
+  }
+
+  const agentsToSearch: AgentId[] = explicitAgent
+    ? [explicitAgent]
+    : ["claude", "codex", "agy"];
+
+  for (const agent of agentsToSearch) {
+    for (const preset of MODEL_CATALOG[agent]) {
+      if (preset.id === "default") continue;
+      const presetIdLower = preset.id.toLowerCase();
+      const presetCompact = presetIdLower.replace(/[^a-z0-9.]/g, "");
+      const presetLabelNorm = preset.label.toLowerCase().replace(/\s+/g, "-");
+      if (
+        norm === presetIdLower ||
+        norm === presetLabelNorm ||
+        compactNorm === presetCompact ||
+        preset.aliases.some((a) => {
+          const al = a.toLowerCase();
+          return al === norm || al.replace(/[^a-z0-9.]/g, "") === compactNorm;
+        })
+      ) {
+        return {
+          agent,
+          modelId: preset.id,
+          displayLabel: preset.label,
+        };
+      }
+    }
+  }
+
+  let inferredAgent = explicitAgent;
+  if (!inferredAgent) {
+    if (/^(claude|opus|sonnet|haiku|fable)/i.test(norm)) {
+      inferredAgent = "claude";
+    } else if (/^(gpt|o\d|codex|astra|sol|luna|terra|\d+\.\d+)/i.test(norm)) {
+      inferredAgent = "codex";
+    } else if (/^(gemini|carbon|neon|hydrogen|argon|orchestrator|gemma)/i.test(norm)) {
+      inferredAgent = "agy";
+    }
+  }
+
+  return {
+    agent: inferredAgent,
+    modelId: cleaned,
+    displayLabel: cleaned,
+  };
+}
+
+export function formatModelBadge(agent: AgentId, modelId?: string, effort?: EffortLevel): string {
+  let label = "Default";
+  if (modelId) {
+    const preset = MODEL_CATALOG[agent].find(
+      (p) => p.id.toLowerCase() === modelId.toLowerCase()
+    );
+    label = preset ? preset.label : modelId;
+  }
+  return effort ? `${label} · ${effort}` : label;
+}
+
+export function parseEffortLevel(raw: string): EffortLevel | "default" | undefined {
+  const v = raw.trim().toLowerCase();
+  if (v === "default" || v === "auto" || v === "reset" || v === "off") return "default";
+  if (v === "low" || v === "medium" || v === "high" || v === "xhigh" || v === "max") {
+    return v;
+  }
+  return undefined;
+}

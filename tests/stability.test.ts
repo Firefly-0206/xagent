@@ -1,0 +1,113 @@
+import "./task-env.js";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import { SharedBlackboard } from "../src/orchestrator/blackboard.js";
+import { TeamStore } from "../src/orchestrator/team-state.js";
+import { WorktreeManager } from "../src/orchestrator/worktree.js";
+import { runJsonlSubprocess } from "../src/providers/subprocess.js";
+
+function child(script: string, overrides: Partial<Parameters<typeof runJsonlSubprocess>[0]> = {}) {
+  return runJsonlSubprocess({
+    binary: process.execPath, args: ["-e", script], cwd: process.cwd(), onLine: () => {}, ...overrides,
+  });
+}
+
+it("prevents a second process from taking an active checkpoint and releases it after failure", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "xa-lock-"));
+  const store = new TeamStore(cwd);
+  const state = store.create("lock", true);
+  try {
+    await store.run(state, async () => {
+      const contender = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+        import { TeamStore } from "./src/orchestrator/team-state.ts";
+        const store = new TeamStore(process.argv[1]);
+        const state = JSON.parse(process.argv[2]);
+        try {
+          await store.run(state, async () => true);
+          process.exitCode = 1;
+        } catch (e) { console.log(e.message); }
+      `, cwd, JSON.stringify(state)], { env: { ...process.env }, encoding: "utf8", timeout: 5000, windowsHide: true });
+      expect(contender.status, contender.stderr).toBe(0);
+      expect(contender.stdout).toContain("任务正在运行");
+      return false;
+    });
+    const retry = store.claim("retry", state.id);
+    expect(await store.run(retry, async () => true)).toBe(true);
+    expect(store.describe(state.id)).toContain("已完成");
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}, 10000);
+
+it("handles early stdin closure under multi-megabyte input without crashing the parent", async () => {
+  const result = await child("process.exit(7)", { stdinText: "x".repeat(8 * 1024 * 1024) });
+  expect(result.exitCode).toBe(7);
+  expect(result.aborted).toBe(false);
+});
+
+it("bounds the diagnostic tail and preserves split UTF-8, CRLF and final unterminated records", async () => {
+  const lines: string[] = [];
+  const result = await child(`
+    const data = Buffer.from("中文\\r\\nlast");
+    process.stdout.write(data.subarray(0, 1));
+    process.stderr.write("e".repeat(1048576) + "END");
+    setTimeout(() => process.stdout.write(data.subarray(1)), 20);
+  `, { onLine: line => lines.push(line) });
+  expect(lines).toEqual(["中文", "last"]);
+  expect(result.stderr.length).toBeLessThanOrEqual(65536);
+  expect(result.stderr.endsWith("END")).toBe(true);
+});
+
+it("aborts only the requested process and can immediately launch another one", async () => {
+  const controller = new AbortController();
+  const first = child("console.log('ready'); setTimeout(() => {}, 8000)", {
+    signal: controller.signal, onLine: () => controller.abort(),
+  });
+  const sibling = child("setTimeout(() => console.log('ok'), 200)");
+  expect((await first).aborted).toBe(true);
+  expect((await sibling).exitCode).toBe(0);
+  expect((await child("process.exit(0)")).exitCode).toBe(0);
+}, 6000);
+
+it("bounds 10,000 turns while preserving recent deltas, resume and reset", () => {
+  const board = new SharedBlackboard(6000);
+  for (let i = 1; i <= 10000; i++) board.recordTurn("codex", "turn-" + i, "x".repeat(4096));
+  expect(board.getStats().totalTurns).toBe(10000);
+  expect(board.getStats().approxChars).toBeLessThan(8500);
+  expect(board.buildFullHandoff()).toContain("turn-10000");
+  expect(board.buildDeltaHandoff("codex")).toBeUndefined();
+  board.markSynced("agy");
+  board.recordTurn("claude", "latest", "done");
+  expect(board.buildDeltaHandoff("agy")).toContain("latest");
+  expect(board.buildDeltaHandoff("agy")).not.toContain("turn-10000");
+  board.clear();
+  expect(board.getStats()).toEqual({ totalTurns: 0, approxChars: 0 });
+});
+
+it("protects late edits and locked worktrees in a repository with spaces and Chinese characters", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "中文 git-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  try {
+    git("init", "-q");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", "base");
+    const manager = new WorktreeManager(cwd);
+    const lease = manager.createLease("api", "codex")!;
+    const path = join(lease.path, "未提交.txt");
+    writeFileSync(path, "late edit");
+    expect(manager.removeLease(lease, true)).toBe(false);
+    expect(readFileSync(path, "utf8")).toBe("late edit");
+    git("worktree", "lock", lease.path);
+    expect(manager.removeLease(lease, true)).toBe(false);
+    expect(readFileSync(path, "utf8")).toBe("late edit");
+    git("worktree", "unlock", lease.path);
+    git("-C", lease.path, "add", "-A");
+    git("-C", lease.path, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "save");
+    expect(manager.removeLease(lease)).toBe(true);
+    expect(git("show", lease.branchName + ":未提交.txt")).toBe("late edit");
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}, 20000);

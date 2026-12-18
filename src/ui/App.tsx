@@ -1,0 +1,862 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Box, useApp } from "ink";
+import { SLASH_COMMANDS } from "../commands.js";
+import { saveUserPreferences } from "../config.js";
+import { registerMcpInAntigravityGlobalConfig } from "../mcp/subagent-config.js";
+import {
+  formatModelBadge,
+  MODEL_CATALOG,
+  parseEffortLevel,
+  resolveModelInput,
+} from "../models.js";
+import {
+  OrchestratorEngine,
+  parsePromptRouting,
+} from "../orchestrator/engine.js";
+import { formatResetTime } from "../providers/quota.js";
+import { addUsage, formatUsage } from "../providers/usage.js";
+import { padDisplay } from "./text-width.js";
+import { detectGitBranch } from "../orchestrator/worktree.js";
+import {
+  AGENT_META,
+  type AgentId,
+  type AgentLiveStatus,
+  type EffortLevel,
+  type PermissionMode,
+  type ProviderHealth,
+  type RunTurnResult,
+  type StreamEvent,
+  type TimelineItem,
+  type TurnUsage,
+} from "../types.js";
+import { HeaderBar } from "./HeaderBar.js";
+import { ModelPicker } from "./ModelPicker.js";
+import { PromptInput } from "./PromptInput.js";
+import { TimelineView } from "./TimelineView.js";
+import { TeamPanel } from "./TeamPanel.js";
+import { initialProgress, teamSummary, updateProgress, type TeamProgress } from "./team-progress.js";
+import type { TeamEvent } from "../orchestrator/team-events.js";
+
+function createInitialLiveStatuses(): Record<AgentId, AgentLiveStatus> {
+  return {
+    claude: { agent: "claude", state: "idle" },
+    codex: { agent: "codex", state: "idle" },
+    agy: { agent: "agy", state: "idle" },
+  };
+}
+
+export interface AppProps {
+  cwd: string;
+  engine: OrchestratorEngine;
+}
+
+export const App: React.FC<AppProps> = ({ cwd, engine }) => {
+  const { exit } = useApp();
+  const [leadAgent, setLeadAgent] = useState<AgentId>(engine.getLeadAgent());
+  const [mode, setMode] = useState<PermissionMode>(engine.getMode());
+  const [useWorktree, setUseWorktree] = useState<boolean>(engine.getUseWorktree());
+  const [enableSubagents, setEnableSubagents] = useState<boolean>(
+    engine.getEnableSubagents()
+  );
+  const [models, setModels] = useState<Record<AgentId, string | undefined>>(() =>
+    engine.getAllModels()
+  );
+  const [efforts, setEfforts] = useState<Record<AgentId, EffortLevel | undefined>>(() =>
+    engine.getAllEfforts()
+  );
+  const [showModelPicker, setShowModelPicker] = useState(false);
+  const [gitBranch] = useState<string | undefined>(() => detectGitBranch(cwd));
+  const [health, setHealth] = useState<Record<AgentId, ProviderHealth> | undefined>();
+  const [isBusy, setIsBusy] = useState(false);
+  const [team, setTeam] = useState<TeamProgress>();
+  const [stopping, setStopping] = useState(false);
+  const lastTeamSummary = useRef<string>();
+  const [liveStatuses, setLiveStatuses] = useState<Record<AgentId, AgentLiveStatus>>(
+    createInitialLiveStatuses
+  );
+  const [timeline, setTimeline] = useState<TimelineItem[]>(() => [
+    {
+      id: "welcome-0",
+      role: "system",
+      content:
+        "欢迎使用 XAgent CLI！它通过本机已安装的 Claude Code、Codex 与 Antigravity CLI 协同工作。输入 `/model` 可视化选择具体模型（如 Opus 5.5、Gemini 4 Carbon、GPT-6 Astra），输入 `/help` 查看全部协作指令。",
+      timestamp: Date.now(),
+    },
+  ]);
+
+  const abortRef = useRef<AbortController | null>(null);
+  const idCounter = useRef(1);
+
+  const appendTimeline = useCallback((item: Omit<TimelineItem, "id" | "timestamp">) => {
+    idCounter.current += 1;
+    setTimeline((prev) => [
+      ...prev,
+      {
+        ...item,
+        id: `msg-${idCounter.current}-${Date.now()}`,
+        timestamp: Date.now(),
+      },
+    ]);
+  }, []);
+
+  useEffect(() => {
+    void engine.checkAllHealth().then((h) => {
+      setHealth(h);
+      // Auto-pick an available lead agent if default is unavailable
+      const current = engine.getLeadAgent();
+      if (!h[current].available) {
+        const firstReady = (["claude", "codex", "agy"] as AgentId[]).find(
+          (id) => h[id].available
+        );
+        if (firstReady) {
+          engine.setLeadAgent(firstReady);
+          setLeadAgent(firstReady);
+        }
+      }
+    });
+  }, [engine]);
+
+  const handleStreamEvent = useCallback((ev: StreamEvent) => {
+    setLiveStatuses((prev) => {
+      const cur = prev[ev.agent];
+      if (ev.type === "init") {
+        return {
+          ...prev,
+          [ev.agent]: {
+            agent: ev.agent,
+            state: "thinking",
+            previewText: "",
+            startedAt: Date.now(),
+          },
+        };
+      }
+      if (ev.type === "thinking") {
+        return {
+          ...prev,
+          [ev.agent]: {
+            ...cur,
+            state: "thinking",
+            startedAt: cur.startedAt ?? Date.now(),
+            previewText: ((cur.previewText || "") + ev.text).slice(-2000),
+          },
+        };
+      }
+      if (ev.type === "tool_call") {
+        return {
+          ...prev,
+          [ev.agent]: {
+            ...cur,
+            state: "tool",
+            startedAt: cur.startedAt ?? Date.now(),
+            detail: `${ev.toolName}${ev.summary ? ` (${ev.summary})` : ""}`,
+            toolResult: undefined,
+          },
+        };
+      }
+      if (ev.type === "tool_result") {
+        return {
+          ...prev,
+          [ev.agent]: {
+            ...cur,
+            state: "tool",
+            startedAt: cur.startedAt ?? Date.now(),
+            // Results without a preceding call (e.g. permission denials) still get a label.
+            detail: cur.detail ?? ev.toolName,
+            toolResult: { summary: ev.summary, isError: ev.isError === true },
+          },
+        };
+      }
+      if (ev.type === "text") {
+        return {
+          ...prev,
+          [ev.agent]: {
+            ...cur,
+            state: "streaming",
+            startedAt: cur.startedAt ?? Date.now(),
+            previewText: ((cur.previewText || "") + ev.text).slice(-2000),
+          },
+        };
+      }
+      if (ev.type === "done" || ev.type === "error") {
+        return {
+          ...prev,
+          [ev.agent]: {
+            agent: ev.agent,
+            state: ev.type === "done" ? "done" : "error",
+            durationMs: ev.type === "done" ? ev.durationMs : undefined,
+          },
+        };
+      }
+      return prev;
+    });
+  }, []);
+
+  const handleAgentResult = useCallback(
+    (res: RunTurnResult, workflowTag?: string) => {
+      appendTimeline({
+        role: "assistant",
+        agent: res.agent,
+        modelUsed: res.modelUsed,
+        workflowTag,
+        content: res.ok ? res.text : res.error || "执行失败",
+        thinking: res.thinking,
+        toolCalls: res.toolCalls,
+        durationMs: res.durationMs,
+        usage: res.usage,
+        isError: !res.ok,
+      });
+    },
+    [appendTimeline]
+  );
+
+  const handleSystemNote = useCallback(
+    (note: string, workflowTag?: string) => {
+      appendTimeline({
+        role: "system",
+        workflowTag,
+        content: note,
+      });
+    },
+    [appendTimeline]
+  );
+
+  const handleToggleMode = useCallback(() => {
+    const next: PermissionMode = mode === "write" ? "readonly" : "write";
+    engine.setMode(next);
+    setMode(next);
+    appendTimeline({
+      role: "system",
+      content: `已切换权限模式为: ${
+        next === "write" ? "WRITE (允许读写与运行命令)" : "READONLY (只读规划与安全审查)"
+      }`,
+    });
+  }, [appendTimeline, engine, mode]);
+
+  const handleCancelBusy = useCallback(() => {
+    if (team) {
+      // Keep input locked until the worktrees and checkpoint have finished saving.
+      setStopping(true);
+      abortRef.current?.abort();
+      return;
+    }
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    setLiveStatuses(createInitialLiveStatuses());
+    setIsBusy(false);
+    appendTimeline({
+      role: "system",
+      content: "已中止当前运行中的官方子进程任务。",
+      isError: true,
+    });
+  }, [appendTimeline, team]);
+
+  const handleExit = useCallback(() => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+    }
+    void engine.resetAllSessions().finally(() => {
+      exit();
+    });
+  }, [engine, exit]);
+
+  const runSlashCommand = useCallback(
+    async (raw: string) => {
+      const [cmdName, ...restTokens] = raw.trim().split(/\s+/);
+      const argText = restTokens.join(" ").trim();
+      const cmd = cmdName.toLowerCase();
+
+      if (cmd === "/help") {
+        const lines = SLASH_COMMANDS.map(
+          (c) => `  ${c.usage.padEnd(28, " ")} ${c.description}`
+        );
+        lines.push(
+          "\n快捷点名与单轮指定模型语法:",
+          "  @claude <消息>               单轮指定 Claude Code 执行",
+          "  @claude:opus-5.5 <消息>      单轮指定 Claude Opus 5.5 执行",
+          "  @codex:astra <消息>          单轮指定 Codex GPT-6 Astra 执行",
+          "  @agy:carbon <消息>           单轮指定 Antigravity Gemini 4 Carbon 执行",
+          "  @all <消息>                  三端并行会诊并由主控汇总结论"
+        );
+        appendTimeline({ role: "system", content: `可用命令列表:\n${lines.join("\n")}` });
+        return;
+      }
+
+      if (cmd === "/exit" || cmd === "/quit") {
+        handleExit();
+        return;
+      }
+
+      if (cmd === "/clear") {
+        await engine.resetAllSessions();
+        appendTimeline({
+          role: "system",
+          content: "已清空共享上下文黑板，并重置 Claude Code、Codex 与 Antigravity 会话状态。",
+        });
+        return;
+      }
+
+      if (cmd === "/doctor") {
+        appendTimeline({ role: "system", content: "正在检测本地官方客户端与订阅环境..." });
+        const [h, quotas] = await Promise.all([engine.checkAllHealth(true), engine.getQuotaSummaries()]);
+        setHealth(h);
+        const report = (["claude", "codex", "agy"] as AgentId[])
+          .map((id) => {
+            const item = h[id];
+            const icon = item.available ? "✔" : "✖";
+            const pathLine = item.binaryPath ? `\n    路径: ${item.binaryPath}` : "";
+            const hintLine = item.setupHint ? `\n    指引: ${item.setupHint}` : "";
+            const quota = quotas[id];
+            const quotaLine = quota ? `\n    额度: ${quota.split("\n").join("\n          ")}` : "";
+            return `  ${icon} ${AGENT_META[id].name} (${item.backend}): ${item.readyMessage}${pathLine}${hintLine}${quotaLine}`;
+          })
+          .join("\n\n");
+        appendTimeline({
+          role: "system",
+          workflowTag: "doctor",
+          content: `环境自检报告:\n\n${report}`,
+        });
+        return;
+      }
+
+      if (cmd === "/agent") {
+        const target = argText.toLowerCase();
+        const mapped: AgentId | undefined =
+          target === "claude"
+            ? "claude"
+            : target === "codex"
+            ? "codex"
+            : target === "agy" || target === "antigravity"
+            ? "agy"
+            : undefined;
+        if (!mapped) {
+          appendTimeline({
+            role: "system",
+            isError: true,
+            content: "用法: `/agent claude` | `/agent codex` | `/agent agy`",
+          });
+          return;
+        }
+        engine.setLeadAgent(mapped);
+        setLeadAgent(mapped);
+        saveUserPreferences({ defaultAgent: mapped });
+        appendTimeline({
+          role: "system",
+          content: `已将默认主控 Agent 切换为 ${AGENT_META[mapped].name} (${formatModelBadge(
+            mapped,
+            models[mapped],
+            efforts[mapped]
+          )})。`,
+        });
+        return;
+      }
+
+      if (cmd === "/model" || cmd === "/models") {
+        if (!argText) {
+          setShowModelPicker(true);
+          return;
+        }
+
+        if (argText.toLowerCase() === "list") {
+          const listLines = (["claude", "codex", "agy"] as AgentId[]).map((ag) => {
+            const items = MODEL_CATALOG[ag]
+              .filter((p) => p.id !== "default")
+              .map((p) => `    - ${p.label.padEnd(24, " ")} ID: ${p.id} (别名: ${p.aliases.join(", ") || "无"})`)
+              .join("\n");
+            return `  [${AGENT_META[ag].name}] 当前: ${formatModelBadge(ag, models[ag], efforts[ag])}\n${items}`;
+          });
+          appendTimeline({
+            role: "system",
+            workflowTag: "model",
+            content: `预设模型清单（也可直接输入任意新模型 ID）:\n\n${listLines.join("\n\n")}`,
+          });
+          return;
+        }
+
+        const firstTok = restTokens[0]?.toLowerCase();
+        const explicitAg: AgentId | undefined =
+          firstTok === "claude"
+            ? "claude"
+            : firstTok === "codex"
+            ? "codex"
+            : firstTok === "agy" || firstTok === "antigravity"
+            ? "agy"
+            : undefined;
+
+        const modelQuery = explicitAg ? restTokens.slice(1).join(" ").trim() : argText;
+        if (!modelQuery) {
+          setShowModelPicker(true);
+          return;
+        }
+
+        const resolved = resolveModelInput(modelQuery, explicitAg);
+        const targetAgent = resolved.agent ?? leadAgent;
+
+        engine.setAgentModel(targetAgent, resolved.modelId);
+        const nextModels = engine.getAllModels();
+        setModels(nextModels);
+
+        if (!explicitAg && resolved.agent && resolved.agent !== leadAgent) {
+          engine.setLeadAgent(targetAgent);
+          setLeadAgent(targetAgent);
+          saveUserPreferences({
+            defaultAgent: targetAgent,
+            models: { [targetAgent]: resolved.modelId },
+          });
+          appendTimeline({
+            role: "system",
+            workflowTag: "model",
+            content: `已将 ${AGENT_META[targetAgent].name} 模型设为 [${resolved.displayLabel}]，并自动切换为主控 Agent（已保存配置）。`,
+          });
+        } else {
+          saveUserPreferences({ models: { [targetAgent]: resolved.modelId } });
+          appendTimeline({
+            role: "system",
+            workflowTag: "model",
+            content: `已将 ${AGENT_META[targetAgent].name} 模型设为 [${resolved.displayLabel}]（已保存配置）。`,
+          });
+        }
+        return;
+      }
+
+      if (cmd === "/effort") {
+        if (!argText) {
+          appendTimeline({
+            role: "system",
+            content: `当前推理强度: Claude=${efforts.claude ?? "default"}, Codex=${
+              efforts.codex ?? "default"
+            }, Antigravity=${efforts.agy ?? "default"}\n用法: \`/effort <low|medium|high|xhigh|max|default>\` 或 \`/effort <claude|codex|agy> <level>\``,
+          });
+          return;
+        }
+
+        const firstTok = restTokens[0]?.toLowerCase();
+        const explicitAg: AgentId | undefined =
+          firstTok === "claude"
+            ? "claude"
+            : firstTok === "codex"
+            ? "codex"
+            : firstTok === "agy" || firstTok === "antigravity"
+            ? "agy"
+            : undefined;
+
+        const levelRaw = explicitAg ? restTokens.slice(1).join(" ") : argText;
+        const parsed = parseEffortLevel(levelRaw);
+        if (!parsed) {
+          appendTimeline({
+            role: "system",
+            isError: true,
+            content:
+              "无效的推理强度。可选值: `low` | `medium` | `high` | `xhigh` | `max` | `default`",
+          });
+          return;
+        }
+
+        const targetAgent = explicitAg ?? leadAgent;
+        const val = parsed === "default" ? undefined : parsed;
+        engine.setAgentEffort(targetAgent, val);
+        setEfforts(engine.getAllEfforts());
+        saveUserPreferences({ efforts: { [targetAgent]: val } });
+        appendTimeline({
+          role: "system",
+          workflowTag: "effort",
+          content: `已将 ${AGENT_META[targetAgent].name} 推理强度设为: ${parsed.toUpperCase()}`,
+        });
+        return;
+      }
+
+      if (cmd === "/mode") {
+        const next: PermissionMode =
+          argText === "readonly" || argText === "plan"
+            ? "readonly"
+            : argText === "write"
+            ? "write"
+            : mode === "write"
+            ? "readonly"
+            : "write";
+        engine.setMode(next);
+        setMode(next);
+        appendTimeline({
+          role: "system",
+          content: `当前权限模式: ${next.toUpperCase()}`,
+        });
+        return;
+      }
+
+      if (cmd === "/scheduler") {
+        appendTimeline({ role: "system", content: argText ? engine.schedulerStatus(argText.toLowerCase()) : engine.schedulerReport() });
+        return;
+      }
+      if (cmd === "/worktree") {
+        const next =
+          argText === "on"
+            ? true
+            : argText === "off"
+            ? false
+            : !useWorktree;
+        engine.setUseWorktree(next);
+        setUseWorktree(next);
+        appendTimeline({
+          role: "system",
+          content: `/team 模式 Git Worktree 并发隔离已设为: ${next ? "ON" : "OFF"}`,
+        });
+        return;
+      }
+
+      if (cmd === "/subagents" || cmd === "/subagent") {
+        const lowerArg = argText.toLowerCase();
+        if (lowerArg === "install-agy" || lowerArg === "register-agy") {
+          const res = registerMcpInAntigravityGlobalConfig(cwd);
+          appendTimeline({
+            role: "system",
+            workflowTag: "subagents",
+            isError: !res.ok,
+            content: res.message,
+          });
+          return;
+        }
+
+        const next =
+          lowerArg === "on"
+            ? true
+            : lowerArg === "off"
+            ? false
+            : !enableSubagents;
+        engine.setEnableSubagents(next);
+        setEnableSubagents(next);
+        saveUserPreferences({ enableSubagents: next });
+        appendTimeline({
+          role: "system",
+          workflowTag: "subagents",
+          content: `跨模型子代理 MCP 自动挂载已设为: ${
+            next
+              ? "ON（主控模型可在对话中自主调用 delegate_to_subagent / parallel_subagents 拉起其他模型作为子代理；若需让 Antigravity 端也挂载，可运行 `/subagents install-agy`）"
+              : "OFF"
+          }`,
+        });
+        return;
+      }
+
+      if (cmd === "/usage") {
+        const totals = engine.getUsageTotals();
+        const quotas = await engine.getQuotaSummaries();
+        const rows = (["claude", "codex", "agy"] as AgentId[]).map((id) => {
+          const t = totals[id];
+          const name = padDisplay(AGENT_META[id].name, 12);
+          if (!t) return `${name}: 本次启动后未运行`;
+          const usage = t.usage ? formatUsage(t.usage) : "CLI 未报告用量";
+          return `${name}: ${t.turns} 轮 · ${usage}`;
+        });
+        const all = (["claude", "codex", "agy"] as AgentId[]).reduce<TurnUsage | undefined>(
+          (acc, id) => addUsage(acc, totals[id]?.usage),
+          undefined
+        );
+        const text = [
+          "本次启动以来的用量（含 /council、/review、/team 内部的每一次调用）：",
+          ...rows.map((r) => `  ${r}`),
+          ...(all ? [`  ${padDisplay("合计", 12)}: ${formatUsage(all)}`] : []),
+          ...(all?.costUsd !== undefined
+            ? ["  注：≈$ 是 Claude Code 按官方标价折算的估算值，订阅用户并不按此扣费。"]
+            : []),
+          ...(quotas.agy ? ["", `AGY 额度：\n  ${quotas.agy.split("\n").join("\n  ")}`] : []),
+        ].join("\n");
+        appendTimeline({ role: "system", workflowTag: "usage", content: text });
+        return;
+      }
+
+      if (cmd === "/status") {
+        const sessions = engine.getActiveSessions();
+        const stats = engine.blackboard.getStats();
+        const quotas = await engine.getQuotaSummaries();
+        const blocks = engine.getQuotaBlocks();
+        const rows = [
+          `主控 Agent : ${AGENT_META[leadAgent].name} (${formatModelBadge(
+            leadAgent,
+            models[leadAgent],
+            efforts[leadAgent]
+          )})`,
+          `权限模式   : ${mode}`,
+          `子代理 MCP : ${enableSubagents ? "ON (主控可自主委派异构子代理)" : "OFF"}`,
+          `Worktree   : ${useWorktree ? "ON" : "OFF"}`,
+          `智能调度   : ${engine.schedulerStatus()}`,
+          `共享黑板   : 已记录 ${stats.totalTurns} 轮跨模型对话 (~${stats.approxChars} 字符)`,
+          `项目记忆   : ${engine.memory.command("status").text}`,
+          `Claude 配置: 模型=${models.claude ?? "default"}, 强度=${efforts.claude ?? "default"}, 会话=${sessions.claude ?? "未激活"}`,
+          `Codex 配置 : 模型=${models.codex ?? "default"}, 强度=${efforts.codex ?? "default"}, 会话=${sessions.codex ?? "未激活"}`,
+          `AGY 配置   : 模型=${models.agy ?? "default"}, 强度=${efforts.agy ?? "default"}, 会话=${sessions.agy ?? "未激活"}`,
+          ...(quotas.agy ? [`AGY 额度   : ${quotas.agy.split("\n").join("\n               ")}`] : []),
+          ...blocks.map(
+            (b) => `额度跳过   : ${AGENT_META[b.agent].name}，${formatResetTime(b.until)}（${b.message}）`
+          ),
+        ];
+        const text = ["当前状态：", ...rows.map((r) => `  ${r}`)].join("\n");
+        appendTimeline({ role: "system", workflowTag: "status", content: text });
+        return;
+      }
+
+      if (cmd === "/council") {
+        if (!argText) {
+          appendTimeline({
+            role: "system",
+            isError: true,
+            content: "用法: `/council <需要多模型并行探讨的问题或架构方案>`",
+          });
+          return;
+        }
+        setIsBusy(true);
+        const controller = new AbortController();
+        abortRef.current = controller;
+        try {
+          await engine.runCouncil(
+            argText,
+            {
+              onStreamEvent: handleStreamEvent,
+              onSystemNote: handleSystemNote,
+              onAgentResult: handleAgentResult,
+            },
+            controller.signal
+          );
+        } finally {
+          setLiveStatuses(createInitialLiveStatuses());
+          setIsBusy(false);
+          abortRef.current = null;
+        }
+        return;
+      }
+
+      if (cmd === "/review") {
+        setIsBusy(true);
+        const controller = new AbortController();
+        abortRef.current = controller;
+        try {
+          await engine.runCrossReview(
+            argText,
+            {
+              onStreamEvent: handleStreamEvent,
+              onSystemNote: handleSystemNote,
+              onAgentResult: handleAgentResult,
+            },
+            controller.signal
+          );
+        } finally {
+          setLiveStatuses(createInitialLiveStatuses());
+          setIsBusy(false);
+          abortRef.current = null;
+        }
+        return;
+      }
+
+      if (cmd === "/memory") {
+        const result = engine.memory.command(argText);
+        appendTimeline({ role: "system", workflowTag: "memory", content: result.text, isError: !result.ok });
+        return;
+      }
+      if (cmd === "/panel") {
+        appendTimeline({ role: "system", content: lastTeamSummary.current ?? "本次启动暂无团队运行记录，输入 /team 开始任务。" });
+        return;
+      }
+      if (cmd === "/tasks") {
+        appendTimeline({ role: "system", content: engine.listTeamTasks(argText) });
+        return;
+      }
+      if (cmd === "/team" || cmd === "/resume" || cmd === "/retry") {
+        if (cmd === "/team" && !argText) {
+          appendTimeline({
+            role: "system",
+            isError: true,
+            content: "用法: `/team <需要多 Agent 拆解协作完成的开发任务>`",
+          });
+          return;
+        }
+        setIsBusy(true);
+        const controller = new AbortController();
+        abortRef.current = controller;
+        let snapshot = initialProgress();
+        let passed = false;
+        setTeam(snapshot);
+        try {
+          const callbacks = {
+            onTeamEvent: (event: TeamEvent) => {
+              snapshot = updateProgress(snapshot, event);
+              setTeam(snapshot);
+            },
+            onSystemNote: handleSystemNote,
+            onAgentResult: handleAgentResult,
+          };
+          if (cmd === "/team") {
+            passed = await engine.runTeamWorkflow(argText, callbacks, controller.signal);
+          } else {
+            passed = await engine.resumeTeamWorkflow(cmd === "/retry" ? "retry" : "resume", argText, callbacks, controller.signal);
+          }
+        } finally {
+          if (snapshot.id) {
+            const status = passed ? "已完成" : controller.signal.aborted ? "已暂停" : "未通过";
+            lastTeamSummary.current = teamSummary(snapshot, status);
+            appendTimeline({ role: "system", workflowTag: "team", content: lastTeamSummary.current, isError: !passed && !controller.signal.aborted });
+          }
+          setTeam(undefined);
+          setStopping(false);
+          setLiveStatuses(createInitialLiveStatuses());
+          setIsBusy(false);
+          abortRef.current = null;
+        }
+        return;
+      }
+
+      appendTimeline({
+        role: "system",
+        isError: true,
+        content: `未知命令 "${cmd}"。输入 \`/help\` 查看所有支持的命令。`,
+      });
+    },
+    [
+      appendTimeline,
+      cwd,
+      efforts,
+      enableSubagents,
+      engine,
+      handleAgentResult,
+      handleExit,
+      handleStreamEvent,
+      handleSystemNote,
+      leadAgent,
+      mode,
+      models,
+      useWorktree,
+    ]
+  );
+
+  const handleSubmit = useCallback(
+    (input: string) => {
+      appendTimeline({ role: "user", content: input });
+
+      if (input.startsWith("/")) {
+        void runSlashCommand(input);
+        return;
+      }
+
+      const remember = /^记住[：:]\s*(.+)$/s.exec(input.trim());
+      if (remember) {
+        void runSlashCommand("/memory add " + remember[1]);
+        return;
+      }
+      const route = parsePromptRouting(input, leadAgent);
+      setIsBusy(true);
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      const taskPromise =
+        route.kind === "council"
+          ? engine.runCouncil(
+              route.prompt,
+              {
+                onStreamEvent: handleStreamEvent,
+                onSystemNote: handleSystemNote,
+                onAgentResult: handleAgentResult,
+              },
+              controller.signal
+            )
+          : engine.runSingleTurn(
+              route.agent,
+              route.prompt,
+              {
+                onStreamEvent: handleStreamEvent,
+                onSystemNote: handleSystemNote,
+                onAgentResult: handleAgentResult,
+              },
+              controller.signal,
+              { modelOverride: route.modelOverride }
+            );
+
+      void taskPromise.finally(() => {
+        setLiveStatuses(createInitialLiveStatuses());
+        setIsBusy(false);
+        abortRef.current = null;
+      });
+    },
+    [
+      appendTimeline,
+      engine,
+      handleAgentResult,
+      handleStreamEvent,
+      handleSystemNote,
+      leadAgent,
+      runSlashCommand,
+    ]
+  );
+
+  const handleApplyModelPicker = useCallback(
+    (params: {
+      agent: AgentId;
+      model: string | undefined;
+      effort: EffortLevel | undefined;
+      switchLead: boolean;
+    }) => {
+      engine.setAgentModel(params.agent, params.model);
+      engine.setAgentEffort(params.agent, params.effort);
+      setModels(engine.getAllModels());
+      setEfforts(engine.getAllEfforts());
+
+      if (params.switchLead) {
+        engine.setLeadAgent(params.agent);
+        setLeadAgent(params.agent);
+      }
+
+      saveUserPreferences({
+        defaultAgent: params.switchLead ? params.agent : undefined,
+        models: { [params.agent]: params.model },
+        efforts: { [params.agent]: params.effort },
+      });
+
+      setShowModelPicker(false);
+      appendTimeline({
+        role: "system",
+        workflowTag: "model",
+        content: `已更新 ${AGENT_META[params.agent].name} 配置为 [${formatModelBadge(
+          params.agent,
+          params.model,
+          params.effort
+        )}]${params.switchLead ? " 并设为主控 Agent" : ""}。`,
+      });
+    },
+    [appendTimeline, engine]
+  );
+
+  return (
+    <Box flexDirection="column" paddingX={1}>
+      <TimelineView items={timeline} liveStatuses={liveStatuses} />
+      {team ? <TeamPanel progress={team} stopping={stopping} /> : <HeaderBar
+        cwd={cwd}
+        gitBranch={gitBranch}
+        leadAgent={leadAgent}
+        mode={mode}
+        useWorktree={useWorktree}
+        enableSubagents={enableSubagents}
+        health={health}
+        models={models}
+        efforts={efforts}
+      />}
+      {showModelPicker ? (
+        <ModelPicker
+          initialAgent={leadAgent}
+          currentModels={models}
+          currentEfforts={efforts}
+          onApply={handleApplyModelPicker}
+          onClose={() => setShowModelPicker(false)}
+        />
+      ) : (
+        <PromptInput
+          leadAgent={leadAgent}
+          mode={mode}
+          isBusy={isBusy}
+          teamActive={!!team}
+          onSubmit={handleSubmit}
+          onToggleMode={handleToggleMode}
+          onCancelBusy={handleCancelBusy}
+          onExit={handleExit}
+        />
+      )}
+    </Box>
+  );
+};

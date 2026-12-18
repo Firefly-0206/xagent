@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.xagent/worktrees/
+.xagent/logs/
+*.log
+.DS_Store
+.xagent.json

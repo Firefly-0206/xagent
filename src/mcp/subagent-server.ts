@@ -1,0 +1,328 @@
+#!/usr/bin/env node
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+import { loadConfig } from "../config.js";
+import { MODEL_CATALOG, parseEffortLevel, resolveModelInput } from "../models.js";
+import { createProviders } from "../providers/index.js";
+import { ProjectMemory } from "../orchestrator/project-memory.js";
+import {
+  AGENT_META,
+  type AgentId,
+  type EffortLevel,
+  type PermissionMode,
+  type ProviderAdapter,
+  type RunTurnResult,
+} from "../types.js";
+
+export interface SubagentServerContext {
+  cwd: string;
+  parentMode: PermissionMode;
+  depth: number;
+  providers: Record<AgentId, ProviderAdapter>;
+}
+
+function formatSubagentReport(
+  roleLabel: string | undefined,
+  res: RunTurnResult
+): string {
+  const header = [
+    `### 子代理结果: ${AGENT_META[res.agent].name}${res.modelUsed ? ` (${res.modelUsed})` : ""}${
+      roleLabel ? ` — 角色: ${roleLabel}` : ""
+    }`,
+    `- 状态: ${res.ok ? "成功" : "失败"} (${(res.durationMs / 1000).toFixed(1)}s)`,
+  ];
+
+  if (res.toolCalls.length > 0) {
+    header.push(
+      `- 执行的工具 (${res.toolCalls.length}): ${res.toolCalls
+        .slice(0, 8)
+        .map((t) => `${t.toolName}${t.summary ? `(${t.summary})` : ""}`)
+        .join(", ")}`
+    );
+  }
+
+  const body = res.ok ? res.text.trim() : `错误: ${res.error ?? "未知错误"}`;
+  return `${header.join("\n")}\n\n${body}`;
+}
+
+export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
+  const memory = new ProjectMemory(ctx.cwd);
+  // A tool caller may supply an arbitrary working directory. Never look up another project's notes.
+  const contextFor = (task: string, cwd?: string) => {
+    if (cwd?.trim() && cwd.trim() !== ctx.cwd) return undefined;
+    try { return memory.context(task) || undefined; }
+    catch { return undefined; }
+  };
+  const server = new McpServer({
+    name: "xagent_subagents",
+    version: "0.1.0",
+  });
+
+  server.registerTool(
+    "list_available_subagents",
+    {
+      title: "List Available Cross-Model Subagents",
+      description:
+        "列出当前机器上已就绪可调用的跨厂商官方 CLI 子代理（Claude Code、OpenAI Codex、Google Antigravity）及其可选模型列表。",
+      inputSchema: {},
+    },
+    async () => {
+      const [claude, codex, agy] = await Promise.all([
+        ctx.providers.claude.checkHealth(),
+        ctx.providers.codex.checkHealth(),
+        ctx.providers.agy.checkHealth(),
+      ]);
+
+      const healthMap = { claude, codex, agy };
+      const lines: string[] = [
+        `当前工作区: ${ctx.cwd}`,
+        `父会话最高权限: ${ctx.parentMode} (当父会话为 readonly 时，所有子代理强制只读)`,
+        "",
+      ];
+
+      for (const id of ["claude", "codex", "agy"] as AgentId[]) {
+        const h = healthMap[id];
+        const models = MODEL_CATALOG[id]
+          .filter((p) => p.id !== "default")
+          .map((p) => `${p.id} (${p.label})`)
+          .join(", ");
+        lines.push(
+          `- **${id}** (${AGENT_META[id].name}): ${h.available ? "✔ 可用" : "✖ 未就绪"} — ${h.readyMessage}`
+        );
+        lines.push(`  常用模型: ${models}`);
+      }
+
+      return {
+        content: [{ type: "text", text: lines.join("\n") }],
+      };
+    }
+  );
+
+  server.registerTool(
+    "delegate_to_subagent",
+    {
+      title: "Delegate Task to Another AI Model Subagent",
+      description:
+        "将子任务委派给指定的官方客户端与具体模型作为子代理执行（如委派给 claude 的 opus-5.5/fable、codex 的 gpt-6-astra/gpt-6.1-sol、或 agy 的 gemini-4-carbon/gemini-4-neon）。子代理在独立干净会话中运行，请在 task 中写明完整上下文与期望输出。",
+      inputSchema: {
+        agent: z
+          .enum(["claude", "codex", "agy"])
+          .describe("目标子代理客户端: claude | codex | agy"),
+        task: z
+          .string()
+          .min(1)
+          .describe("给子代理的完整任务说明、相关文件路径与输出格式要求"),
+        model: z
+          .string()
+          .optional()
+          .describe(
+            "可选具体模型名或简称，例如 gpt-6.2-sol, 6.2Sol, gpt-6.2-astra, opus-5.5, fable, gemini-4-carbon, neon"
+          ),
+        effort: z
+          .enum(["low", "medium", "high", "xhigh", "max"])
+          .optional()
+          .describe("可选推理思考深度: low | medium | high | xhigh | max"),
+        mode: z
+          .enum(["readonly", "write"])
+          .optional()
+          .describe("子代理权限模式，默认 readonly（只读分析/审查）；需要子代理直接创建或修改文件时传 write"),
+        cwd: z
+          .string()
+          .optional()
+          .describe("可选子代理工作目录（默认继承当前项目目录；如要在桌面创建文件可直接传桌面路径）"),
+        addDirs: z
+          .array(z.string())
+          .optional()
+          .describe("可选额外允许读写的目录路径列表（例如用户桌面路径 C:\\Users\\...\\Desktop）"),
+        role: z
+          .string()
+          .optional()
+          .describe("可选角色头衔，如 Security Auditor / Python Developer"),
+      },
+    },
+    async (args) => {
+      if (ctx.depth >= 1) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "已阻止嵌套子代理递归调用（当前深度 >= 1），请直接完成当前子任务。",
+            },
+          ],
+        };
+      }
+
+      const requestedMode: PermissionMode = args.mode ?? "readonly";
+      const effectiveMode: PermissionMode =
+        ctx.parentMode === "readonly" ? "readonly" : requestedMode;
+
+      const modelOverride = args.model
+        ? resolveModelInput(args.model, args.agent).modelId
+        : undefined;
+      const effortParsed = args.effort ? parseEffortLevel(args.effort) : undefined;
+      const effortOverride: EffortLevel | undefined =
+        effortParsed && effortParsed !== "default" ? effortParsed : undefined;
+
+      const rolePrefix = args.role ? `你的角色定位: ${args.role}\n\n` : "";
+
+      const res = await ctx.providers[args.agent].runTurn({
+        systemContext: contextFor(args.task, args.cwd),
+        prompt: `${rolePrefix}${args.task}`,
+        cwd: args.cwd?.trim() || ctx.cwd,
+        addDirs: args.addDirs,
+        mode: effectiveMode,
+        freshSession: true,
+        allowSubagents: false,
+        modelOverride,
+        effortOverride,
+      });
+
+      return {
+        isError: !res.ok,
+        content: [
+          {
+            type: "text",
+            text: formatSubagentReport(args.role, res),
+          },
+        ],
+      };
+    }
+  );
+
+  server.registerTool(
+    "parallel_subagents",
+    {
+      title: "Run Multiple Heterogeneous Model Subagents in Parallel",
+      description:
+        "并行启动 1~4 个不同模型子代理同时执行独立分析、审查或检索（例如同时让 Codex 查并发边界 + 让 Gemini 4 Carbon 评估架构方案），并在全部完成后汇总返回。",
+      inputSchema: {
+        subtasks: z
+          .array(
+            z.object({
+              agent: z.enum(["claude", "codex", "agy"]),
+              role: z.string().optional(),
+              model: z.string().optional(),
+              effort: z.enum(["low", "medium", "high", "xhigh", "max"]).optional(),
+              mode: z.enum(["readonly", "write"]).optional(),
+              cwd: z.string().optional(),
+              addDirs: z.array(z.string()).optional(),
+              task: z.string().min(1),
+            })
+          )
+          .min(1)
+          .max(4)
+          .describe("要并行执行的子代理任务列表（最多 4 个）"),
+      },
+    },
+    async ({ subtasks }) => {
+      if (ctx.depth >= 1) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "已阻止嵌套子代理递归调用（当前深度 >= 1），请直接完成当前子任务。",
+            },
+          ],
+        };
+      }
+
+      const executeItem = async (item: (typeof subtasks)[number], forceReadonly: boolean) => {
+        const reqMode: PermissionMode = forceReadonly
+          ? "readonly"
+          : item.mode ?? "readonly";
+        const effectiveMode: PermissionMode =
+          ctx.parentMode === "readonly" ? "readonly" : reqMode;
+        const modelOverride = item.model
+          ? resolveModelInput(item.model, item.agent).modelId
+          : undefined;
+        const effortParsed = item.effort ? parseEffortLevel(item.effort) : undefined;
+        const effortOverride: EffortLevel | undefined =
+          effortParsed && effortParsed !== "default" ? effortParsed : undefined;
+        const rolePrefix = item.role ? `你的角色定位: ${item.role}\n\n` : "";
+
+        const res = await ctx.providers[item.agent].runTurn({
+          systemContext: contextFor(item.task, item.cwd),
+          prompt: `${rolePrefix}${item.task}`,
+          cwd: item.cwd?.trim() || ctx.cwd,
+          addDirs: item.addDirs,
+          mode: effectiveMode,
+          freshSession: true,
+          allowSubagents: false,
+          modelOverride,
+          effortOverride,
+        });
+
+        return formatSubagentReport(item.role, res);
+      };
+
+      // Read-only subtasks run concurrently; if multiple write subtasks are requested, serialize writes safely
+      const writeCount = subtasks.filter((s) => s.mode === "write").length;
+      let reports: string[];
+
+      if (writeCount <= 1 || ctx.parentMode === "readonly") {
+        reports = await Promise.all(subtasks.map((s) => executeItem(s, false)));
+      } else {
+        reports = [];
+        for (const s of subtasks) {
+          reports.push(await executeItem(s, false));
+        }
+      }
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: reports.join("\n\n---\n\n"),
+          },
+        ],
+      };
+    }
+  );
+
+  return server;
+}
+
+export async function startStdioSubagentServer(): Promise<void> {
+  const cwd = process.env.XAGENT_WORK_CWD || process.cwd();
+  const parentMode: PermissionMode =
+    process.env.XAGENT_PARENT_MODE === "readonly" ? "readonly" : "write";
+  const depth = Number(process.env.XAGENT_SUBAGENT_DEPTH || "0");
+
+  // Force child adapters spawned by this MCP server to run at depth + 1 (no nested subagent recursion)
+  process.env.XAGENT_SUBAGENT_DEPTH = String(depth + 1);
+
+  const config = loadConfig(cwd);
+  const providers = createProviders(config);
+  const server = createSubagentMcpServer({
+    cwd,
+    parentMode,
+    depth,
+    providers,
+  });
+
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+const isDirectEntry = (() => {
+  try {
+    if (!process.argv[1]) return false;
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return process.argv[1]?.includes("subagent-server") ?? false;
+  }
+})();
+
+if (isDirectEntry) {
+  startStdioSubagentServer().catch((err) => {
+    process.stderr.write(
+      `[xagent_subagents MCP error] ${err instanceof Error ? err.stack ?? err.message : String(err)}\n`
+    );
+    process.exit(1);
+  });
+}

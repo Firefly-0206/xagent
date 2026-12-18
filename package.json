@@ -1,0 +1,38 @@
+{
+  "name": "xagent-cli",
+  "version": "0.1.0",
+  "description": "Multi-agent coding CLI orchestrating Claude Code, OpenAI Codex, and Google Antigravity",
+  "license": "MIT",
+  "files": ["bin/xagent.js", "LICENSE", "dist/**/*.js", "bridges/antigravity_bridge.py", ".xagent.example.json"],
+  "type": "module",
+  "bin": {
+    "xagent": "./bin/xagent.js"
+  },
+  "scripts": {
+    "start": "tsx src/cli.tsx",
+    "dev": "tsx watch src/cli.tsx",
+    "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:stress": "npm run build && node --expose-gc scripts/stress.mjs",
+    "doctor": "tsx src/cli.tsx doctor"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "chalk": "^5.4.1",
+    "ink": "^5.1.0",
+    "react": "^18.3.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "@types/react": "^18.3.18",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.7"
+  }
+}

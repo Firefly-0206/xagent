@@ -1,0 +1,517 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { describe, expect, it } from "vitest";
+import { createSubagentMcpServer } from "../src/mcp/subagent-server.js";
+import { resolveAgyCliModelFlag, resolveModelInput } from "../src/models.js";
+import { SharedBlackboard } from "../src/orchestrator/blackboard.js";
+import {
+  extractTeamPlanJson,
+  OrchestratorEngine,
+  parsePromptRouting,
+} from "../src/orchestrator/engine.js";
+import {
+  createAgyCliParserState,
+  parseAgyJsonLine,
+} from "../src/providers/antigravity.js";
+import {
+  createClaudeParserState,
+  parseClaudeJsonLine,
+} from "../src/providers/claude.js";
+import {
+  buildCodexExecArgs,
+  createCodexParserState,
+  parseCodexJsonLine,
+} from "../src/providers/codex.js";
+import type {
+  AgentId,
+  EffortLevel,
+  ProviderAdapter,
+  RunTurnOptions,
+  RunTurnResult,
+} from "../src/types.js";
+
+function createMockProvider(
+  id: AgentId,
+  responder: (opts: RunTurnOptions) => string
+): ProviderAdapter {
+  let session: string | undefined;
+  let activeModel: string | undefined;
+  let activeEffort: EffortLevel | undefined;
+  return {
+    id,
+    async checkHealth() {
+      return {
+        agent: id,
+        available: true,
+        backend: `mock-${id}`,
+        readyMessage: "ready",
+      };
+    },
+    async runTurn(options: RunTurnOptions): Promise<RunTurnResult> {
+      session = `${id}-session-1`;
+      const modelUsed = options.modelOverride ?? activeModel;
+      options.onEvent?.({ type: "init", agent: id, sessionId: session, model: modelUsed });
+      const text = responder(options);
+      options.onEvent?.({ type: "text", agent: id, text });
+      options.onEvent?.({
+        type: "done",
+        agent: id,
+        fullText: text,
+        sessionId: session,
+        durationMs: 12,
+      });
+      return {
+        agent: id,
+        modelUsed,
+        ok: true,
+        text,
+        thinking: "",
+        toolCalls: [],
+        sessionId: session,
+        durationMs: 12,
+      };
+    },
+    async resetSession() {
+      session = undefined;
+    },
+    getSessionId() {
+      return session;
+    },
+    getModel() {
+      return activeModel;
+    },
+    setModel(m) {
+      activeModel = m;
+    },
+    getEffort() {
+      return activeEffort;
+    },
+    setEffort(e) {
+      activeEffort = e;
+    },
+  };
+}
+
+describe("Antigravity agy CLI stream-json parser", () => {
+  it("parses init conversation_id, step_update text_delta/thought_delta, and result", () => {
+    const state = createAgyCliParserState();
+    parseAgyJsonLine(
+      JSON.stringify({
+        event: "init",
+        conversation_id: "conv-agy-001",
+        model: "gemini-4-carbon",
+      }),
+      state
+    );
+    parseAgyJsonLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          thought_delta: "Analyzing architecture...",
+          text_delta: "Hello from ",
+        },
+      }),
+      state
+    );
+    parseAgyJsonLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          text_delta: "Gemini 4 Carbon!",
+        },
+      }),
+      state
+    );
+    parseAgyJsonLine(
+      JSON.stringify({
+        event: "result",
+        result: { status: "SUCCESS", response: "Hello from Gemini 4 Carbon!", usage: { total_tokens: 120 } },
+      }),
+      state
+    );
+
+    expect(state.conversationId).toBe("conv-agy-001");
+    expect(state.model).toBe("gemini-4-carbon");
+    expect(state.fullThinking).toBe("Analyzing architecture...");
+    expect(state.fullText).toBe("Hello from Gemini 4 Carbon!");
+  });
+});
+
+describe("Claude stream-json NDJSON parser", () => {
+  it("deduplicates streaming deltas against final assistant message and captures session_id", () => {
+    const state = createClaudeParserState();
+    parseClaudeJsonLine(
+      JSON.stringify({
+        type: "system",
+        subtype: "init",
+        session_id: "claude-sess-42",
+        model: "claude-sonnet",
+      }),
+      state
+    );
+    parseClaudeJsonLine(
+      JSON.stringify({
+        type: "stream_event",
+        event: {
+          type: "content_block_delta",
+          delta: { type: "text_delta", text: "Hello " },
+        },
+      }),
+      state
+    );
+    parseClaudeJsonLine(
+      JSON.stringify({
+        type: "stream_event",
+        event: {
+          type: "content_block_delta",
+          delta: { type: "text_delta", text: "world!" },
+        },
+      }),
+      state
+    );
+    // Completed assistant message should NOT duplicate already streamed text, but SHOULD capture tool_use
+    parseClaudeJsonLine(
+      JSON.stringify({
+        type: "assistant",
+        session_id: "claude-sess-42",
+        message: {
+          content: [
+            { type: "text", text: "Hello world!" },
+            { type: "tool_use", name: "Read", input: { file_path: "src/cli.tsx" } },
+          ],
+        },
+      }),
+      state
+    );
+    parseClaudeJsonLine(
+      JSON.stringify({
+        type: "result",
+        is_error: false,
+        result: "Hello world!",
+        session_id: "claude-sess-42",
+      }),
+      state
+    );
+
+    expect(state.sessionId).toBe("claude-sess-42");
+    expect(state.fullText).toBe("Hello world!");
+    expect(state.toolCalls).toEqual([{ toolName: "Read", summary: "src/cli.tsx" }]);
+  });
+});
+
+describe("Codex JSONL parser", () => {
+  it("extracts thread_id, incremental agent_message deltas, reasoning, and shell commands", () => {
+    const state = createCodexParserState();
+    parseCodexJsonLine(
+      JSON.stringify({ type: "thread.started", thread_id: "th_999" }),
+      state
+    );
+    parseCodexJsonLine(
+      JSON.stringify({
+        type: "item.completed",
+        item: { id: "r1", type: "reasoning", text: "Checking files..." },
+      }),
+      state
+    );
+    parseCodexJsonLine(
+      JSON.stringify({
+        type: "item.started",
+        item: { id: "c1", type: "command_execution", command: "git status" },
+      }),
+      state
+    );
+    parseCodexJsonLine(
+      JSON.stringify({
+        type: "item.updated",
+        item: { id: "m1", type: "agent_message", text: "Part A" },
+      }),
+      state
+    );
+    parseCodexJsonLine(
+      JSON.stringify({
+        type: "item.completed",
+        item: { id: "m1", type: "agent_message", text: "Part A + Part B" },
+      }),
+      state
+    );
+
+    expect(state.threadId).toBe("th_999");
+    expect(state.fullThinking).toBe("Checking files...");
+    expect(state.fullText).toBe("Part A + Part B");
+    expect(state.toolCalls).toEqual([{ toolName: "shell", summary: "git status" }]);
+  });
+
+  it("builds modern codex exec args without legacy --full-auto and keeps options before resume session id", () => {
+    expect(buildCodexExecArgs({ mode: "write" })).toEqual([
+      "exec",
+      "--json",
+      "--skip-git-repo-check",
+      "--sandbox",
+      "workspace-write",
+      "-",
+    ]);
+    expect(buildCodexExecArgs({ mode: "readonly" })).toEqual([
+      "exec",
+      "--json",
+      "--skip-git-repo-check",
+      "--sandbox",
+      "read-only",
+      "-",
+    ]);
+    expect(
+      buildCodexExecArgs({
+        mode: "write",
+        threadId: "uuid-123",
+        model: "gpt-6-astra",
+        effort: "max",
+      })
+    ).toEqual([
+      "exec",
+      "resume",
+      "--json",
+      "--skip-git-repo-check",
+      "-c",
+      'sandbox_mode="workspace-write"',
+      "--model",
+      "gpt-6-astra",
+      "-c",
+      'model_reasoning_effort="xhigh"',
+      "uuid-123",
+      "-",
+    ]);
+  });
+
+  it("pins the sandbox on resumed codex turns so READONLY is never lost", () => {
+    const ro = buildCodexExecArgs({ mode: "readonly", threadId: "t1" });
+    expect(ro).toContain('sandbox_mode="read-only"');
+    expect(ro.slice(-2)).toEqual(["t1", "-"]);
+
+    const rw = buildCodexExecArgs({
+      mode: "write",
+      threadId: "t1",
+      addDirs: ["C:\\Users\\me\\Desktop"],
+    });
+    expect(rw).toContain('sandbox_mode="workspace-write"');
+    expect(rw).toContain(
+      'sandbox_workspace_write.writable_roots=["C:\\\\Users\\\\me\\\\Desktop"]'
+    );
+  });
+});
+
+describe("SharedBlackboard delta handoff", () => {
+  it("only sends unseen turns from other agents to save quota", () => {
+    const bb = new SharedBlackboard();
+    bb.recordTurn("claude", "Design auth", "Use JWT + HttpOnly cookie");
+
+    // Claude already knows its own turn
+    expect(bb.buildDeltaHandoff("claude")).toBeUndefined();
+
+    // Codex has not seen Claude's turn yet
+    const codexHandoff = bb.buildDeltaHandoff("codex");
+    expect(codexHandoff).toContain("Use JWT + HttpOnly cookie");
+
+    bb.recordTurn("codex", "Review auth", "Add CSRF token check");
+    // Now Claude should only get Codex's new turn
+    const claudeDelta = bb.buildDeltaHandoff("claude");
+    expect(claudeDelta).toContain("Add CSRF token check");
+    expect(claudeDelta).not.toContain("Use JWT + HttpOnly cookie");
+  });
+});
+
+describe("Routing & Multi-Agent Orchestrator workflows", () => {
+  it("parses @mentions, @agent:model overrides, and @all cleanly", () => {
+    expect(parsePromptRouting("@codex fix bug", "claude")).toEqual({
+      kind: "single",
+      agent: "codex",
+      modelOverride: undefined,
+      prompt: "fix bug",
+    });
+    expect(parsePromptRouting("@claude:opus-5.5 refactor parser", "codex")).toEqual({
+      kind: "single",
+      agent: "claude",
+      modelOverride: "claude-opus-5-5",
+      prompt: "refactor parser",
+    });
+    expect(parsePromptRouting("@antigravity:carbon optimize UI", "claude")).toEqual({
+      kind: "single",
+      agent: "agy",
+      modelOverride: "gemini-4-carbon",
+      prompt: "optimize UI",
+    });
+    expect(parsePromptRouting("@all compare SQLite vs Postgres", "claude")).toEqual({
+      kind: "council",
+      prompt: "compare SQLite vs Postgres",
+    });
+  });
+
+  it("resolves friendly model names like 6.2Sol, Opus 5.5, Gemini 4 Carbon, and GPT-6.2-Astra", () => {
+    expect(resolveModelInput("6.2Sol")).toEqual({
+      agent: "codex",
+      modelId: "gpt-6.2-sol",
+      displayLabel: "GPT-6.2-Sol",
+    });
+    expect(resolveModelInput("Opus 5.5")).toEqual({
+      agent: "claude",
+      modelId: "claude-opus-5-5",
+      displayLabel: "Claude Opus 5.5",
+    });
+    expect(resolveModelInput("Gemini 4 Carbon")).toEqual({
+      agent: "agy",
+      modelId: "gemini-4-carbon",
+      displayLabel: "Gemini 4 Carbon",
+    });
+    expect(resolveModelInput("astra")).toEqual({
+      agent: "codex",
+      modelId: "gpt-6.2-astra",
+      displayLabel: "GPT-6.2-Astra",
+    });
+    expect(resolveAgyCliModelFlag("gemini-4-carbon", "medium")).toEqual({
+      modelArg: "gemini-4-carbon-medium",
+    });
+    expect(resolveAgyCliModelFlag("gemini-4-carbon", "xhigh")).toEqual({
+      modelArg: "gemini-4-carbon-high",
+    });
+  });
+
+  it("extracts structured JSON team plans", () => {
+    const raw = `Here is the plan:\n\`\`\`json\n{"summary":"ok","subtasks":[{"id":"s1","title":"API","assignee":"codex","prompt":"Write API"}]}\n\`\`\``;
+    const plan = extractTeamPlanJson(raw, ["claude", "codex", "agy"]);
+    expect(plan).toHaveLength(1);
+    expect(plan?.[0].assignee).toBe("codex");
+  });
+
+  it("runs parallel council across all 3 agents plus synthesis", async () => {
+    const engine = new OrchestratorEngine({
+      cwd: process.cwd(),
+      config: {
+        defaultAgent: "claude",
+        defaultMode: "write",
+        useWorktreeForTeam: false,
+        enableSubagents: true,
+        maxContextHandoffChars: 4000,
+        binaries: {},
+        models: {},
+        efforts: {},
+      },
+      providers: {
+        claude: createMockProvider("claude", (opts) =>
+          opts.prompt.includes("首席架构师") ? "SYNTHESIS_OK" : "CLAUDE_VIEW"
+        ),
+        codex: createMockProvider("codex", () => "CODEX_VIEW"),
+        agy: createMockProvider("agy", () => "AGY_VIEW"),
+      },
+    });
+
+    const results = await engine.runCouncil("How to structure cache?");
+    expect(results).toHaveLength(4); // 3 parallel opinions + 1 lead synthesis
+    expect(results[3].text).toBe("SYNTHESIS_OK");
+  });
+});
+
+describe("Cross-Model Subagent MCP Server (JSON-RPC roundtrip)", () => {
+  it("delegates single and parallel tasks across models, resolves aliases, and enforces readonly cap", async () => {
+    const capturedOpts: Array<{ agent: AgentId; opts: RunTurnOptions }> = [];
+    const providers: Record<AgentId, ProviderAdapter> = {
+      claude: createMockProvider("claude", (opts) => {
+        capturedOpts.push({ agent: "claude", opts });
+        return "CLAUDE_SUB_DONE";
+      }),
+      codex: createMockProvider("codex", (opts) => {
+        capturedOpts.push({ agent: "codex", opts });
+        return "CODEX_SUB_DONE";
+      }),
+      agy: createMockProvider("agy", (opts) => {
+        capturedOpts.push({ agent: "agy", opts });
+        return "AGY_CARBON_SUB_DONE";
+      }),
+    };
+
+    const mcpServer = createSubagentMcpServer({
+      cwd: process.cwd(),
+      parentMode: "readonly", // Parent is readonly -> must cap subagent write requests to readonly!
+      depth: 0,
+      providers,
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-host", version: "1.0.0" });
+
+    await Promise.all([
+      mcpServer.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    const toolsList = await client.listTools();
+    expect(toolsList.tools.map((t) => t.name)).toEqual([
+      "list_available_subagents",
+      "delegate_to_subagent",
+      "parallel_subagents",
+    ]);
+
+    // 1. Single delegation with shorthand model alias ("carbon" -> "gemini-4-carbon")
+    const singleRes = await client.callTool({
+      name: "delegate_to_subagent",
+      arguments: {
+        agent: "agy",
+        model: "carbon",
+        mode: "write", // Requested write, should be capped to readonly!
+        role: "Architecture Critic",
+        task: "Audit module boundaries",
+      },
+    });
+
+    const singleText = (singleRes.content as Array<{ type: string; text: string }>)[0].text;
+    expect(singleText).toContain("Antigravity (gemini-4-carbon)");
+    expect(singleText).toContain("AGY_CARBON_SUB_DONE");
+    expect(capturedOpts[0].opts.mode).toBe("readonly");
+    expect(capturedOpts[0].opts.allowSubagents).toBe(false);
+    expect(capturedOpts[0].opts.modelOverride).toBe("gemini-4-carbon");
+
+    // 2. Parallel fan-out delegation
+    const parallelRes = await client.callTool({
+      name: "parallel_subagents",
+      arguments: {
+        subtasks: [
+          { agent: "codex", model: "astra", role: "Security", task: "Check race conditions" },
+          { agent: "claude", model: "opus-5.5", role: "Logic", task: "Check state invariants" },
+        ],
+      },
+    });
+
+    const parallelText = (parallelRes.content as Array<{ type: string; text: string }>)[0].text;
+    expect(parallelText).toContain("CODEX_SUB_DONE");
+    expect(parallelText).toContain("CLAUDE_SUB_DONE");
+
+    await client.close();
+    await mcpServer.close();
+  });
+
+  it("blocks nested subagent recursion when depth >= 1", async () => {
+    const mcpServer = createSubagentMcpServer({
+      cwd: process.cwd(),
+      parentMode: "write",
+      depth: 1,
+      providers: {
+        claude: createMockProvider("claude", () => "NO"),
+        codex: createMockProvider("codex", () => "NO"),
+        agy: createMockProvider("agy", () => "NO"),
+      },
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "nested-agent", version: "1.0.0" });
+    await Promise.all([
+      mcpServer.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    const blocked = await client.callTool({
+      name: "delegate_to_subagent",
+      arguments: { agent: "codex", task: "infinite loop attempt" },
+    });
+
+    expect(blocked.isError).toBe(true);
+    await client.close();
+    await mcpServer.close();
+  });
+});

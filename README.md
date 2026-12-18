@@ -1,0 +1,196 @@
+# XAgent CLI (`xagent`)
+
+一个类似 **Claude Code CLI** 的多 Agent 协同编程终端工具，基于 **TypeScript + React + Ink** 构建，可以同时调度：
+
+- **Claude Code**（复用本地 Claude Pro / Max 订阅额度）
+- **OpenAI Codex**（复用本地 ChatGPT Plus / Pro 订阅额度）
+- **Google Antigravity**（复用本地 Antigravity 订阅额度，支持官方 `google-antigravity` Python SDK 与 `agy` CLI）
+
+## 工作方式
+
+XAgent 不直接调用模型 API，而是以子进程方式运行你本机已安装并登录的 `claude`、`codex` 和 `agy` CLI（agy 不可用且配置了 `GEMINI_API_KEY` 时，退回 `google-antigravity` Python SDK），读取它们的流式输出来驱动界面。模型调用、工具执行和登录都由这些 CLI 自己完成，XAgent 不读取或转发它们的登录凭据。
+
+因此用量计入各家的订阅额度，也受各家 CLI 自身的权限设置与使用条款约束。
+
+---
+
+## 快速开始
+
+### 1. 从源码安装并自检
+
+```bash
+npm ci
+npm run doctor
+```
+
+如果某一端尚未安装或登录，`doctor` 会给出对应的官方安装/登录命令：
+- **Claude Code**: `npm install -g @anthropic-ai/claude-code && claude login`
+- **Codex**: `npm install -g @openai/codex && codex login`
+- **Antigravity（个人订阅额度）**: PowerShell 运行 `irm https://antigravity.google/cli/install.ps1 | iex` 安装官方 `agy` CLI，随后运行一次 `agy` 完成浏览器 Google 账号登录即可绑定订阅额度（注：`google-antigravity` Python SDK 仅用于 `GEMINI_API_KEY` 计费模式）
+
+### 2. 启动类 Claude Code 交互式终端 (TUI)
+
+```bash
+npm start
+# 或者编译后通过全局/本地 bin 启动：
+npm run build
+node bin/xagent.js
+```
+
+### 3. 非交互式命令行直调
+
+```bash
+# 单次指定某一个 Agent 提问
+npx tsx src/cli.tsx ask -a claude "梳理当前目录模块职责"
+
+# 三端并行会诊 + 主架构师汇总共识
+npx tsx src/cli.tsx council "这个模块应该如何设计缓存失效策略？"
+
+# 异构多模型并行交叉 Code Review
+npx tsx src/cli.tsx review
+
+# 多 Agent 拆解 -> 编码 -> 异构模型交叉验收流水线
+npx tsx src/cli.tsx team "为配置加载模块补充参数校验和单元测试"
+```
+
+---
+
+## 交互式终端核心用法
+
+### 快捷点名路由
+- 直接输入文本：发给当前主控 Agent（自动通过 `--resume` / 守护会话保持原生多轮记忆）。
+- `@claude <内容>`：本轮交由 Claude Code 处理，并自动按需同步其他模型刚刚产生的增量上下文（共享黑板）。
+- `@codex <内容>`：本轮交由 OpenAI Codex 处理。
+- `@agy <内容>`：本轮交由 Google Antigravity 处理。
+- `@all <内容>`：等同于 `/council <内容>`，所有就绪模型只读并发分析，再由主控模型汇总共识。
+
+### 斜杠命令与快捷键
+- `Shift + Tab`：一键切换 `WRITE (读写执行)` 与 `READONLY (只读安全规划)` 模式
+- `Tab`：自动补全 `/命令` 或 `@agent`
+- `Esc`：随时安全中止正在运行的子进程
+- `/doctor`：重新检测三端官方 CLI / SDK 状态
+- `/agent <claude|codex|agy>`：切换默认主控模型
+- `/council <问题>`：多模型并行头脑风暴 + 首席架构师综合决策
+- `/subagents [on|off|install-agy]`：开启/关闭**跨模型子代理 MCP 自动挂载**（默认开启！主控模型在思考过程中可自主通过 `delegate_to_subagent` / `parallel_subagents` 拉起其他模型作为子代理；执行 `/subagents install-agy` 或 `xagent mcp-install` 还可将该能力注册进 Antigravity 配置）
+- `/review [范围]`：多模型从不同侧重点（架构逻辑、并发安全、接口一致性）交叉审查代码并去重分级汇总
+- `/team <任务>`：三阶段流水线（主控拆解 JSON 子任务 → Git Worktree 独立分支并发或按序编码 → 异构模型交叉验收）。验收按"必须修复 / 建议修复 / 可选"列出问题；有前两类时，会把问题交回负责该子任务的 Agent，在它原来的分支上修复，再复验一次（轮数见 `teamFixRounds`）
+- `/worktree [on|off]`：开关 `/team` 的 Git Worktree 隔离，默认开启，单任务也生效
+- `/status` / `/clear` / `/exit`：查看会话状态、重置上下文或退出
+
+---
+
+## 实时团队面板
+
+在交互终端运行 `/team`、`/resume` 或 `/retry` 时，面板自动显示。每个子任务占一行，同一个 Agent 同时负责多项工作时也能分别跟踪。窄屏优先保留负责人、任务名和状态。
+
+- 进度条统计当前已完成或复用的子任务数。返修中的任务会暂时退出已完成计数。全部子任务完成后仍需看集成和验收结果。
+- 面板显示当前阶段、执行者、工具名、耗时和修复轮次。启用 npm 检查后可看到当前命令。“试合并通过”仅表示 Git 合并成功，“检查通过”表示本轮运行的检查也已成功。
+- 用量在每次调用返回后更新，按输入与输出 Token 之和统计。总量包含规划、开发、接手、修复和验收，子任务行只累计该任务的调用。星号表示部分调用未上报用量，横线表示暂无数据。续跑只统计本次运行。
+- 按 Esc 暂停，等待保存进度后再输入新命令。结束后会自动显示本次摘要，输入 `/panel` 可再次查看本次启动以来最近一次运行的摘要。重启后用 `/tasks` 查询任务记录。
+
+非交互式 `xagent team` 继续输出逐条日志，便于重定向和自动化处理。
+
+## /team 智能调度
+
+默认开启。输入 `/scheduler` 或运行 `xagent scheduler` 查看分工偏好与本项目最近的执行记录。`/scheduler off` 在当前会话中使用规划模型的原始分工并关闭自动换人，`/scheduler on` 恢复智能分配。直接点名、会诊和代码审查仍使用原有路由。
+
+调度器根据子任务标题、文件提示和描述识别架构、前端、后端、测试、文档和通用任务。起始偏好为 Claude 负责架构、Codex 负责后端和测试、AGY 负责前端和文档。AGY 明确选择 Claude 或 GPT 时采用对应模型系列的偏好。这些是可调整的经验规则。每次分配都会显示候选分数和选择理由。
+
+在 `.xagent.json` 中设置 `smartScheduling: false` 可长期关闭。也可以按类型指定优先选择的客户端，例如：
+
+```json
+{
+  "smartScheduling": true,
+  "teamPreferences": {
+    "architecture": "claude",
+    "frontend": "agy",
+    "backend": "codex",
+    "tests": "codex",
+    "docs": "claude",
+    "general": "codex"
+  }
+}
+```
+
+- **分配依据**：规划建议、分工偏好、同类执行表现和本轮已分配数量共同影响得分。偏好不强制绑定。恢复任务优先沿用可用的原执行端，已完成的开发步骤仍会跳过。
+- **历史记录**：使用当前项目最近 100 条团队任务记录，每个客户端、所选模型和任务类型组合取最多 20 次执行或修复尝试，满 3 次才影响分数。成功表示该次调用正常完成，最终交付仍以集成验证和验收为准。取消、权限拒绝和额度耗尽不计入评分。关闭调度时不新增评分记录。
+- **额度**：AGY 支持读取模型组的最低剩余额度，考虑已开启的自动切组。剩余不超过 25% 时降低优先级，用完时跳过。Claude 和 Codex 根据已收到的额度错误临时跳过，未知百分比不扣分。
+- **接手边界**：隔离模式下开发或修复遇到明确额度错误或特定连接故障，且没有记录到工具调用、权限拒绝或取消时，最多自动换一个可用端，在同一 Worktree 中接手一次。不会自动合并。未开启隔离时不自动重试失败的写入。
+
+## 项目长期记忆
+
+在交互终端输入 `记住：默认使用中文回复` 可以直接保存笔记，不调用模型。希望经常带入对话的规则建议明确标为偏好。以下命令也可在命令行把 `/memory` 换成 `xagent memory` 使用。
+
+```text
+/memory add preference 代码注释用中文，变量名用英文
+/memory add decision 配置加载统一使用 Zod 校验
+/memory add pitfall Windows 上 Git 长路径可能导致试合并失败
+/memory preview 给配置加载补一个测试
+```
+
+| 命令 | 用途 |
+| --- | --- |
+| `/memory` | 查看实时概况、记忆及待确认的经验，行首为 ID |
+| `/memory search 关键词` | 查找包含指定文字的条目 |
+| `/memory add [类别] 内容` | 保存偏好 preference、决策 decision、经验 pitfall 或普通笔记 note（默认） |
+| `/memory edit ID 新内容` | 修正内容，候选仍需确认 |
+| `/memory accept ID` | 允许这条候选经验参与后续检索 |
+| `/memory forget ID` | 删除单条记忆或拒绝候选 |
+| `/memory preview 问题` | 在本地预览与问题相关的上下文 |
+| `/memory off`、`/memory on` | 在该项目中停用或启用上下文注入和自动候选，保留已有条目 |
+| `/memory clear --confirm` | 清除该项目的有效记忆和候选，不影响任务历史或实时概况 |
+
+默认开启。XAgent 每轮根据已知文件标记、常用目录和 package.json 中已知的依赖与脚本名生成简短概况。普通对话、会诊、审查、团队任务和同目录 MCP 子代理会收到相关记忆。系统以中文相邻字对和英文关键词匹配，优先考虑偏好和相关条目，最多附加 6 条，概况和条目合计限 1650 个字符。未匹配的经验不会进入上下文。
+
+团队任务修复并通过验收后，XAgent 会从验收意见中提取最多 3 条候选，包含文件、问题标题和修复建议。请核对实际改动后再确认。普通对话和模型回复不会自动写入长期记忆。
+
+**存储与隐私**：每个 Git 根目录独立保存，子目录共享。非 Git 项目按启动目录区分。条目以明文 JSON 保存于 `~/.xagent/memory/`，可用 `XAGENT_MEMORY_DIR` 指定其他受信任的本地目录。检索出的内容会随请求交给所选模型，常见凭据过滤无法覆盖所有秘密，请勿保存敏感信息。删除或停用只影响后续注入。用 `/clear` 可重置当前原生会话和共享黑板，长期记忆仍保留。
+
+## 保存与恢复团队任务
+
+`/team` 自动保存进度。重启终端后，在**原项目目录**中执行下列命令。省略 ID 时，恢复或重试最近更新且状态符合条件的任务。
+
+| 交互终端 | 命令行 | 用途 |
+| --- | --- | --- |
+| `/tasks` | `xagent tasks` | 查看任务 ID、状态、阶段和已完成的开发子任务数 |
+| `/tasks <ID>` | `xagent tasks <ID>` | 查看分工、分支、修复轮次和可用的停止原因 |
+| `/resume [ID]` | `xagent resume [ID]` | 继续已中断或未通过的任务 |
+| `/retry [ID]` | `xagent retry [ID]` | 只选择未通过的任务重试 |
+
+例如，按 Esc 暂停后可直接输入 `/resume`。命令行可用 Ctrl+C 取消。若进程意外退出，确认之前的 Agent 已停止写入再恢复。运行中和已完成的任务不能再次恢复。
+
+恢复会复用已保存的计划和成功步骤，继续未完成的开发或修复，重新执行集成检查与验收。中断的模型调用会重新发起，Agent 会先收到检查已有改动的指示。外部操作可能重复，请核查有副作用的步骤。每次重新启动可按 `teamFixRounds` 追加修复轮次。
+
+恢复要求 WRITE 模式和原有的 Worktree 设置。隔离模式会重新挂载原分支，或接管意外退出时留下的工作区。请保留未完成任务的分支。若分支丢失或不再包含已记录的提交，恢复会停止。关闭隔离时，需自行保留原工作目录中的改动，工具不会备份或回滚文件。
+
+任务记录按项目路径分组，以明文 JSON 保存在 `~/.xagent/tasks/` 下，可通过 `XAGENT_TASKS_DIR` 指定其他本地目录。记录包含需求、计划、执行回复摘要、修复意见及分支信息，可能含敏感内容。仅使用可信目录。`/clear` 不会删除任务历史。任务记录与各家 CLI 的原生会话相互独立。
+
+## 团队任务的交付与验证
+
+默认情况下，所有子任务从同一个 Git 提交开始，未提交的本地修改不会进入子任务分支。没有初始提交或创建 Worktree 失败时，任务会停止。如需直接在当前目录按序执行，可使用 `/worktree off` 或设置 `useWorktreeForTeam: false`，此时不会试合并或运行下述 npm 检查。
+
+每轮验收前，XAgent 都会在临时 Worktree 中按计划顺序试合并有改动的分支，把冲突文件和检查结果交给验收模型。临时集成分支随后清理，子任务的改动保留在各自分支。验证通过后，请在原工作区检查并按提示手动合并。如果原分支已经前进，合并结果可能不同。非交互式 `xagent team` 在任务失败、验收未完成或仍有待修复问题时以状态码 1 退出。
+
+默认只做 Git 试合并。若信任项目及新生成的脚本，可在启动前开启 npm 检查。PowerShell 示例：
+
+```powershell
+$env:XAGENT_TEAM_CHECKS = "1"
+npm start
+Remove-Item Env:XAGENT_TEAM_CHECKS
+```
+
+试合并成功后，若仓库根目录的 `package.json` 定义了相关脚本，会依次运行已有的 `typecheck`、`build`、`test`。存在 `package-lock.json` 时先运行 `npm ci --ignore-scripts --no-audit --no-fund`。每条命令限时 5 分钟，失败即停。Worktree 只隔离文件改动，脚本仍可访问本机环境，失败日志末尾会提供给验收模型。
+
+## 本地稳定性验证
+
+安装开发依赖后，运行 `npm run typecheck`、`npm test` 和 `npm run test:stress`。压力脚本会先构建项目，再用本地 Node 子进程和临时 Git 仓库测试长会话、并发输出与工作区隔离，无需模型调用。
+
+## 自定义配置（可选）
+
+可在项目根目录创建 `.xagent.json`（参考 `.xagent.example.json`）或在 `~/.xagent/config.json` 中配置自定义可执行文件路径与默认模型。
+
+- `persistOneOffSessions`（默认 `false`）：`/council`、`/review`、`/team` 和子代理这类一次性运行不会留在各家 CLI 的会话历史里（Claude 用 `--no-session-persistence`，Codex 用 `--ephemeral`，agy 没有对应参数，运行结束后用 `agy conversations clean` 删除这次新建的会话）。需要事后排查时设为 `true`。
+- `autoSwitchModelOnQuota`（默认 `true`）：agy 的额度按模型分组计算（Gemini 一组，Claude/GPT 一组）。某组用完时，XAgent 会查 `agy usage` 确认，然后改用另一组的模型重跑，并在重置前一直沿用，每次都会提示。设为 `false` 则保持报错。
+- `teamFixRounds`（默认 `1`，最多 `3`）：`/team` 验收发现需要修复的问题时，自动"修复 → 复验"的轮数。设为 `0` 只报告不修复。可选改进不会触发修复。
+- 任一 Agent 报额度用完后，`/council`、`/review`、`/team` 会在重置前跳过它并提示；直接和它对话不受影响，成功一次即解除。`/status` 和 `/doctor` 会显示 agy 的剩余额度。
+- `/usage`：查看本次启动以来各端的调用轮数与 token 用量（含 `/council`、`/review`、`/team` 内部的每次调用）。每条回答的标题行也会显示该轮用量。Claude Code 的 ≈$ 是按官方标价折算的估算值，订阅用户并不按此扣费。

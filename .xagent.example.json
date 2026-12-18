@@ -1,0 +1,13 @@
+{
+  "defaultAgent": "claude",
+  "defaultMode": "write",
+  "useWorktreeForTeam": true,
+  "maxContextHandoffChars": 6000,
+  "persistOneOffSessions": false,
+  "autoSwitchModelOnQuota": true,
+  "teamFixRounds": 1,
+  "smartScheduling": true,
+  "teamPreferences": {},
+  "binaries": {},
+  "models": {}
+}

@@ -1,0 +1,305 @@
+import "./task-env.js";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { XAgentConfig } from "../src/config.js";
+import { SharedBlackboard } from "../src/orchestrator/blackboard.js";
+import { extractTeamPlanJson, OrchestratorEngine } from "../src/orchestrator/engine.js";
+import { sanitizeRefSegment } from "../src/orchestrator/worktree.js";
+import { initialProgress, updateProgress } from "../src/ui/team-progress.js";
+import type { AgentId, ProviderAdapter, RunTurnOptions, RunTurnResult } from "../src/types.js";
+
+function mockProvider(id: AgentId, responder: (opts: RunTurnOptions) => string): ProviderAdapter {
+  return {
+    id,
+    async checkHealth() {
+      return { agent: id, available: true, backend: `mock-${id}`, readyMessage: "ready" };
+    },
+    async runTurn(options: RunTurnOptions): Promise<RunTurnResult> {
+      const text = responder(options);
+      return { agent: id, ok: true, text, thinking: "", toolCalls: [], durationMs: 1 };
+    },
+    async resetSession() {},
+    getSessionId: () => undefined,
+    getModel: () => undefined,
+    setModel() {},
+    getEffort: () => undefined,
+    setEffort() {},
+  };
+}
+
+function config(overrides: Partial<XAgentConfig> = {}): XAgentConfig {
+  return {
+    defaultAgent: "claude",
+    defaultMode: "write",
+    useWorktreeForTeam: true,
+    enableSubagents: false,
+    maxContextHandoffChars: 4000,
+    binaries: {},
+    models: {},
+    efforts: {},
+    ...overrides,
+  } as XAgentConfig;
+}
+
+function git(cwd: string, ...args: string[]): string {
+  const res = spawnSync("git", args, { cwd, encoding: "utf8" });
+  if (res.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
+  return res.stdout.trim();
+}
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  vi.unstubAllEnvs();
+  for (const d of tempDirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+describe("SharedBlackboard with fresh-session turns", () => {
+  it("does not mark fresh one-off turns as seen by the agent that produced them", () => {
+    const bb = new SharedBlackboard();
+    bb.recordTurn("claude", "[Council] cache?", "COUNCIL_SYNTHESIS", { inNativeSession: false });
+
+    // Claude's own persistent session never saw the council synthesis, so it must be handed off.
+    expect(bb.buildDeltaHandoff("claude")).toContain("COUNCIL_SYNTHESIS");
+    expect(bb.buildDeltaHandoff("codex")).toContain("COUNCIL_SYNTHESIS");
+
+    // A native turn afterwards (which received that handoff) syncs Claude.
+    bb.recordTurn("claude", "follow up", "NATIVE_ANSWER");
+    expect(bb.buildDeltaHandoff("claude")).toBeUndefined();
+  });
+});
+
+describe("team subtask id sanitizing", () => {
+  it("strips path traversal and ref-unsafe characters", () => {
+    expect(sanitizeRefSegment("../../etc/passwd")).toBe("etc-passwd");
+    expect(sanitizeRefSegment("step 1: API/DB")).toBe("step-1-API-DB");
+    expect(sanitizeRefSegment("...", "fallback")).toBe("fallback");
+    expect(sanitizeRefSegment("a".repeat(100)).length).toBeLessThanOrEqual(40);
+  });
+
+  it("sanitizes and de-duplicates ids from model plans", () => {
+    const raw = JSON.stringify({
+      subtasks: [
+        { id: "../evil", title: "A", assignee: "codex", prompt: "a" },
+        { id: "evil", title: "B", assignee: "agy", prompt: "b" },
+        { id: "", title: "C", assignee: "claude", prompt: "c" },
+      ],
+    });
+    const plan = extractTeamPlanJson(raw, ["claude", "codex", "agy"])!;
+    expect(plan.map((t) => t.id)).toEqual(["evil", "evil-2", "step-3"]);
+  });
+});
+
+describe("/team workflow", () => {
+  it("hands an exhausted agent's task to another agent on the same branch and updates the checkpoint", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "xagent-route-"));
+    tempDirs.push(cwd);
+    git(cwd, "init", "-q");
+    git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", "init");
+    const plan = { subtasks: [{ id: "api", title: "API", assignee: "codex", prompt: "build API" }] };
+    const calls: string[] = [];
+    const codex = mockProvider("codex", () => "unused");
+    codex.runTurn = async o => {
+      calls.push(o.cwd);
+      return { agent: "codex", ok: false, text: "", error: "quota exceeded", durationMs: 1, toolCalls: [], thinking: "" };
+    };
+    const engine = new OrchestratorEngine({ cwd, config: config(), providers: {
+      codex,
+      claude: mockProvider("claude", o => {
+        if (o.mode === "readonly") return JSON.stringify(plan);
+        calls.push(o.cwd);
+        writeFileSync(join(o.cwd, "api.ts"), "done");
+        return "ok";
+      }),
+      agy: mockProvider("agy", () => JSON.stringify({ summary: "ok", notes: "", issues: [] })),
+    } });
+    const notes: string[] = [];
+    let progress = initialProgress();
+    const passed = await engine.runTeamWorkflow("build", {
+      onSystemNote: n => notes.push(n),
+      onTeamEvent: event => { progress = updateProgress(progress, event); },
+    });
+    expect(progress.rows).toMatchObject([{ agent: "claude", previous: "codex", state: "完成" }]);
+    expect(progress.integration).toBe("试合并通过");
+    expect(progress.review).toBe("通过");
+    expect(progress.missing).toBe(4);
+    expect(passed, notes.join("\n")).toBe(true);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toBe(calls[0]);
+    expect(calls[0]).not.toBe(cwd);
+    expect(notes.join("\n")).toContain("codex → claude（额度用完");
+    expect(engine.listTeamTasks(engine.listTeamTasks().slice(0, 12))).toContain("[claude] API");
+    expect(git(cwd, "status", "--porcelain")).toBe("");
+  }, 30000);
+
+  it("learns from previous runs across restarts and obeys the off switch", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "xagent-history-"));
+    tempDirs.push(cwd);
+    const writers: string[] = [];
+    const make = (directory = cwd) => {
+      const codex = mockProvider("codex", () => "");
+      codex.runTurn = async o => {
+        if (o.mode === "readonly") return {
+          agent: "codex", ok: true, text: JSON.stringify({ summary: "ok", notes: "", issues: [] }),
+          durationMs: 1, toolCalls: [], thinking: "",
+        };
+        writers.push("codex");
+        return { agent: "codex", ok: false, text: "", error: "execution failed", durationMs: 1, toolCalls: [], thinking: "" };
+      };
+      const plan = { subtasks: [{ id: "api", title: "API", assignee: "claude", prompt: "build API" }] };
+      return new OrchestratorEngine({ cwd: directory, config: config({ useWorktreeForTeam: false }), providers: {
+        codex,
+        claude: mockProvider("claude", o => o.mode === "write" ? (writers.push("claude"), "ok") : JSON.stringify(plan)),
+        agy: mockProvider("agy", () => JSON.stringify({ summary: "ok", notes: "", issues: [] })),
+      } });
+    };
+    for (let i = 0; i < 3; i++) expect(await make().runTeamWorkflow("api")).toBe(false);
+    expect(await make().runTeamWorkflow("api")).toBe(true);
+    expect(make().schedulerReport()).toContain("后端 · codex (default)  0/3");
+    expect(writers).toEqual(["codex", "codex", "codex", "claude"]);
+    const fresh = mkdtempSync(join(tmpdir(), "xagent-off-"));
+    tempDirs.push(fresh);
+    const off = make(fresh);
+    off.schedulerStatus("off");
+    expect(await off.runTeamWorkflow("api")).toBe(true);
+    expect(writers).toEqual(["codex", "codex", "codex", "claude", "claude"]);
+  });
+  it("refuses to run in READONLY mode without calling any agent", async () => {
+    let calls = 0;
+    const p = (id: AgentId) => mockProvider(id, () => (calls++, "x"));
+    const notes: string[] = [];
+    const engine = new OrchestratorEngine({
+      cwd: process.cwd(),
+      config: config({ defaultMode: "readonly" }),
+      providers: { claude: p("claude"), codex: p("codex"), agy: p("agy") },
+    });
+    await engine.runTeamWorkflow("do things", { onSystemNote: (n) => notes.push(n) });
+    expect(calls).toBe(0);
+    expect(notes.join("\n")).toContain("READONLY");
+  });
+
+  it("verifies worktree branch diffs, keeps changed branches and cleans up worktrees", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "xagent-team-"));
+    tempDirs.push(repo);
+    git(repo, "init", "-q");
+    git(repo, "config", "user.name", "test");
+    git(repo, "config", "user.email", "test@example.com");
+    writeFileSync(join(repo, "base.txt"), "base\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-q", "-m", "base");
+
+    const plan = {
+      subtasks: [
+        { id: "api/../x", title: "API", assignee: "codex", prompt: "write api" },
+        { id: "docs", title: "Docs", assignee: "agy", prompt: "write docs" },
+        { id: "noop", title: "Nothing", assignee: "agy", prompt: "do nothing" },
+      ],
+    };
+    let verifyPrompt = "";
+    let verifyAddDirs: string[] = [];
+    const engine = new OrchestratorEngine({
+      cwd: repo,
+      config: config(),
+      providers: {
+        claude: mockProvider("claude", (o) => {
+          if (o.prompt.startsWith("原始需求")) {
+            verifyPrompt = o.prompt;
+            verifyAddDirs = o.addDirs ?? [];
+            return JSON.stringify({ summary: "verified", issues: [], notes: "" });
+          }
+          return "```json\n" + JSON.stringify(plan) + "\n```";
+        }),
+        codex: mockProvider("codex", (o) => {
+          writeFileSync(join(o.cwd, "api.ts"), "export const API_MARKER = 1;\n");
+          return "api done";
+        }),
+        agy: mockProvider("agy", (o) => {
+          if (o.prompt.startsWith("write docs")) {
+            writeFileSync(join(o.cwd, "DOCS.md"), "DOCS_MARKER\n");
+          }
+          return "agy done";
+        }),
+      },
+    });
+
+    const notes: string[] = [];
+    await engine.runTeamWorkflow("build it", { onSystemNote: (n) => notes.push(n) });
+
+    // The verifier sees the real changes, not the untouched main workspace.
+    expect(verifyPrompt).toContain("API_MARKER");
+    expect(verifyPrompt).toContain("DOCS_MARKER");
+    expect(verifyPrompt).toContain("尚未合并");
+    expect(verifyPrompt).toContain("试合并成功");
+    expect(verifyAddDirs).toHaveLength(2);
+
+    // Main workspace untouched; changes preserved on branches; no-op branch removed.
+    expect(existsSync(join(repo, "api.ts"))).toBe(false);
+    const branches = git(repo, "branch", "--list", "xagent/*")
+      .split("\n")
+      .map((b) => b.replace(/^[*+ ]+/, "").trim())
+      .filter(Boolean);
+    expect(branches).toHaveLength(2);
+    expect(branches.every((b) => !b.includes(".."))).toBe(true);
+    expect(branches.some((b) => b.startsWith("xagent/noop-"))).toBe(false);
+
+    // Worktrees cleaned up and `.xagent/` excluded from the user's repo.
+    expect(git(repo, "worktree", "list").split("\n")).toHaveLength(1);
+    expect(readFileSync(join(repo, ".git", "info", "exclude"), "utf8")).toContain("/.xagent/");
+    expect(git(repo, "status", "--porcelain")).toBe("");
+    expect(notes.join("\n")).toContain("git merge xagent/");
+  }, 30000);
+
+  it.each(["no-head", "single", "conflict", "failed-test"])("isolated workflow: %s", async (scenario) => {
+    const repo = mkdtempSync(join(tmpdir(), "xagent-check-"));
+    tempDirs.push(repo);
+    git(repo, "init", "-q");
+    git(repo, "config", "user.name", "test");
+    git(repo, "config", "user.email", "test@example.com");
+    vi.stubEnv("XAGENT_TEAM_CHECKS", "1");
+    const base = join(repo, "base.txt");
+    writeFileSync(base, "base\n");
+    const test = scenario === "failed-test" ? "node -e \"process.exit(1)\"" : "node -e \"process.exit(0)\"";
+    writeFileSync(join(repo, "package.json"), JSON.stringify({ scripts: { test } }));
+    if (scenario !== "no-head") {
+      git(repo, "add", "-A");
+      git(repo, "commit", "-qm", "base");
+    }
+    writeFileSync(base, "local edits\n");
+    const ids = scenario === "conflict" ? ["a", "b"] : ["a"];
+    const subtasks = ids.map((id) => ({ id, title: id, prompt: id, assignee: "codex" }));
+    let writes = 0;
+    let review = "";
+    const engine = new OrchestratorEngine({
+      cwd: repo,
+      config: config(),
+      providers: {
+        claude: mockProvider("claude", (o) => {
+          if (!o.prompt.startsWith("原始需求")) return JSON.stringify({ subtasks });
+          review = o.prompt;
+          return JSON.stringify({ summary: "verified", issues: [], notes: "" });
+        }),
+        codex: mockProvider("codex", (o) => {
+          writes++;
+          expect(o.cwd).not.toBe(repo);
+          writeFileSync(join(o.cwd, "base.txt"), o.prompt[0] + "\n");
+          return "done";
+        }),
+        agy: mockProvider("agy", () => "unused"),
+      },
+    });
+    const notes: string[] = [];
+    const passed = await engine.runTeamWorkflow("change", { onSystemNote: n => notes.push(n) });
+    expect(passed).toBe(scenario === "single");
+    expect(readFileSync(base, "utf8")).toBe("local edits\n");
+    expect(writes).toBe(scenario === "no-head" ? 0 : ids.length);
+    expect(notes.join("\n").includes("git merge xagent/")).toBe(passed);
+    if (scenario === "no-head") return;
+    expect(git(repo, "worktree", "list").split("\n")).toHaveLength(1);
+    expect(git(repo, "branch", "--list", "xagent/*").split("\n")).toHaveLength(ids.length);
+    if (scenario === "conflict") expect(review).toContain("冲突文件：\nbase.txt");
+    if (scenario === "failed-test") expect(review).toContain("npm run test 失败");
+    if (scenario === "single") expect(review).toContain("检查通过：test");
+  }, 30000);
+});

@@ -1,0 +1,1479 @@
+import { TeamStore, TeamPlanSchema, type TeamState } from "./team-state.js";
+import { observeTeamTurn, type TeamEvent } from "./team-events.js";
+import { classifyTask, handoffReason, summarizeAttempts, TeamScheduler, type Candidate } from "./scheduler.js";
+import { ProjectMemory } from "./project-memory.js";
+import { checkIntegration } from "./team-checks.js";
+import type { XAgentConfig } from "../config.js";
+import { resolveModelInput } from "../models.js";
+import {
+  AGENT_META,
+  type AgentId,
+  type EffortLevel,
+  type PermissionMode,
+  type ProviderAdapter,
+  type ProviderHealth,
+  type RunTurnOptions,
+  type RunTurnResult,
+  type StreamEvent,
+  type TeamSubtask,
+  type TurnUsage,
+} from "../types.js";
+import { parseJsonLoose } from "../providers/structured.js";
+import { formatResetTime, isQuotaError, parseQuotaReset } from "../providers/quota.js";
+import { firstLine } from "../providers/tool-summary.js";
+import { addUsage } from "../providers/usage.js";
+import {
+  mergeReviewFindings,
+  parseReviewReport,
+  renderMergedReview,
+  renderReviewReport,
+  REVIEW_JSON_SCHEMA,
+  type ReviewReport,
+} from "./review.js";
+import { SharedBlackboard } from "./blackboard.js";
+import {
+  buildTeamFixPrompt,
+  extractTeamVerdict,
+  issuesToFix,
+  renderTeamVerdict,
+  teamVerifyInstructions,
+  teamVerifyJsonSchema,
+  type TeamIssue,
+  type TeamVerdict,
+} from "./team-verify.js";
+import {
+  detectGitBranch,
+  sanitizeRefSegment,
+  WorktreeManager,
+  type FinalizedLease,
+  type WorktreeLease,
+} from "./worktree.js";
+
+// A rejected turn must not trigger worktree cleanup while sibling agents are still writing.
+async function waitForTeamTasks<T>(tasks: Promise<T>[]): Promise<T[]> {
+  const results = await Promise.allSettled(tasks);
+  return results.map((result) => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  });
+}
+
+export type PromptRoute =
+  | { kind: "single"; agent: AgentId; modelOverride?: string; prompt: string }
+  | { kind: "council"; prompt: string };
+
+export function parsePromptRouting(input: string, defaultAgent: AgentId): PromptRoute {
+  const trimmed = input.trim();
+  const match = /^@(claude|codex|agy|antigravity|all)(?::([^\s]+))?\b\s*([\s\S]*)$/i.exec(
+    trimmed
+  );
+  if (!match) {
+    return { kind: "single", agent: defaultAgent, prompt: trimmed };
+  }
+
+  const tag = match[1].toLowerCase();
+  const rawModelTag = match[2]?.trim();
+  const rest = match[3].trim();
+  const prompt = rest.length > 0 ? rest : trimmed;
+
+  if (tag === "all") {
+    return { kind: "council", prompt };
+  }
+
+  const agent: AgentId =
+    tag === "antigravity" || tag === "agy" ? "agy" : (tag as AgentId);
+
+  const modelOverride = rawModelTag
+    ? resolveModelInput(rawModelTag, agent).modelId
+    : undefined;
+
+  return { kind: "single", agent, modelOverride, prompt };
+}
+
+/**
+ * JSON Schema for the planner's answer, in the strict subset all three CLIs accept
+ * (every property required, no extra properties). Counts are enforced by zod afterwards.
+ */
+export function teamPlanJsonSchema(agents: AgentId[]): Record<string, unknown> {
+  return {
+    type: "object",
+    properties: {
+      summary: { type: "string" },
+      subtasks: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            title: { type: "string" },
+            assignee: { type: "string", enum: agents },
+            prompt: { type: "string" },
+            filesHint: { type: "array", items: { type: "string" } },
+          },
+          required: ["id", "title", "assignee", "prompt", "filesHint"],
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ["summary", "subtasks"],
+    additionalProperties: false,
+  };
+}
+
+export function extractTeamPlanJson(rawText: string, fallbackAgents: AgentId[]): TeamSubtask[] | undefined {
+  const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(rawText);
+  const candidate = fenceMatch ? fenceMatch[1].trim() : rawText.trim();
+
+  const firstBrace = candidate.indexOf("{");
+  const lastBrace = candidate.lastIndexOf("}");
+  if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
+    return undefined;
+  }
+
+  try {
+    return normalizeTeamPlan(JSON.parse(candidate.slice(firstBrace, lastBrace + 1)), fallbackAgents);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Validate a planner answer (already parsed) and turn it into safe subtasks. */
+export function normalizeTeamPlan(value: unknown, fallbackAgents: AgentId[]): TeamSubtask[] | undefined {
+  const parsed = TeamPlanSchema.safeParse(value);
+  if (!parsed.success) return undefined;
+
+  const usedIds = new Set<string>();
+  return parsed.data.subtasks.map((task, idx) => {
+    const assigned = fallbackAgents.includes(task.assignee)
+      ? task.assignee
+      : fallbackAgents[idx % fallbackAgents.length];
+    // The id comes from model output and ends up in git branch names and paths.
+    let id = sanitizeRefSegment(task.id, `step-${idx + 1}`);
+    if (usedIds.has(id)) id = `${id}-${idx + 1}`;
+    usedIds.add(id);
+    return {
+      id,
+      title: task.title,
+      assignee: assigned,
+      prompt: task.prompt,
+      filesHint: task.filesHint,
+    };
+  });
+}
+
+/**
+ * Why a WRITE turn may not have done its job, or undefined if nothing points to that.
+ * A turn can be `ok` (the agent answered) while its commands or edits were refused.
+ */
+export function describeTurnProblem(res: RunTurnResult): string | undefined {
+  if (!res.ok) {
+    return `执行失败：${firstLine(res.error ?? "", 160) || "未知错误"}`;
+  }
+  const denials = res.permissionDenials ?? [];
+  if (denials.length === 0) return undefined;
+  const shown = denials
+    .slice(0, 3)
+    .map((d) => {
+      const detail = firstLine(d.detail, 80);
+      return detail && detail !== d.toolName ? `${d.toolName}(${detail})` : d.toolName;
+    })
+    .join("；");
+  return `${denials.length} 个操作被权限拦截：${shown}${denials.length > 3 ? " 等" : ""}`;
+}
+
+interface TeamProblem {
+  sub: TeamSubtask;
+  problem: string;
+}
+
+function teamSubtaskSection(sub: TeamSubtask, res: RunTurnResult, problem?: string): string[] {
+  return [
+    `### 子任务 ${sub.id}: ${sub.title} (${AGENT_META[sub.assignee].name})`,
+    ...(problem ? [`⚠ 未完成：${problem}`] : []),
+    `执行结果:\n${res.text.slice(0, 2000)}`,
+  ];
+}
+
+/** For a re-check: what the previous round asked to fix, so the verifier checks each one. */
+function recheckLines(previous: TeamIssue[]): string[] {
+  if (previous.length === 0) return [];
+  return [
+    "\n这是修复后的复验。上一轮验收要求修复以下问题，请逐条核实是否已经修好，并检查修复有没有引入新问题；已修好的不要再列出，同一问题的剩余部分不要提高严重程度：",
+    ...previous.map((i, idx) => `${idx + 1}. [${i.subtask}] ${i.file ? `${i.file} — ` : ""}${i.title}`),
+  ];
+}
+
+function groupIssuesBySubtask(subtasks: TeamSubtask[], issues: TeamIssue[]): Array<[TeamSubtask, TeamIssue[]]> {
+  return subtasks
+    .map((sub) => [sub, issues.filter((i) => i.subtask === sub.id)] as [TeamSubtask, TeamIssue[]])
+    .filter(([, list]) => list.length > 0);
+}
+
+function problemLinesForVerifier(problems: TeamProblem[]): string[] {
+  if (problems.length === 0) return [];
+  return [
+    "\n⚠ 以下子任务的执行失败或有操作被权限拦截，其要求很可能没有落地，请逐一核实并在结论中明确指出：",
+    ...problems.map((p) => `- [${p.sub.id}] ${p.sub.title}：${p.problem}`),
+  ];
+}
+
+/**
+ * For runs that answer in a JSON schema: pass progress (tools, thinking, errors) through but not
+ * the answer text, which is raw JSON. The caller shows a rendered version via onAgentResult.
+ */
+function withoutAnswerText(
+  onEvent?: (event: StreamEvent) => void
+): ((event: StreamEvent) => void) | undefined {
+  return onEvent && ((event) => {
+    if (event.type !== "text") onEvent(event);
+  });
+}
+
+/** Readable version of a /team plan, shown instead of the planner's JSON. */
+export function renderTeamPlan(subtasks: TeamSubtask[], summary?: string): string {
+  return [
+    ...(summary ? [summary, ""] : []),
+    `拆分为 ${subtasks.length} 个子任务：`,
+    ...subtasks.flatMap((sub, i) => [
+      `${i + 1}. [${sub.id}] ${sub.title} → ${AGENT_META[sub.assignee].name}`,
+      ...(sub.filesHint && sub.filesHint.length > 0 ? [`   涉及：${sub.filesHint.join("、")}`] : []),
+    ]),
+  ].join("\n");
+}
+
+export interface OrchestratorCallbacks {
+  onTeamEvent?: (event: TeamEvent) => void;
+  onStreamEvent?: (event: StreamEvent) => void;
+  onSystemNote?: (note: string, workflowTag?: string) => void;
+  onAgentResult?: (result: RunTurnResult, workflowTag?: string) => void;
+}
+
+interface TeamRun {
+  state: TeamState;
+  store: TeamStore;
+  scheduler?: TeamScheduler;
+}
+
+export class OrchestratorEngine {
+  private readonly providers: Record<AgentId, ProviderAdapter>;
+  public readonly blackboard: SharedBlackboard;
+  public readonly memory: ProjectMemory;
+  private readonly worktrees: WorktreeManager;
+  private readonly cwd: string;
+  private leadAgent: AgentId;
+  private mode: PermissionMode;
+  private useWorktree: boolean;
+  private enableSubagents: boolean;
+  private healthCache?: Record<AgentId, ProviderHealth>;
+  /** Agents whose last run failed for lack of quota, skipped by multi-agent commands until `until`. */
+  private readonly quotaBlocks = new Map<AgentId, { until: Date; message: string }>();
+  /** Turns and tokens per agent since this engine started (every run, workflows included). */
+  private readonly usageTotals = new Map<AgentId, { turns: number; usage?: TurnUsage }>();
+  /** How many times /team hands verifier findings back to the subtask's agent before stopping. */
+  private readonly teamFixRounds: number;
+  private smartScheduling: boolean;
+  private readonly preferences: NonNullable<XAgentConfig["teamPreferences"]>;
+
+  constructor(options: {
+    cwd: string;
+    config: XAgentConfig;
+    providers: Record<AgentId, ProviderAdapter>;
+  }) {
+    this.cwd = options.cwd;
+    this.memory = new ProjectMemory(options.cwd);
+    this.providers = this.wrapProviders(options.providers);
+    this.leadAgent = options.config.defaultAgent;
+    this.mode = options.config.defaultMode;
+    this.useWorktree = options.config.useWorktreeForTeam;
+    this.smartScheduling = options.config.smartScheduling !== false;
+    this.preferences = options.config.teamPreferences ?? {};
+    this.enableSubagents = options.config.enableSubagents;
+    const rounds = Number(options.config.teamFixRounds ?? 1);
+    this.teamFixRounds = Number.isFinite(rounds) ? Math.max(0, Math.min(3, Math.floor(rounds))) : 1;
+    this.blackboard = new SharedBlackboard(options.config.maxContextHandoffChars);
+    this.worktrees = new WorktreeManager(options.cwd);
+  }
+
+  /** Without a reset time in the message, look again after this long. */
+  public static readonly QUOTA_RETRY_MS = 30 * 60_000;
+
+  private wrapProviders(providers: Record<AgentId, ProviderAdapter>): Record<AgentId, ProviderAdapter> {
+    const wrapped = {} as Record<AgentId, ProviderAdapter>;
+    for (const id of Object.keys(providers) as AgentId[]) {
+      const inner = providers[id];
+      const runTurn = async (opts: RunTurnOptions): Promise<RunTurnResult> => {
+        // Keep the original project's memory even when this turn uses a temporary checkout.
+        const res = await inner.runTurn(this.memory.withContext(opts));
+        this.recordQuotaOutcome(id, res);
+        this.recordUsage(id, res);
+        return res;
+      };
+      // Everything else goes straight to the adapter, with `this` bound to it, so state such as
+      // setModel() lands on the object that runs the turns.
+      wrapped[id] = new Proxy(inner, {
+        get(target, prop) {
+          if (prop === "runTurn") return runTurn;
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    }
+    return wrapped;
+  }
+
+  private recordQuotaOutcome(agent: AgentId, res: RunTurnResult): void {
+    if (res.ok) {
+      this.quotaBlocks.delete(agent);
+    } else if (isQuotaError(res.error)) {
+      const until =
+        parseQuotaReset(res.error ?? "") ?? new Date(Date.now() + OrchestratorEngine.QUOTA_RETRY_MS);
+      this.quotaBlocks.set(agent, { until, message: firstLine(res.error ?? "", 160) });
+    }
+  }
+
+  private recordUsage(agent: AgentId, res: RunTurnResult): void {
+    const prev = this.usageTotals.get(agent) ?? { turns: 0 };
+    this.usageTotals.set(agent, { turns: prev.turns + 1, usage: addUsage(prev.usage, res.usage) });
+  }
+
+  /** Runs and token usage per agent since start, for /usage. */
+  public getUsageTotals(): Partial<Record<AgentId, { turns: number; usage?: TurnUsage }>> {
+    return Object.fromEntries(this.usageTotals);
+  }
+
+  /** Agents currently skipped for lack of quota. */
+  public getQuotaBlocks(): Array<{ agent: AgentId; until: Date; message: string }> {
+    const now = Date.now();
+    const out: Array<{ agent: AgentId; until: Date; message: string }> = [];
+    for (const [agent, block] of this.quotaBlocks) {
+      if (block.until.getTime() <= now) {
+        this.quotaBlocks.delete(agent);
+      } else {
+        out.push({ agent, ...block });
+      }
+    }
+    return out;
+  }
+
+  /** Each provider's own quota report, where its CLI can give one. */
+  public async getQuotaSummaries(): Promise<Partial<Record<AgentId, string>>> {
+    const entries = await Promise.all(
+      (["claude", "codex", "agy"] as AgentId[]).map(async (id) => {
+        const summary = await this.providers[id].getQuotaSummary?.().catch(() => undefined);
+        return [id, summary] as const;
+      })
+    );
+    return Object.fromEntries(entries.filter(([, v]) => v)) as Partial<Record<AgentId, string>>;
+  }
+
+  public getLeadAgent(): AgentId {
+    return this.leadAgent;
+  }
+
+  public setLeadAgent(agent: AgentId): void {
+    this.leadAgent = agent;
+  }
+
+  public getMode(): PermissionMode {
+    return this.mode;
+  }
+
+  public setMode(mode: PermissionMode): void {
+    this.mode = mode;
+  }
+
+  public getUseWorktree(): boolean {
+    return this.useWorktree;
+  }
+
+  public setUseWorktree(enabled: boolean): void {
+    this.useWorktree = enabled;
+  }
+
+  public schedulerStatus(setting = ""): string {
+    if (setting === "on" || setting === "off") this.smartScheduling = setting === "on";
+    else if (setting) return "用法：/scheduler [on|off]";
+    const prefs = Object.entries(this.preferences).map(([key, id]) => key + "=" + id);
+    return this.smartScheduling
+      ? "ON · 按任务类型、规划建议、近期执行记录、额度和负载分配" + (prefs.length ? " · " + prefs.join(", ") : "")
+      : "OFF · 按规划分工执行，不自动换人";
+  }
+
+  public schedulerReport(): string {
+    try {
+      return this.schedulerStatus() + "\n" + summarizeAttempts(new TeamStore(this.cwd).recentAttempts());
+    } catch {
+      return this.schedulerStatus() + "\n无法读取当前项目的执行记录。";
+    }
+  }
+
+  private async teamCandidate(id: AgentId): Promise<Candidate> {
+    const provider = this.providers[id];
+    const model = provider.getModel() || "default";
+    if (!provider.getRemainingQuotaPct) return { id, model };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const remaining = await Promise.race([
+        provider.getRemainingQuotaPct(),
+        new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 2500); }),
+      ]);
+      if (remaining !== undefined && remaining >= 0 && remaining <= 100) return { id, model, remaining };
+    } catch { /* A missing quota report is not evidence of exhaustion. */ }
+    finally { clearTimeout(timer); }
+    return { id, model };
+  }
+
+  public getEnableSubagents(): boolean {
+    return this.enableSubagents;
+  }
+
+  public setEnableSubagents(enabled: boolean): void {
+    this.enableSubagents = enabled;
+  }
+
+  public async checkAllHealth(force = false): Promise<Record<AgentId, ProviderHealth>> {
+    if (this.healthCache && !force) {
+      return this.healthCache;
+    }
+    const [claude, codex, agy] = await Promise.all([
+      this.providers.claude.checkHealth(),
+      this.providers.codex.checkHealth(),
+      this.providers.agy.checkHealth(),
+    ]);
+    this.healthCache = { claude, codex, agy };
+    return this.healthCache;
+  }
+
+  /**
+   * Installed agents that are not out of quota. With callbacks, says which ones were skipped.
+   */
+  public async getAvailableAgents(callbacks?: OrchestratorCallbacks, workflowTag?: string): Promise<AgentId[]> {
+    const health = await this.checkAllHealth();
+    const installed = (["claude", "codex", "agy"] as AgentId[]).filter((id) => health[id].available);
+    const blocked = new Map(this.getQuotaBlocks().map((b) => [b.agent, b]));
+    const skipped = installed.filter((id) => blocked.has(id));
+    if (skipped.length > 0) {
+      callbacks?.onSystemNote?.(
+        `以下 Agent 额度已用完，本次跳过：${skipped
+          .map((id) => `${AGENT_META[id].name}（${formatResetTime(blocked.get(id)?.until)}）`)
+          .join("、")}`,
+        workflowTag
+      );
+    }
+    return installed.filter((id) => !blocked.has(id));
+  }
+
+  public async resetAllSessions(): Promise<void> {
+    this.blackboard.clear();
+    await Promise.all([
+      this.providers.claude.resetSession(),
+      this.providers.codex.resetSession(),
+      this.providers.agy.resetSession(),
+    ]);
+  }
+
+  public getActiveSessions(): Record<AgentId, string | undefined> {
+    return {
+      claude: this.providers.claude.getSessionId(),
+      codex: this.providers.codex.getSessionId(),
+      agy: this.providers.agy.getSessionId(),
+    };
+  }
+
+  public getAllModels(): Record<AgentId, string | undefined> {
+    return {
+      claude: this.providers.claude.getModel(),
+      codex: this.providers.codex.getModel(),
+      agy: this.providers.agy.getModel(),
+    };
+  }
+
+  public setAgentModel(agent: AgentId, model: string | undefined): void {
+    this.providers[agent].setModel(model);
+  }
+
+  public getAllEfforts(): Record<AgentId, EffortLevel | undefined> {
+    return {
+      claude: this.providers.claude.getEffort(),
+      codex: this.providers.codex.getEffort(),
+      agy: this.providers.agy.getEffort(),
+    };
+  }
+
+  public setAgentEffort(agent: AgentId, effort: EffortLevel | undefined): void {
+    this.providers[agent].setEffort(effort);
+  }
+
+  /**
+   * Single-agent conversation turn with automatic cross-agent context handoff.
+   */
+  public async runSingleTurn(
+    agent: AgentId,
+    prompt: string,
+    callbacks?: OrchestratorCallbacks,
+    signal?: AbortSignal,
+    overrides?: { modelOverride?: string; effortOverride?: EffortLevel }
+  ): Promise<RunTurnResult> {
+    const handoff = this.blackboard.buildDeltaHandoff(agent);
+    const result = await this.providers[agent].runTurn({
+      prompt,
+      systemContext: handoff,
+      newSessionContext: this.blackboard.buildFullHandoff(),
+      cwd: this.cwd,
+      mode: this.mode,
+      allowSubagents: this.enableSubagents,
+      modelOverride: overrides?.modelOverride,
+      effortOverride: overrides?.effortOverride,
+      signal,
+      onEvent: callbacks?.onStreamEvent,
+    });
+
+    if (result.ok && result.text.trim().length > 0) {
+      this.blackboard.recordTurn(agent, prompt, result.text);
+    }
+    callbacks?.onAgentResult?.(result);
+    // Refusals are expected in READONLY (plan mode); in WRITE they mean the work did not happen.
+    if (this.mode === "write" && result.ok) {
+      const problem = describeTurnProblem(result);
+      if (problem) {
+        callbacks?.onSystemNote?.(
+          `⚠ ${AGENT_META[agent].name} 本轮有${problem}，你要求的操作可能没有完成。`,
+          "permission"
+        );
+      }
+    }
+    return result;
+  }
+
+  /**
+   * `/council` or `@all`: Parallel multi-agent brainstorm in safe read-only mode + Lead synthesis.
+   */
+  public async runCouncil(
+    prompt: string,
+    callbacks?: OrchestratorCallbacks,
+    signal?: AbortSignal
+  ): Promise<RunTurnResult[]> {
+    const available = await this.getAvailableAgents(callbacks, "council");
+    if (available.length === 0) {
+      callbacks?.onSystemNote?.(
+        "当前没有就绪的官方 Agent CLI/SDK，请先运行 `/doctor` 查看配置指引。",
+        "council"
+      );
+      return [];
+    }
+
+    const names = available.map((a) => AGENT_META[a].name).join(" + ");
+    callbacks?.onSystemNote?.(
+      `正在启动多模型并行会诊 (${names}) [只读安全模式]...`,
+      "council"
+    );
+
+    const results = await Promise.all(
+      available.map((agent) =>
+        this.providers[agent]
+          .runTurn({
+            prompt,
+            cwd: this.cwd,
+            mode: "readonly",
+            freshSession: true,
+            signal,
+            onEvent: callbacks?.onStreamEvent,
+          })
+          .then((res) => {
+            callbacks?.onAgentResult?.(res, "council");
+            return res;
+          })
+      )
+    );
+
+    const succeeded = results.filter((r) => r.ok && r.text.trim().length > 0);
+    if (succeeded.length >= 2 && !signal?.aborted) {
+      const synthesizer: AgentId = available.includes(this.leadAgent)
+        ? this.leadAgent
+        : succeeded[0].agent;
+
+      callbacks?.onSystemNote?.(
+        `正在由 ${AGENT_META[synthesizer].name} 汇总各方观点生成共识结论...`,
+        "council-synthesis"
+      );
+
+      const synthesisPrompt = [
+        `用户问题：\n${prompt}\n`,
+        "以下是多个不同模型 Agent 的独立分析结果：",
+        ...succeeded.map(
+          (r) => `\n=== ${AGENT_META[r.agent].name} ===\n${r.text.slice(0, 4000)}`
+        ),
+        "\n请你作为首席架构师进行客观汇总：",
+        "1. **核心共识**：各方一致认同的方案要点；",
+        "2. **关键分歧与权衡**：不同模型的独特视角或方案取舍；",
+        "3. **最终推荐行动方案**：给出最稳妥、清晰的可执行步骤。",
+      ].join("\n");
+
+      const synthesisRes = await this.providers[synthesizer].runTurn({
+        prompt: synthesisPrompt,
+        cwd: this.cwd,
+        mode: "readonly",
+        freshSession: true,
+        signal,
+        onEvent: callbacks?.onStreamEvent,
+      });
+
+      if (synthesisRes.ok && synthesisRes.text.trim().length > 0) {
+        this.blackboard.recordTurn(
+          synthesizer,
+          `[Council] ${prompt}`,
+          synthesisRes.text,
+          { inNativeSession: false }
+        );
+      }
+      callbacks?.onAgentResult?.(synthesisRes, "council-synthesis");
+      results.push(synthesisRes);
+    } else if (succeeded.length === 1) {
+      this.blackboard.recordTurn(
+        succeeded[0].agent,
+        `[Council] ${prompt}`,
+        succeeded[0].text,
+        { inNativeSession: false }
+      );
+    }
+
+    return results;
+  }
+
+  /**
+   * `/review [scope]`: Heterogeneous multi-agent parallel code review.
+   */
+  public async runCrossReview(
+    scopeArg: string,
+    callbacks?: OrchestratorCallbacks,
+    signal?: AbortSignal
+  ): Promise<RunTurnResult[]> {
+    const available = await this.getAvailableAgents(callbacks, "review");
+    if (available.length === 0) {
+      callbacks?.onSystemNote?.(
+        "当前没有就绪的官方 Agent CLI/SDK，请先运行 `/doctor` 查看配置指引。",
+        "review"
+      );
+      return [];
+    }
+
+    const scopeDesc = scopeArg.trim()
+      ? `目标范围：${scopeArg.trim()}`
+      : "目标范围：当前工作区未提交的 Git 变更（若无 Git 变更则审查核心源码文件）";
+
+    const roleAngles: Record<AgentId, string> = {
+      claude: "重点关注：架构合理性、边界逻辑 Bug、错误处理完整性与可维护性。",
+      codex: "重点关注：并发/异步竞态、安全隐患、输入校验、类型与运行时异常风险。",
+      agy: "重点关注：跨模块接口一致性、性能瓶颈、边缘场景覆盖与改进建议。",
+    };
+
+    callbacks?.onSystemNote?.(
+      `正在启动交叉 Code Review (${available.map((a) => AGENT_META[a].name).join(" + ")})...`,
+      "review"
+    );
+
+    const reviews = await Promise.all(
+      available.map((agent) => {
+        const reviewPrompt = [
+          "请对当前项目执行严格的只读代码审查（Code Review）。",
+          scopeDesc,
+          roleAngles[agent],
+          "请按 CRITICAL / HIGH / MEDIUM / LOW 分级给出每个问题的文件、行号（不确定时为 null）、标题、原因与修复建议；没有发现问题时 findings 为空数组，并在 summary 中说明。",
+          "若无法使用结构化输出，请只输出一个符合上述字段（summary、findings[severity,file,line,title,detail,suggestion]）的 ```json 代码块。",
+        ].join("\n");
+
+        return this.providers[agent]
+          .runTurn({
+            prompt: reviewPrompt,
+            cwd: this.cwd,
+            mode: "readonly",
+            freshSession: true,
+            outputSchema: REVIEW_JSON_SCHEMA,
+            signal,
+            onEvent: withoutAnswerText(callbacks?.onStreamEvent),
+          })
+          .then((raw) => {
+            const report = raw.ok
+              ? parseReviewReport(raw.structured ?? parseJsonLoose(raw.text))
+              : undefined;
+            // Show a readable report instead of the raw JSON answer.
+            const res: RunTurnResult = {
+              ...raw,
+              text: report ? renderReviewReport(report) : raw.text,
+              notStreamed: true,
+            };
+            callbacks?.onAgentResult?.(res, "review");
+            return { res, report };
+          });
+      })
+    );
+    const results: RunTurnResult[] = reviews.map((r) => r.res);
+
+    const succeeded = results.filter((r) => r.ok && r.text.trim().length > 0);
+    const structuredReports = reviews.filter(
+      (r): r is { res: RunTurnResult; report: ReviewReport } => r.res.ok && r.report !== undefined
+    );
+
+    // Every reviewer answered in the schema: merge in code, no extra model call.
+    if (succeeded.length >= 2 && structuredReports.length === succeeded.length && !signal?.aborted) {
+      const reports = structuredReports.map((r) => ({ agent: r.res.agent, report: r.report }));
+      const text = renderMergedReview(mergeReviewFindings(reports), reports);
+      const owner = available.includes(this.leadAgent) ? this.leadAgent : succeeded[0].agent;
+      const merged: RunTurnResult = {
+        agent: owner,
+        modelUsed: "xagent 代码合并（未调用模型）",
+        ok: true,
+        notStreamed: true,
+        text,
+        thinking: "",
+        toolCalls: [],
+        durationMs: 0,
+      };
+      this.blackboard.recordTurn(owner, `[Review] ${scopeDesc}`, text, { inNativeSession: false });
+      callbacks?.onAgentResult?.(merged, "review-summary");
+      results.push(merged);
+      return results;
+    }
+
+    if (succeeded.length >= 2 && !signal?.aborted) {
+      const unstructured = succeeded
+        .filter((r) => !structuredReports.some((sr) => sr.res === r))
+        .map((r) => AGENT_META[r.agent].name);
+      callbacks?.onSystemNote?.(
+        `${unstructured.join("、")} 没有按要求的结构给出审查结果，改由模型合并（会多调用一次模型）。`,
+        "review"
+      );
+      const synthesizer = available.includes(this.leadAgent)
+        ? this.leadAgent
+        : succeeded[0].agent;
+
+      callbacks?.onSystemNote?.(
+        `正在由 ${AGENT_META[synthesizer].name} 去重合并交叉审查报告...`,
+        "review-summary"
+      );
+
+      const mergePrompt = [
+        `请将以下多模型独立 Code Review 报告去重合并为一份结构清晰的最终审查清单（${scopeDesc}）：`,
+        ...succeeded.map(
+          (r) => `\n=== Reviewer: ${AGENT_META[r.agent].name} ===\n${r.text.slice(0, 4000)}`
+        ),
+        "\n输出要求：按严重程度排序，标注是由哪几个模型共同发现或单独发现的问题，并给出具体修复优先级。",
+      ].join("\n");
+
+      const merged = await this.providers[synthesizer].runTurn({
+        prompt: mergePrompt,
+        cwd: this.cwd,
+        mode: "readonly",
+        freshSession: true,
+        signal,
+        onEvent: callbacks?.onStreamEvent,
+      });
+
+      if (merged.ok && merged.text.trim().length > 0) {
+        this.blackboard.recordTurn(
+          synthesizer,
+          `[Review] ${scopeDesc}`,
+          merged.text,
+          { inNativeSession: false }
+        );
+      }
+      callbacks?.onAgentResult?.(merged, "review-summary");
+      results.push(merged);
+    }
+
+    return results;
+  }
+
+  public listTeamTasks(id = ""): string {
+    try { return new TeamStore(this.cwd).describe(id); }
+    catch (error) { return "无法读取任务：" + String(error); }
+  }
+
+  public resumeTeamWorkflow(
+    action: "resume" | "retry", id = "", callbacks?: OrchestratorCallbacks, signal?: AbortSignal
+  ): Promise<boolean> {
+    return this.runTeamWorkflow("", callbacks, signal, { action, id });
+  }
+
+  public async runTeamWorkflow(
+    task: string,
+    callbacks?: OrchestratorCallbacks,
+    signal?: AbortSignal,
+    restore?: { action: "resume" | "retry"; id: string }
+  ): Promise<boolean> {
+    if (this.mode === "readonly") {
+      // /team writes code in phase 2; never silently escalate past the user's READONLY choice.
+      callbacks?.onSystemNote?.(
+        "当前处于 READONLY 只读模式，/team 需要写入代码，已取消。如需执行请先按 Shift+Tab 切换到 WRITE 模式（或在配置中将 defaultMode 设为 write）。",
+        "team"
+      );
+      return false;
+    }
+
+    try {
+      const store = new TeamStore(this.cwd);
+      const state = restore ? store.claim(restore.action, restore.id) : store.create(task, this.useWorktree);
+      if (state.isolated !== this.useWorktree) {
+        throw new Error("请先恢复原任务的隔离设置 /worktree " + (state.isolated ? "on" : "off"));
+      }
+      if (!state.isolated) {
+        const branch = detectGitBranch(this.cwd);
+        if (restore && branch !== state.workspaceBranch) throw new Error("当前分支与原任务不符，请先切回原工作分支。");
+        state.workspaceBranch = branch;
+      }
+      const ok = await store.run(state, async () => {
+        callbacks?.onTeamEvent?.({ type: "start", id: state.id, isolated: state.isolated, resumed: !!restore, round: state.round });
+        callbacks?.onSystemNote?.((restore ? "恢复任务 " : "新任务 ") + state.id + " · " + state.phase, "team");
+        return this.executeTeam(state, store, callbacks, signal);
+      }, signal);
+      callbacks?.onSystemNote?.(ok ? "任务已完成 " + state.id : "已保存进度，可执行 /resume " + state.id, "team");
+      if (ok && state.issues.length) {
+        try {
+          const count = this.memory.suggest([...(state.earlierIssues ?? []), ...state.issues]);
+          if (count) callbacks?.onSystemNote?.(`新增 ${count} 条待确认经验，请用 /memory 查看。确认前不会分享给 Agent。`, "memory");
+        } catch {
+          callbacks?.onSystemNote?.("未能保存候选经验，任务结果不受影响。", "memory");
+        }
+      }
+      return ok;
+    } catch (error) {
+      callbacks?.onSystemNote?.("任务停止：" + (error instanceof Error ? error.message : String(error)), "team");
+      return false;
+    }
+  }
+
+  private async executeTeam(
+    state: TeamState, store: TeamStore, callbacks?: OrchestratorCallbacks, signal?: AbortSignal
+  ): Promise<boolean> {
+    const task = state.task;
+    const notify = (text: string) => callbacks?.onSystemNote?.(text, "team-scheduler");
+    if (this.smartScheduling && this.healthCache) await this.checkAllHealth(true);
+    let available = await this.getAvailableAgents(callbacks, "team");
+    let scheduler: TeamScheduler | undefined;
+    if (this.smartScheduling) {
+      const candidates = await Promise.all(available.map(id => this.teamCandidate(id)));
+      for (const c of candidates) {
+        if (c.remaining !== undefined && c.remaining <= 25) {
+          notify(`${c.id} 剩余 ${c.remaining}% ，${c.remaining === 0 ? "本轮跳过" : "降低优先级"}。`);
+        }
+      }
+      const eligible = candidates.filter(c => c.remaining !== 0);
+      available = eligible.map(c => c.id);
+      scheduler = new TeamScheduler(eligible, store.recentAttempts(), this.preferences, notify);
+    }
+    if (signal?.aborted) return false;
+    const run = { state, store, scheduler };
+    if (available.length === 0) {
+      state.reason = "当前没有就绪的官方 Agent CLI/SDK，请先运行 /doctor 查看配置指引。";
+      callbacks?.onSystemNote?.(state.reason, "team");
+      return false;
+    }
+
+    const planner = available.includes(this.leadAgent) ? this.leadAgent : available[0];
+    if (!state.plan) {
+      // Phase 1: Task Decomposition
+      callbacks?.onSystemNote?.(
+        `[阶段 1/3] 主架构师 (${AGENT_META[planner].name}) 正在分析代码库并拆解多 Agent 子任务...`,
+        "team-plan"
+      );
+
+      const plannerPrompt = [
+        `我们需要多 Agent 协作完成以下开发任务：\n${task}\n`,
+        `当前可用的官方执行 Agent 列表：${available.join(", ")}`,
+        "请先快速浏览项目结构（只读），然后将任务拆解为 1 到 3 个边界清晰、互不冲突的子任务，并严格输出一个 ```json 代码块，格式如下：",
+        "```json",
+        '{',
+        '  "summary": "整体架构方案简述",',
+        '  "subtasks": [',
+        '    {',
+        '      "id": "step-1",',
+        '      "title": "子任务简短标题",',
+        `      "assignee": "${available[0]}",`,
+        '      "prompt": "给该执行 Agent 的详细开发指令与边界约束",',
+        '      "filesHint": ["涉及的文件路径"]',
+        '    }',
+        '  ]',
+        '}',
+        "```",
+      ].join("\n");
+
+      callbacks?.onTeamEvent?.({ type: "phase", phase: "规划", agent: planner });
+      const planRes = await observeTeamTurn(callbacks?.onTeamEvent, {
+        prompt: plannerPrompt,
+        outputSchema: teamPlanJsonSchema(available),
+        cwd: this.cwd,
+        mode: "readonly",
+        freshSession: true,
+        signal,
+        onEvent: withoutAnswerText(callbacks?.onStreamEvent),
+      }, opts => this.providers[planner].runTurn(opts));
+
+      if (!planRes.ok || signal?.aborted) {
+        state.reason = describeTurnProblem(planRes);
+        callbacks?.onAgentResult?.({ ...planRes, notStreamed: true }, "team-plan");
+        return false;
+      }
+
+      // Prefer the CLI-validated structured answer; the text parse covers backends without it.
+      const subtasks: TeamSubtask[] = normalizeTeamPlan(planRes.structured, available) ??
+        extractTeamPlanJson(planRes.text, available) ?? [
+        {
+          id: "step-1",
+          title: "执行核心任务实现",
+          assignee: planner,
+          prompt: task,
+        },
+      ];
+      for (const sub of subtasks) scheduler?.assign(sub, false);
+      const planSummary = (planRes.structured as { summary?: unknown } | undefined)?.summary;
+      callbacks?.onAgentResult?.(
+        {
+          ...planRes,
+          text: renderTeamPlan(subtasks, typeof planSummary === "string" ? planSummary : undefined),
+          notStreamed: true,
+        },
+        "team-plan"
+      );
+      state.plan = { subtasks };
+      state.planner = planner;
+      state.phase = "开发";
+      store.save(state);
+    } else if (scheduler) {
+      for (const sub of state.plan.subtasks) {
+        if (!Object.hasOwn(state.replies, "exec:" + sub.id)) scheduler.assign(sub, true);
+      }
+      store.save(state);
+    }
+    const { subtasks } = state.plan;
+    callbacks?.onTeamEvent?.({ type: "plan", tasks: subtasks.map(({ id, title, assignee }) => ({ id, title, assignee })) });
+    if (signal?.aborted) return false;
+
+    // Direct workspace writes only run when the user opted out of isolation.
+    if (state.isolated) {
+      const leases = this.createAllLeases(subtasks, state, store, callbacks);
+      if (!leases) return false;
+      const finalized = new Map<string, FinalizedLease>();
+      let passed = false;
+      try {
+        passed = await this.runTeamParallel(task, subtasks, leases, finalized, run, callbacks, signal);
+      } finally {
+        callbacks?.onTeamEvent?.({ type: "phase", phase: "收尾" });
+        this.cleanupLeases(leases, finalized, passed, state, store, callbacks);
+      }
+      return passed;
+    }
+
+    const { summaries: executionSummaries, problems } = await this.runTeamSequential(
+      subtasks, run,
+      callbacks,
+      signal
+    );
+    if (signal?.aborted) return false;
+    if (this.reportTeamProblems(subtasks, problems, callbacks)) return false;
+
+    const fixSummaries: string[] = [];
+    let fixProblems: TeamProblem[] = [];
+    return this.runTeamVerifyLoop(
+      state, store, task,
+      subtasks,
+      scheduler,
+      async (previous) => ({
+        ready: !problems.length && !fixProblems.length,
+        body: [
+          "各执行 Agent 已在当前工作区按序执行以下子任务：",
+          executionSummaries.join("\n\n"),
+          ...(fixSummaries.length > 0 ? ["\n修复轮的执行情况：", fixSummaries.join("\n\n")] : []),
+          ...problemLinesForVerifier([...problems, ...fixProblems]),
+          ...recheckLines(previous),
+          "\n请以只读审查者身份检查当前工作区代码改动：",
+          "1. 验证功能是否完整满足需求；",
+          "2. 指出任何遗漏或潜在 Bug；",
+          "3. 给出简洁的最终交付总结。",
+        ],
+        addDirs: [],
+      }),
+      async (toFix) => {
+        fixProblems = [];
+        // One workspace: fix one subtask at a time so agents never write the same tree at once.
+        for (const [sub, issues] of groupIssuesBySubtask(subtasks, toFix)) {
+          if (signal?.aborted) break;
+          const res = await this.runSavedStep(run, sub, "fix", callbacks, {
+            prompt: buildTeamFixPrompt(task, sub, issues),
+            cwd: this.cwd,
+            mode: "write",
+            freshSession: true,
+            signal,
+            onEvent: callbacks?.onStreamEvent,
+          });
+          const problem = signal?.aborted ? undefined : describeTurnProblem(res);
+          if (problem) fixProblems.push({ sub, problem });
+          fixSummaries.push(teamSubtaskSection(sub, res, problem).join("\n").replace("### 子任务", "### 修复子任务"));
+        }
+      },
+      callbacks,
+      signal
+    );
+  }
+
+  /** Verify; while it finds issues to fix and rounds remain, hand them back and verify again. */
+  private async runTeamVerifyLoop(
+    state: TeamState, store: TeamStore,
+    task: string,
+    subtasks: TeamSubtask[],
+    scheduler: TeamScheduler | undefined,
+    buildRequest: (previous: TeamIssue[]) => Promise<{ ready: boolean; body: string[]; addDirs: string[] }>,
+    fix: (toFix: TeamIssue[]) => Promise<void>,
+    callbacks?: OrchestratorCallbacks,
+    signal?: AbortSignal
+  ): Promise<boolean> {
+    const limit = state.round + this.teamFixRounds;
+    for (;;) {
+      if (state.phase === "修复") {
+        callbacks?.onTeamEvent?.({ type: "phase", phase: "修复", round: state.round });
+        await fix(state.issues);
+        if (signal?.aborted || state.issues.some(issue =>
+          !Object.hasOwn(state.replies, "fix:" + state.round + ":" + issue.subtask))) return false;
+      }
+      state.phase = "验收";
+      store.save(state);
+      const { ready, body, addDirs } = await buildRequest(state.issues);
+      if (signal?.aborted) return false;
+      const reviewer = await this.pickTeamReviewer(subtasks, scheduler);
+      if (!reviewer) {
+        state.reason = "暂无可用验收 Agent，稍后可从验收阶段恢复。";
+        callbacks?.onSystemNote?.(state.reason, "team-verify");
+        return false;
+      }
+      callbacks?.onTeamEvent?.({ type: "phase", phase: "验收", agent: reviewer, round: state.round });
+      const verdict = await this.runTeamVerify(task, subtasks, reviewer, body, addDirs, state.round, callbacks, signal);
+      callbacks?.onTeamEvent?.({ type: "verdict", issues: verdict ? issuesToFix(verdict).length : undefined });
+      if (!verdict || signal?.aborted) {
+        state.reason ??= "验收未返回有效结果";
+        return false;
+      }
+      const toFix = issuesToFix(verdict);
+      if (toFix.length === 0) return ready;
+      if (state.round >= limit) {
+        state.reason = toFix.map(issue => issue.title).join("；").slice(0, 300);
+        callbacks?.onSystemNote?.(
+          this.teamFixRounds === 0
+            ? `验收指出 ${toFix.length} 个需要修复的问题。自动修复已关闭（teamFixRounds = 0），请在合并前处理。`
+            : `已自动修复 ${this.teamFixRounds} 轮，复验仍指出 ${toFix.length} 个需要修复的问题，请在合并前处理。`,
+          "team-fix"
+        );
+        return false;
+      }
+      const groups = groupIssuesBySubtask(subtasks, toFix);
+      if (state.issues.length) state.earlierIssues = [...(state.earlierIssues ?? []), ...state.issues].slice(-30);
+      state.issues = toFix;
+      state.phase = "修复";
+      state.round++;
+      store.save(state);
+      callbacks?.onSystemNote?.(
+        [
+          `[修复 ${state.round}/${limit}] 验收指出 ${toFix.length} 个需要修复的问题，交回负责的 Agent 修复后再复验：`,
+          ...groups.map(([sub, list]) => `  [${sub.id}] ${AGENT_META[sub.assignee].name}：${list.length} 个`),
+        ].join("\n"),
+        "team-fix"
+      );
+    }
+  }
+
+  /** A different model family than the main coder, if one is available. */
+  private async pickTeamReviewer(subtasks: TeamSubtask[], scheduler?: TeamScheduler): Promise<AgentId | undefined> {
+    const available = (await this.getAvailableAgents()).filter(id => !scheduler || scheduler.candidates.some(c => c.id === id));
+    return available.find(id => !subtasks.some(sub => sub.assignee === id))
+      ?? available.find(id => id !== subtasks[0]?.assignee) ?? available[0];
+  }
+
+  /** Save each allocation before dispatch so a restart can reuse even a partial set. */
+  private createAllLeases(
+    subtasks: TeamSubtask[], state: TeamState, store: TeamStore,
+    callbacks?: OrchestratorCallbacks
+  ): Map<string, WorktreeLease> | undefined {
+    if (!this.worktrees.canUseWorktrees()) {
+      callbacks?.onSystemNote?.(
+        "[阶段 2/3] 无法隔离，已停止。请先创建 Git 提交，或明确使用 /worktree off 在当前目录执行。",
+        "team-exec"
+      );
+      return undefined;
+    }
+
+    const leases = new Map<string, WorktreeLease>();
+    for (const sub of subtasks) {
+      const saved = state.branches.find(b => b.sub === sub.id);
+      const lease = saved
+        ? this.worktrees.restoreLease(saved.id, sub.assignee, saved.baseSha, saved.tip)
+        : this.worktrees.createLease(sub.id, sub.assignee, state.branches[0]?.baseSha);
+      if (!lease) throw new Error("无法创建子任务工作区 " + sub.id);
+      if (!saved) {
+        state.branches.push({ sub: sub.id, id: lease.id, baseSha: lease.baseSha });
+        store.save(state);
+      }
+      leases.set(sub.id, lease);
+    }
+    return leases;
+  }
+
+  private async runSavedStep(
+    run: TeamRun, sub: TeamSubtask, kind: "exec" | "fix",
+    callbacks: OrchestratorCallbacks | undefined, options: RunTurnOptions
+  ): Promise<RunTurnResult> {
+    const { state, store, scheduler } = run;
+    const key = kind === "exec" ? "exec:" + sub.id : "fix:" + state.round + ":" + sub.id;
+    if (Object.hasOwn(state.replies, key)) {
+      callbacks?.onTeamEvent?.({ type: "step", id: sub.id, agent: sub.assignee, state: "复用" });
+      callbacks?.onSystemNote?.("复用已完成步骤 " + key, "team");
+      return { agent: sub.assignee, ok: true, text: state.replies[key], thinking: "", toolCalls: [], durationMs: 0 };
+    }
+    if (state.started.includes(key)) {
+      options.prompt += "\n这是一次断点恢复，请先检查工作区和 Git 中已完成的部分，保留已有改动，仅补齐尚未完成的工作。";
+    } else {
+      state.started.push(key);
+      store.save(state);
+    }
+    const blocked = () => new Set(this.getQuotaBlocks().map(b => b.agent));
+    const replace = (reason: string) => {
+      const next = scheduler?.replacement(sub, blocked());
+      if (!next) return false;
+      const old = sub.assignee;
+      sub.assignee = next;
+      store.save(state);
+      callbacks?.onSystemNote?.(`[${sub.id}] ${old} → ${next}（${reason}，沿用原工作区）`, "team-scheduler");
+      options.prompt += "\n你正在接手已有的任务，请先检查工作区已有修改，保留已完成的部分，不重复执行。";
+      return true;
+    };
+    if (scheduler && (!scheduler.candidates.some(c => c.id === sub.assignee) || blocked().has(sub.assignee))) {
+      if (!replace("原执行端不可用")) throw Error("没有可用的 Agent 接手 " + sub.id);
+    }
+    const attempt = async () => {
+      const agent = sub.assignee;
+      const provider = this.providers[agent];
+      const model = provider.getModel() || "default";
+      const emit = callbacks?.onTeamEvent;
+      emit?.({ type: "step", id: sub.id, agent, state: kind === "fix" ? "修复" : "开发" });
+      let result: RunTurnResult;
+      try {
+        result = await observeTeamTurn(emit, options, opts => provider.runTurn(opts), sub.id);
+      } catch (error) {
+        emit?.({ type: "step", id: sub.id, agent, state: options.signal?.aborted ? "中断" : "失败" });
+        throw error;
+      }
+      emit?.({ type: "step", id: sub.id, agent, state: options.signal?.aborted ? "中断" : describeTurnProblem(result) ? "失败" : "完成" });
+      if (scheduler && !options.signal?.aborted && !result.permissionDenials?.length && !isQuotaError(result.error)) {
+        state.attempts ??= [];
+        state.attempts.push({ agent, model, kind: classifyTask(sub), ok: result.ok });
+        state.attempts = state.attempts.slice(-100);
+      }
+      return result;
+    };
+    let result = await attempt();
+    if (scheduler && state.isolated && !options.signal?.aborted) {
+      const reason = handoffReason(result);
+      if (reason && replace(reason)) result = await attempt();
+    }
+    const problem = describeTurnProblem(result);
+    if (problem) state.reason = sub.title + " · " + problem;
+    if (!options.signal?.aborted && !problem) {
+      state.replies[key] = result.text.slice(0, 2000);
+      store.save(state);
+    }
+    callbacks?.onAgentResult?.(result, "team-" + kind + ":" + sub.id);
+    return result;
+  }
+
+  private async runTeamSequential(
+    subtasks: TeamSubtask[], run: TeamRun,
+    callbacks?: OrchestratorCallbacks,
+    signal?: AbortSignal
+  ): Promise<{ summaries: string[]; problems: TeamProblem[] }> {
+    callbacks?.onSystemNote?.(
+      `[阶段 2/3] 正在按序执行 ${subtasks.length} 个子任务...`,
+      "team-exec"
+    );
+
+    const executionSummaries: string[] = [];
+    const problems: TeamProblem[] = [];
+    for (const sub of subtasks) {
+      if (signal?.aborted) break;
+      callbacks?.onSystemNote?.(
+        `→ 派发子任务 [${sub.id}] "${sub.title}" 给 ${AGENT_META[sub.assignee].name}...`,
+        "team-exec"
+      );
+      const priorNotes =
+        executionSummaries.length > 0
+          ? `前置子任务完成情况：\n${executionSummaries.join("\n\n")}`
+          : undefined;
+
+      const res = await this.runSavedStep(run, sub, "exec", callbacks, {
+        prompt: sub.prompt,
+        systemContext: priorNotes,
+        cwd: this.cwd,
+        mode: "write",
+        freshSession: true,
+        signal,
+        onEvent: callbacks?.onStreamEvent,
+      });
+      const problem = signal?.aborted ? undefined : describeTurnProblem(res);
+      if (problem) problems.push({ sub, problem });
+      // Later subtasks see this too, so they do not build on work that never happened.
+      executionSummaries.push(teamSubtaskSection(sub, res, problem).join("\n"));
+    }
+    return { summaries: executionSummaries, problems };
+  }
+
+  /**
+   * Tell the user which subtasks did not get done. Returns true when none of them did,
+   * in which case cross-verification is pointless and skipped.
+   */
+  private reportTeamProblems(
+    subtasks: TeamSubtask[],
+    problems: TeamProblem[],
+    callbacks?: OrchestratorCallbacks
+  ): boolean {
+    if (problems.length === 0) return false;
+    const allFailed = problems.length === subtasks.length;
+    callbacks?.onSystemNote?.(
+      [
+        allFailed
+          ? `⚠ 全部 ${subtasks.length} 个子任务都未能完成，已跳过交叉验收：`
+          : `⚠ ${problems.length}/${subtasks.length} 个子任务未能完成，验收时将重点核实：`,
+        ...problems.map((p) => `  [${p.sub.id}] ${p.sub.title} (${AGENT_META[p.sub.assignee].name})：${p.problem}`),
+      ].join("\n"),
+      "team-exec"
+    );
+    return allFailed;
+  }
+
+  private async runTeamParallel(
+    task: string,
+    subtasks: TeamSubtask[],
+    leases: Map<string, WorktreeLease>,
+    finalizedOut: Map<string, FinalizedLease>,
+    run: TeamRun,
+    callbacks?: OrchestratorCallbacks,
+    signal?: AbortSignal
+  ): Promise<boolean> {
+    const { state, store, scheduler } = run;
+    callbacks?.onSystemNote?.(
+      `[阶段 2/3] 已启用 Git Worktree 隔离并发执行 (${subtasks.length} 个独立分支工作区)...`,
+      "team-exec"
+    );
+
+    const results = await waitForTeamTasks(
+      subtasks.map(async (sub) => {
+        const lease = leases.get(sub.id)!;
+        const res = await this.runSavedStep(run, sub, "exec", callbacks, {
+          prompt: `${sub.prompt}\n\n注意：请只修改与你负责模块相关的文件（参考：${(sub.filesHint ?? []).join(", ") || "按需"}）。`,
+          cwd: lease.path,
+          mode: "write",
+          freshSession: true,
+          signal,
+          onEvent: callbacks?.onStreamEvent,
+        });
+        return res;
+      })
+    );
+
+    // Commit each worktree onto its branch so the verifier (and the user) can see the real changes.
+    const finalized = subtasks.map((sub) => {
+      const fin = this.worktrees.finalizeLease(
+        leases.get(sub.id)!,
+        `xagent team: ${sub.title}`.slice(0, 200)
+      );
+      finalizedOut.set(sub.id, fin);
+      return fin;
+    });
+
+    if (signal?.aborted) return false;
+
+    const problems: TeamProblem[] = [];
+    subtasks.forEach((sub, idx) => {
+      const problem = describeTurnProblem(results[idx]);
+      if (problem) problems.push({ sub, problem });
+    });
+    if (this.reportTeamProblems(subtasks, problems, callbacks)) return false;
+
+    const fixReplies = new Map<string, RunTurnResult>();
+    let fixProblems: TeamProblem[] = [];
+    const buildRequest = async (previous: TeamIssue[]) => {
+      const note = (message: string) => callbacks?.onSystemNote?.(message, "team-integration");
+      callbacks?.onTeamEvent?.({ type: "phase", phase: "集成" });
+      let checked = false;
+      const onCommand = (command: string) => {
+        checked = true;
+        callbacks?.onTeamEvent?.({ type: "check", command });
+      };
+      const report = await this.worktrees.integrate(
+        finalized, cwd => checkIntegration(cwd, note, signal, onCommand), signal
+      );
+      callbacks?.onTeamEvent?.({
+        type: "integration",
+        state: signal?.aborted ? "中断" : !report.ok ? "失败" : !report.message ? "无改动"
+          : checked ? "检查通过" : "试合并通过",
+      });
+      if (report.message) note(report.message);
+      if (!report.ok) state.reason = report.message.slice(0, 300);
+      const sections = subtasks.map((sub, idx) => {
+        const fin = finalized[idx];
+        const changeInfo = fin.error
+          ? `⚠ 提交失败（改动仍保留在 \`${fin.lease.path}\`）：${fin.error}`
+          : fin.hasChanges
+          ? `改动 diff（相对基线 ${fin.lease.baseSha.slice(0, 8)}）：\n\`\`\`diff\n${fin.diff}\n\`\`\``
+          : "（该子任务未产生任何文件改动）";
+        const problem = problems.find((p) => p.sub.id === sub.id)?.problem;
+        const [header, ...rest] = teamSubtaskSection(sub, results[idx], problem);
+        const fixReply = fixReplies.get(sub.id);
+        return [
+          header,
+          `隔离分支: \`${fin.lease.branchName}\` (目录: \`${fin.lease.path}\`)`,
+          ...rest,
+          ...(fixReply ? [`修复轮回复:\n${fixReply.text.slice(0, 2000)}`] : []),
+          changeInfo,
+        ].join("\n");
+      });
+      return {
+        ready: report.ok && !problems.length && !fixProblems.length,
+        body: [
+          "各执行 Agent 已在各自独立的 Git Worktree 分支中并发完成以下子任务。",
+          "注意：这些改动**尚未合并**到当前工作区，当前工作区代码仍是改动前的基线；请以下方各分支的 diff（及附加的 worktree 目录）为准进行审查。",
+          sections.join("\n\n"),
+          ...(report.message ? ["集成验证结果（日志仅供诊断，请将冲突或失败归到对应子任务）：", report.message] : []),
+          ...problemLinesForVerifier([...problems, ...fixProblems]),
+          ...recheckLines(previous),
+          "\n请以只读审查者身份：",
+          "1. 验证各分支改动合起来是否完整满足需求；",
+          "2. 指出遗漏、潜在 Bug，以及分支之间是否存在冲突或需要额外整合的地方；",
+          "3. 给出建议的合并顺序与简洁的最终交付总结。",
+        ],
+        addDirs: finalized.filter((f) => !f.error && f.hasChanges).map((f) => f.lease.path),
+      };
+    };
+
+    return this.runTeamVerifyLoop(
+      state, store, task,
+      subtasks,
+      scheduler,
+      buildRequest,
+      async (toFix) => {
+        fixProblems = [];
+        // Each subtask has its own worktree, so the fixes run in parallel like the first round.
+        await waitForTeamTasks(
+          groupIssuesBySubtask(subtasks, toFix).map(async ([sub, issues]) => {
+            const idx = subtasks.indexOf(sub);
+            const lease = leases.get(sub.id)!;
+            // If this turn throws, cleanup must save any partial edits, not reuse the old commit.
+            finalizedOut.delete(sub.id);
+            const res = await this.runSavedStep(run, sub, "fix", callbacks, {
+              prompt: `${buildTeamFixPrompt(task, sub, issues)}\n\n注意：请只修改与你负责模块相关的文件（参考：${(sub.filesHint ?? []).join(", ") || "按需"}）。`,
+              cwd: lease.path,
+              mode: "write",
+              freshSession: true,
+              signal,
+              onEvent: callbacks?.onStreamEvent,
+            });
+            fixReplies.set(sub.id, res);
+            const problem = signal?.aborted ? undefined : describeTurnProblem(res);
+            if (problem) fixProblems.push({ sub, problem });
+            const fin = this.worktrees.finalizeLease(lease, `xagent team fix: ${sub.title}`.slice(0, 200));
+            finalized[idx] = fin;
+            finalizedOut.set(sub.id, fin);
+          })
+        );
+      },
+      callbacks,
+      signal
+    );
+  }
+
+  private cleanupLeases(
+    leases: Map<string, WorktreeLease>,
+    finalized: Map<string, FinalizedLease>,
+    passed: boolean,
+    state: TeamState,
+    store: TeamStore,
+    callbacks?: OrchestratorCallbacks
+  ): void {
+    const kept: string[] = [];
+    const leftOnDisk: string[] = [];
+    for (const [subId, lease] of leases) {
+      // Not finalized means the run threw or was aborted before commit: try once more now.
+      const fin =
+        finalized.get(subId) ?? this.worktrees.finalizeLease(lease, "xagent team: partial work");
+      if (fin.error) {
+        leftOnDisk.push(`\`${lease.path}\`（分支 \`${lease.branchName}\`）`);
+        continue;
+      }
+      if (fin.tip) {
+        state.branches.find(b => b.sub === subId)!.tip = fin.tip;
+        store.save(state);
+      }
+      if (!this.worktrees.removeLease(lease, passed && !fin.hasChanges)) {
+        leftOnDisk.push(`\`${lease.path}\`（分支 \`${lease.branchName}\`）`);
+      }
+      if (fin.hasChanges) kept.push(lease.branchName);
+    }
+
+    const lines: string[] = [];
+    if (!passed) {
+      lines.push("验证未通过或未完成，已保留任务分支，请先核查：", ...Array.from(leases.values(), l => l.branchName));
+    } else if (kept.length > 0) {
+      lines.push(
+        "子任务改动已提交到以下分支，确认无误后可在当前工作区合并：",
+        ...kept.map((b) => `  git merge ${b}`)
+      );
+    } else {
+      lines.push("各子任务均未产生可保留的改动。");
+    }
+    if (leftOnDisk.length > 0) {
+      lines.push("以下 Worktree 或分支提交或清理未完成，请核查：", ...leftOnDisk.map((p) => `  ${p}`));
+    }
+    callbacks?.onSystemNote?.(lines.join("\n"), "team-exec");
+  }
+
+  // Phase 3: cross-model verification, answered in a schema so issues can be handed back.
+  private async runTeamVerify(
+    task: string,
+    subtasks: TeamSubtask[],
+    reviewer: AgentId,
+    bodyLines: string[],
+    addDirs: string[],
+    round: number,
+    callbacks?: OrchestratorCallbacks,
+    signal?: AbortSignal
+  ): Promise<TeamVerdict | undefined> {
+    callbacks?.onSystemNote?.(
+      round === 0
+        ? `[阶段 3/3] 正在由异构模型 (${AGENT_META[reviewer].name}) 对完成的改动进行交叉验收审查...`
+        : `[复验 ${round}] 由 ${AGENT_META[reviewer].name} 复验修复后的改动...`,
+      "team-verify"
+    );
+
+    const verifyRes = await observeTeamTurn(callbacks?.onTeamEvent, {
+      prompt: [`原始需求：\n${task}\n`, ...bodyLines, ...teamVerifyInstructions(subtasks)].join("\n"),
+      outputSchema: teamVerifyJsonSchema(subtasks.map((s) => s.id)),
+      cwd: this.cwd,
+      addDirs,
+      mode: "readonly",
+      freshSession: true,
+      signal,
+      // The answer is JSON; the rendered verdict is shown through onAgentResult instead.
+      onEvent: withoutAnswerText(callbacks?.onStreamEvent),
+    }, opts => this.providers[reviewer].runTurn(opts));
+
+    const verdict = verifyRes.ok ? extractTeamVerdict(verifyRes.structured, verifyRes.text, subtasks) : undefined;
+    const shown = verdict ? renderTeamVerdict(verdict, subtasks) : verifyRes.text;
+    if (verifyRes.ok && shown.trim().length > 0) {
+      this.blackboard.recordTurn(reviewer, `[Team] ${task}`, shown, { inNativeSession: false });
+    }
+    callbacks?.onAgentResult?.({ ...verifyRes, text: shown, notStreamed: true }, "team-verify");
+    if (verifyRes.ok && !verdict) {
+      callbacks?.onSystemNote?.(
+        `${AGENT_META[reviewer].name} 没有按要求的结构给出验收结果，无法自动修复，请根据上面的验收意见手动处理。`,
+        "team-verify"
+      );
+    }
+    return verdict;
+  }
+
+}
