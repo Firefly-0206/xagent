@@ -14,11 +14,11 @@ describe("agy permission flags", () => {
     expect(ro).not.toContain("--dangerously-skip-permissions");
   });
 
-  it("runs write turns unattended but sandboxed", () => {
+  it("requests sandboxed edits without bypassing additional approvals", () => {
     const rw = buildAgyPermissionArgs("write");
     expect(rw).toContain("accept-edits");
     expect(rw).toContain("--sandbox");
-    expect(rw).toContain("--dangerously-skip-permissions");
+    expect(rw).not.toContain("--dangerously-skip-permissions");
   });
 
   it("surfaces denied_actions from a real agy 1.5.27 plan-mode result", () => {

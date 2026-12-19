@@ -52,6 +52,19 @@ it("keeps literal prompts and the memory confirmation flag", () => {
     .toMatchObject({ agent: "codex", effortOverride: "max", modelOverride: "custom-id", mode: undefined, prompt: "--mode write" });
 });
 
+it("requires explicit, well-formed permission and undo arguments", () => {
+  for (const sub of ["team", "ask", "resume", "retry"]) {
+    expect(parseCli([sub, "--allow-once", "task"]).once).toBe(true);
+    expect(parseCli([sub, "--", "--allow-once"]).once).toBe(false);
+  }
+  expect(parseCli(["undo", "--confirm", "123456abcdef"]).args[1]).toBe("123456abcdef");
+  expect(parseCli(["undo", "--confirm", "123456abcdef", "--allow-once"]).once).toBe(true);
+  expect(() => parseCli(["undo", "--allow-once"])).toThrow(UsageError);
+  for (const input of ["trust once", "trust typo", "undo --confirm", "undo now", "ask --mode readonly --allow-once question"]) {
+    expect(() => parseCli(input.split(" "))).toThrow(UsageError);
+  }
+});
+
 it("stops before invoking an agent on invalid mode", async () => {
   expect(await run("ask", "--mode", "readoly", "change")).toBe(2);
   expect(engine.runSingleTurn).not.toHaveBeenCalled();

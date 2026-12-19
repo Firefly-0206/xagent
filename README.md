@@ -36,12 +36,12 @@ xagent doctor
 - 卸载请运行 `npm uninstall -g @firefly26/xagent-cli`。
 - `xagent update --check` 查询 [GitHub 正式版](https://github.com/Firefly-0206/xagent/releases)，不会自动安装。
 
-### 从 GitHub 附件安装 v1.0.1（可选）
+### 从 GitHub 附件安装 v1.1.0（可选）
 
-从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.0.1) 下载 `firefly26-xagent-cli-1.0.1.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
+从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.1.0) 下载 `firefly26-xagent-cli-1.1.0.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
 
 ```bash
-npm install -g ./firefly26-xagent-cli-1.0.1.tgz
+npm install -g ./firefly26-xagent-cli-1.1.0.tgz
 xagent --version
 xagent --help
 xagent doctor
@@ -85,10 +85,41 @@ xagent council "这个模块应该如何设计缓存失效策略？"
 xagent review
 
 # 多 Agent 拆解 -> 编码 -> 异构模型交叉验收流水线
-xagent team "为配置加载模块补充参数校验和单元测试"
+xagent team --allow-once "为配置加载模块补充参数校验和单元测试"
 ```
 
 ---
+
+## 项目信任与权限（v1.1.0）
+
+**首次打开的目录默认只读。** XAgent 检查项目配置格式，但只有信任后才应用其中的设置，包括自定义程序路径。信任以当前目录的真实路径和文件系统身份为准，不向父目录、子目录或其他克隆传播。记录保存在用户目录 `~/.xagent/projects/` 下。
+
+| 目的 | 交互终端 | 命令行 |
+| --- | --- | --- |
+| 查看授权 | `/permissions` 或 `/trust` | `xagent trust` |
+| 授权一次 | `/trust once`，然后发送一条写入任务 | `xagent ask --allow-once "增加一个测试"` |
+| 信任此目录 | `/trust allow`，再用 `/mode write` | `xagent trust allow` |
+| 撤销信任 | `/trust revoke`，结束当前会话 | `xagent trust revoke` |
+
+信任前请检查项目代码、脚本及 `.xagent.json`。交互终端中持久授权后重启才会加载项目配置。写入权限允许助手修改文件和运行命令。只读模式通过各客户端的规划或只读选项实现，不能替代操作系统隔离，也不阻止助手读取项目或向服务商发送上下文。撤销后请停止其他已运行的会话。
+
+一次授权只用于下一次单助手写入或整个团队任务，含重试和修复步骤。任务失败或取消也消耗授权。非交互式的 `ask`、`team`、`resume`、`retry` 都支持 `--allow-once`。未信任时 `--mode write` 和 Shift+Tab 无法单独开启写入。MCP 需要持久信任，子代理的目录必须在项目内，且不能超出父会话的读写权限。
+
+## 查看与撤销改动
+
+| 交互终端 | 命令行 | 作用 |
+| --- | --- | --- |
+| `/diff` | `xagent diff` | 最近一次直接写入的前后差异。无记录时，已信任项目显示当前 Git 变化。 |
+| `/diff current` | `xagent diff current` | 查看已信任项目相对 HEAD 的全部变更及未跟踪文件名，包含手动改动。 |
+| `/diff 任务ID` | `xagent diff 任务ID` | 查看隔离团队任务保存的分支提交差异。用 `/tasks` 查 ID。 |
+| `/undo` | `xagent undo` | 仅预览受影响文件，显示确认 ID。 |
+| `/undo --confirm 回退点ID` | `xagent undo --confirm 回退点ID` | 获得写入授权后撤销。成功后此 ID 失效。 |
+
+无需为了撤销而永久信任项目。预览后可先执行 `/trust once` 再确认，或使用 `xagent undo --confirm 回退点ID --allow-once`。
+
+只保留最近一轮直接写入的回退点，包括单助手写入和关闭 Worktree 隔离的团队任务。新一轮直接写入会替换旧记录。隔离任务不会自动合并，`/undo` 不会删除其分支。撤销会恢复原有未提交内容、恢复本轮删除的文件、移除本轮新增的文件，不重置 HEAD 或暂存区。若分支、提交、暂存区或相关文件再次变化，撤销会停止。
+
+**请避免在任务运行期间同时手动编辑文件。** 快照比较的是一段时间内的文件变化，无法辨别是谁写入的。任务前请备份重要文件。快照要求 Git 仓库已有提交，仅覆盖当前目录下已跟踪及未被忽略的普通文件，不包括空目录、`.env`、`.npmrc`、`.xagent.json`、`.xagent/`、`.pem` 和 `.key` 文件。若包含链接、子模块、超过 4 MiB 的单文件、超过 1 万个文件或编码后超过 64 MiB，可能无法生成回退点，任务仍会继续并提示。差异预览最多显示 24000 字符。变更文件的前后内容保存在本机项目记录的 `last.json` 中，未加密。
 
 ### 命令行错误处理（从 v1.0.1 起）
 
@@ -117,7 +148,7 @@ xagent team "为配置加载模块补充参数校验和单元测试"
 - `/doctor`：重新检测三端官方 CLI / SDK 状态
 - `/agent <claude|codex|agy>`：切换默认主控模型
 - `/council <问题>`：多模型并行头脑风暴 + 首席架构师综合决策
-- `/subagents [on|off|install-agy]`：开启/关闭**跨模型子代理 MCP 自动挂载**（默认开启！主控模型在思考过程中可自主通过 `delegate_to_subagent` / `parallel_subagents` 拉起其他模型作为子代理；执行 `/subagents install-agy` 或 `xagent mcp-install` 还可将该能力注册进 Antigravity 配置）
+- `/subagents [on|off|install-agy]`：管理跨模型子代理 MCP 自动挂载。信任项目后，可用 `/subagents install-agy` 或 `xagent mcp-install` 注册到 Antigravity 配置。
 - `/review [范围]`：多模型从不同侧重点（架构逻辑、并发安全、接口一致性）交叉审查代码并去重分级汇总
 - `/team <任务>`：三阶段流水线（主控拆解 JSON 子任务 → Git Worktree 独立分支并发或按序编码 → 异构模型交叉验收）。验收按"必须修复 / 建议修复 / 可选"列出问题；有前两类时，会把问题交回负责该子任务的 Agent，在它原来的分支上修复，再复验一次（轮数见 `teamFixRounds`）
 - `/worktree [on|off]`：开关 `/team` 的 Git Worktree 隔离，默认开启，单任务也生效
@@ -235,7 +266,7 @@ Remove-Item Env:XAGENT_TEAM_CHECKS
 
 可在项目根目录创建 `.xagent.json`（参考 `.xagent.example.json`）或在 `~/.xagent/config.json` 中配置自定义可执行文件路径与默认模型。
 
-从 v1.0.1 起，两个文件都必须是有效的 JSON 对象。未知字段、错误类型及不支持的枚举值会阻止运行，请按提示修正。项目配置优先，同一组中的模型、推理强度、程序路径和团队偏好按键合并。未配置 `defaultMode` 时仍默认使用 `write`。配置出错时仍可用 `xagent --help` 和 `xagent --version`。
+两个文件都必须是有效的 JSON 对象。未知字段、错误类型及不支持的枚举值会阻止运行，请按提示修正。已信任项目的本地配置优先，同一组中的模型、推理强度、程序路径和团队偏好按键合并。已信任且未配置 `defaultMode` 时默认使用 `write`，未信任时默认只读。配置出错时仍可用 `xagent --help` 和 `xagent --version`。
 
 - `persistOneOffSessions`（默认 `false`）：`/council`、`/review`、`/team` 和子代理这类一次性运行不会留在各家 CLI 的会话历史里（Claude 用 `--no-session-persistence`，Codex 用 `--ephemeral`，agy 没有对应参数，运行结束后用 `agy conversations clean` 删除这次新建的会话）。需要事后排查时设为 `true`。
 - `autoSwitchModelOnQuota`（默认 `true`）：agy 的额度按模型分组计算（Gemini 一组，Claude/GPT 一组）。某组用完时，XAgent 会查 `agy usage` 确认，然后改用另一组的模型重跑，并在重置前一直沿用，每次都会提示。设为 `false` 则保持报错。

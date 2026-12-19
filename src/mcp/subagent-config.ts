@@ -37,7 +37,7 @@ export function buildSubagentSystemHint(selfAgent: AgentId): string {
     `你可以通过已挂载的 MCP 工具调用其他官方客户端与模型作为你的子代理（可选目标: ${others.join(", ")}，或同端不同模型）：`,
     "- `delegate_to_subagent`: 委派单个子代理执行代码检索、架构评估、Code Review 或编写代码。",
     "  - `model` 参数支持任意官方模型 ID 或简称（例如 Codex 支持 `gpt-6.2-sol` / `6.2Sol` / `gpt-6.2-astra` / `gpt-6.1-terra` / `gpt-6.1-sol`；Claude 支持 `claude-opus-5-5` / `claude-fable-5-2` / `sonnet`；Antigravity 支持 `gemini-4-carbon` / `gemini-4-neon` / `gemini-4-hydrogen`）。即使某模型未在此示例列出，也请直接将用户指定的模型名传给 `model` 参数！",
-    "  - 如果需要子代理创建或修改文件，请务必传 `mode: \"write\"`；若目标路径在当前工作区之外（例如用户桌面 `Desktop`），请同时传入 `addDirs: [\"目标目录绝对路径\"]` 或 `cwd: \"目标目录绝对路径\"`。",
+    "  - 子代理仅可使用当前项目内已有的目录。写入需要父会话授权及 mode: write。",
     "- `parallel_subagents`: 同时并行派发 2~4 个子代理协同分析并汇总返回。",
     "注意：子代理不共享你的当前对话记忆，调用时请在 `task` 参数中提供完整清晰的指令与目标路径。",
   ].join("\n");
@@ -95,7 +95,7 @@ let agyCliMcpSyncedKey: string | undefined;
  */
 export function ensureAgyCliMcpRegistered(agyBin: string, cwd: string): boolean {
   const launch = resolveSubagentServerLaunch();
-  const cacheKey = `${agyBin}|${launch.command}|${launch.args.join(",")}`;
+  const cacheKey = `${cwd}|${agyBin}|${launch.command}|${launch.args.join(",")}`;
   if (agyCliMcpSyncedKey === cacheKey) {
     return true;
   }

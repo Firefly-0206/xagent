@@ -3,7 +3,7 @@ import type { AgentId, EffortLevel, PermissionMode } from "./types.js";
 
 export class UsageError extends Error {}
 
-const commands = ["doctor", "ask", "review", "council", "team", "tasks", "resume", "retry",
+const commands = ["trust", "diff", "undo", "doctor", "ask", "review", "council", "team", "tasks", "resume", "retry",
   "update", "scheduler", "memory", "mcp-install", "mcp-server"];
 
 function parseAsk(args: string[]) {
@@ -59,10 +59,32 @@ function parseAsk(args: string[]) {
 }
 
 export function parseCli(argv: string[]) {
+  const end = argv.indexOf("--");
+  const once = ["ask", "team", "resume", "retry", "undo"].includes(argv[0]) &&
+    argv.slice(0, end < 0 ? argv.length : end).includes("--allow-once");
+  const input = [...argv];
+  if (once) input.splice(input.indexOf("--allow-once"), 1);
+  const parsed = parseCommand(input);
+  if (once && parsed.sub === "undo" && parsed.args.length === 0) {
+    throw new UsageError("请先执行 xagent undo，查看确认 ID。");
+  }
+  if (once && parsed.ask?.mode === "readonly") throw new UsageError("只读模式不能与 --allow-once 同时使用。");
+  return { ...parsed, once };
+}
+
+function parseCommand(argv: string[]) {
   const [sub, ...args] = argv;
   if (sub !== undefined && !commands.includes(sub)) throw new UsageError(`未知命令 ${sub}，请运行 xagent --help。`);
   if (sub === "ask") return { sub, args, ask: parseAsk(args) };
-  if (sub === "update") {
+  if (sub === "trust") {
+    if (args.length > 1 || (args.length && !["allow", "revoke", "status"].includes(args[0]))) {
+      throw new UsageError("用法：xagent trust [status|allow|revoke]");
+    }
+  } else if (sub === "undo") {
+    if (args.length && (args.length !== 2 || args[0] !== "--confirm" || !/^[a-f0-9]{12}$/.test(args[1]))) {
+      throw new UsageError("用法：xagent undo [--confirm 回退点ID]");
+    }
+  } else if (sub === "update") {
     if (args.length !== 1 || args[0] !== "--check") throw new UsageError("用法：xagent update --check");
   } else if (sub !== "memory") {
     const separator = args.indexOf("--");
@@ -72,7 +94,7 @@ export function parseCli(argv: string[]) {
     if (["doctor", "scheduler", "mcp-install", "mcp-server"].includes(sub) && args.length) {
       throw new UsageError(`用法：xagent ${sub}`);
     }
-    if (["tasks", "resume", "retry"].includes(sub) && (args.length > 1 || args[0]?.trim() === "")) {
+    if (["diff", "tasks", "resume", "retry"].includes(sub) && (args.length > 1 || args[0]?.trim() === "")) {
       throw new UsageError(`用法：xagent ${sub} [ID]`);
     }
     if ((sub === "team" || sub === "council") && !args.join(" ").trim()) {

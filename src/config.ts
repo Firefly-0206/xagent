@@ -72,7 +72,7 @@ const DEFAULT_CONFIG: XAgentConfig = {
   efforts: {},
 };
 
-export function loadConfig(cwd: string): XAgentConfig {
+export function loadConfig(cwd: string, trusted = true): XAgentConfig {
   const globalPath = join(homedir(), ".xagent", "config.json");
   const localPath = resolve(cwd, ".xagent.json");
 
@@ -80,6 +80,7 @@ export function loadConfig(cwd: string): XAgentConfig {
 
   for (const filePath of [globalPath, localPath]) {
     const raw = readConfig(filePath);
+    if (!trusted && filePath === localPath) continue;
     merged = {
       ...merged,
       ...raw,
@@ -88,6 +89,10 @@ export function loadConfig(cwd: string): XAgentConfig {
       models: { ...merged.models, ...raw.models },
       efforts: { ...merged.efforts, ...raw.efforts },
     };
+  }
+  if (!trusted) {
+    merged.defaultMode = "readonly";
+    merged.enableSubagents = false;
   }
   return merged;
 }
@@ -139,6 +144,7 @@ function whichBinary(names: string[]): string | undefined {
   for (const name of names) {
     try {
       const res = spawnSync(locator, [name], {
+        cwd: homedir(),
         encoding: "utf8",
         timeout: 3000,
         windowsHide: true,
@@ -255,51 +261,11 @@ export function resolvePythonBinary(configured?: string): string | undefined {
   return foundInPath;
 }
 
-/**
- * Detects extra existing directories referenced in a write task (e.g. "桌面" / "Desktop" or explicit paths)
- * so official CLIs (`claude --add-dir`, `codex --add-dir`, `agy --add-dir`) can write there safely.
- */
+/** Never grant filesystem access based on words or paths in a model prompt. */
 export function inferExtraWritableDirs(
-  prompt: string,
+  _prompt: string,
   baseCwd: string,
   explicitDirs?: string[]
 ): string[] {
-  const result = new Set<string>();
-  const normalizedBase = resolve(baseCwd).toLowerCase();
-
-  const addCandidate = (dirPath: string) => {
-    try {
-      const abs = resolve(dirPath);
-      if (abs.toLowerCase() === normalizedBase) return;
-      if (existsSync(abs)) {
-        result.add(abs);
-      } else {
-        const parent = dirname(abs);
-        if (parent && parent.toLowerCase() !== normalizedBase && existsSync(parent)) {
-          result.add(parent);
-        }
-      }
-    } catch {
-      // ignore invalid path strings
-    }
-  };
-
-  for (const d of explicitDirs ?? []) {
-    if (d && d.trim()) addCandidate(d.trim());
-  }
-
-  if (/桌面|\bdesktop\b/i.test(prompt)) {
-    const desktopDir = join(homedir(), "Desktop");
-    if (existsSync(desktopDir)) {
-      addCandidate(desktopDir);
-    }
-  }
-
-  // Match explicit Windows paths like C:\Users\name\Desktop or C:\Users\name\Desktop\hello.py
-  const winMatches = prompt.match(/[A-Za-z]:[\\/][^\s"'`<>|?*，。；！）)]+/g) ?? [];
-  for (const m of winMatches) {
-    addCandidate(m);
-  }
-
-  return Array.from(result);
+  return [...new Set((explicitDirs ?? []).filter(d => d.trim()).map(d => resolve(baseCwd, d)))];
 }

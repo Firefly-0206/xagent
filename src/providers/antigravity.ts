@@ -178,10 +178,9 @@ export function buildAgyPermissionArgs(mode: PermissionMode): string[] {
     // (reported back in `denied_actions`) instead of waiting for a prompt.
     return ["--mode", "plan"];
   }
-  // Write turns must be able to run tests/builds unattended, like Claude and Codex write mode.
   // --sandbox adds agy's terminal restrictions; note it does NOT confine file writes to the
   // workspace on Windows (verified with agy 1.5.27), so it is defence in depth only.
-  return ["--mode", "accept-edits", "--sandbox", "--dangerously-skip-permissions"];
+  return ["--mode", "accept-edits", "--sandbox"];
 }
 
 export function parseAgyJsonLine(
@@ -691,7 +690,7 @@ export class AntigravityAdapter implements ProviderAdapter {
       options.allowSubagents === true &&
       Number(process.env.XAGENT_SUBAGENT_DEPTH || "0") === 0;
 
-    if (canMountSubagents) {
+    if (canMountSubagents && options.mode === "write") {
       ensureAgyCliMcpRegistered(agyBin, options.cwd);
     }
 
@@ -772,6 +771,7 @@ export class AntigravityAdapter implements ProviderAdapter {
         cwd: options.cwd,
         stdinText,
         env: {
+          XAGENT_SUBAGENTS_DISABLED: canMountSubagents ? "0" : "1",
           XAGENT_PARENT_MODE: options.mode,
           XAGENT_WORK_CWD: options.cwd,
         },

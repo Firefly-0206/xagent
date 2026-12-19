@@ -1,0 +1,82 @@
+import { createHash, randomBytes } from "node:crypto";
+import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, relative, isAbsolute, sep, resolve } from "node:path";
+
+export function within(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep);
+}
+
+/** Resolve symlinks before checking scope. Never create a requested directory. */
+export function scopedDirectory(root: string, requested?: string): string {
+  if (!requested?.trim()) return root;
+  const base = realpathSync(root);
+  const dir = realpathSync(resolve(base, requested.trim()));
+  if (!within(base, dir) || !statSync(dir).isDirectory()) throw new Error("子代理目录必须位于当前项目内。");
+  return dir;
+}
+
+export function savePrivate(path: string, data: unknown): void {
+  const tmp = path + "." + randomBytes(8).toString("hex");
+  writeFileSync(tmp, JSON.stringify(data), { mode: 0o600, flag: "wx" });
+  renameSync(tmp, path);
+}
+
+export class ProjectAccess {
+  readonly root: string;
+  readonly dir: string;
+  private readonly file: string;
+  private readonly identity: string;
+  private once = false;
+
+  constructor(cwd: string, stateDir = join(homedir(), ".xagent", "projects")) {
+    this.root = realpathSync(cwd);
+    const stat = statSync(this.root, { bigint: true });
+    this.identity = JSON.stringify([this.root, String(stat.dev), String(stat.ino)]);
+    this.dir = join(stateDir, createHash("sha256").update(this.identity).digest("hex"));
+    this.file = join(this.dir, "trust.json");
+  }
+
+  get trusted(): boolean {
+    try {
+      const stat = statSync(this.root, { bigint: true });
+      const current = JSON.stringify([realpathSync(this.root), String(stat.dev), String(stat.ino)]);
+      return current === this.identity && JSON.parse(readFileSync(this.file, "utf8")).identity === current;
+    } catch {
+      return false;
+    }
+  }
+
+  get canWrite(): boolean { return this.once || this.trusted; }
+  get singleUse(): boolean { return this.once; }
+  cancelOnce(): void { this.once = false; }
+
+  status(): string {
+    const level = this.once ? "仅下一次写入" : this.trusted ? "已信任" : "未信任 · 只读";
+    return `项目：${this.root}\n授权：${level}\n/trust once 临时写入一次 · /trust allow 持久信任 · /trust revoke 撤销\n写入可修改文件并运行命令，仅对可信项目授权。`;
+  }
+
+  change(action: string): string {
+    if (!action || action === "status") return this.status();
+    if (action === "once") {
+      this.once = true;
+    } else if (action === "allow") {
+      mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+      savePrivate(this.file, { identity: this.identity });
+      this.once = false;
+    } else if (action === "revoke") {
+      this.once = false;
+      try { unlinkSync(this.file); }
+      catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
+    } else {
+      throw new Error("用法：/trust [status|once|allow|revoke]");
+    }
+    return this.status();
+  }
+
+  consumeWrite(): void {
+    if (!this.canWrite) throw new Error("未获写入授权。请先使用 /trust once 或在确认项目可信后运行 xagent trust allow。");
+    this.once = false;
+  }
+}

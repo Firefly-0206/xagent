@@ -52,13 +52,9 @@ export const PromptInput: React.FC<PromptInputProps> = ({
       return;
     }
 
-    if (teamActive) return;
+    if (teamActive || isBusy) return;
     if (key.tab && key.shift) {
       onToggleMode();
-      return;
-    }
-
-    if (isBusy) {
       return;
     }
 

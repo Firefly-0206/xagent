@@ -1,0 +1,223 @@
+import "./task-env.js";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ProjectAccess, scopedDirectory } from "../src/project-access.js";
+import { WorkspaceHistory } from "../src/orchestrator/workspace-history.js";
+import { OrchestratorEngine } from "../src/orchestrator/engine.js";
+import { TeamStore } from "../src/orchestrator/team-state.js";
+import { inferExtraWritableDirs, type XAgentConfig } from "../src/config.js";
+import type { AgentId, ProviderAdapter, RunTurnOptions } from "../src/types.js";
+
+let dir: string, root: string, state: string;
+const fault = vi.hoisted(() => ({ destination: "" }));
+vi.mock("node:fs", async importOriginal => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  return { ...fs, renameSync(from: string, to: string) {
+    if (to === fault.destination) throw new Error("simulated write failure");
+    fs.renameSync(from, to);
+  }};
+});
+let access: ProjectAccess, history: WorkspaceHistory;
+const path = (p: string) => join(root, p);
+const write = (p: string, content: string) => writeFileSync(path(p), content);
+const read = (p: string) => readFileSync(path(p), "utf8");
+const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8", windowsHide: true }).trim();
+const record = (fn: () => void) => history.record(async () => fn(), () => {});
+function id() {
+  const match = history.undo().match(/--confirm ([a-f0-9]{12})/);
+  if (!match) throw new Error("missing preview");
+  return match[1];
+}
+function init() {
+  git("init", "-q");
+  git("config", "core.autocrlf", "false");
+  git("config", "user.email", "test@example.com");
+  git("config", "user.name", "Test");
+  write("a", "original\n");
+  write("b", "second\n");
+  write(".gitignore", "ignored\n");
+  git("add", ".");
+  git("commit", "-qm", "initial");
+  access.change("allow");
+}
+
+beforeEach(() => {
+  fault.destination = "";
+  dir = mkdtempSync(join(tmpdir(), "xa-test-"));
+  root = join(dir, "工作 目录");
+  mkdirSync(root);
+  state = join(dir, "state");
+  access = new ProjectAccess(root, state);
+  history = new WorkspaceHistory(access);
+});
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+it("persists trust outside the project, with exact directory scope and revocation", () => {
+  write(".xagent.json", '{"defaultMode":"write"}');
+  expect(access.canWrite).toBe(false);
+  access.change("allow");
+  const other = new ProjectAccess(root, state);
+  expect(other.trusted).toBe(true);
+  mkdirSync(path("sub"));
+  expect(new ProjectAccess(path("sub"), state).trusted).toBe(false);
+  other.change("revoke");
+  expect(access.canWrite).toBe(false);
+  expect(() => access.consumeWrite()).toThrow();
+});
+
+it("does not grant directories mentioned in prompts and rejects escapes via links", () => {
+  expect(inferExtraWritableDirs("Desktop 桌面 " + dir, root)).toEqual([]);
+  mkdirSync(path("sub"));
+  expect(scopedDirectory(root, "sub")).toBe(join(access.root, "sub"));
+  expect(() => scopedDirectory(root, "..")).toThrow();
+  mkdirSync(join(dir, "external"));
+  symlinkSync(join(dir, "external"), path("link"), "junction");
+  expect(() => scopedDirectory(root, "link")).toThrow();
+});
+
+function makeEngine(run: (o: RunTurnOptions) => void) {
+  const adapter = { runTurn: async (o: RunTurnOptions) => {
+    run(o);
+    return { agent: "claude", ok: true, text: "ok", toolCalls: [], thinking: "", durationMs: 1 };
+  }};
+  return new OrchestratorEngine({
+    access, cwd: root, providers: { claude: adapter } as unknown as Record<AgentId, ProviderAdapter>,
+    config: { defaultMode: "write", defaultAgent: "claude", enableSubagents: true,
+      maxContextHandoffChars: 6000, useWorktreeForTeam: true } as XAgentConfig,
+  });
+}
+
+it("starts read-only, blocks team writes, and consumes one grant including failed calls", async () => {
+  const run = vi.fn();
+  const engine = makeEngine(run);
+  expect(engine.getMode()).toBe("readonly");
+  expect(() => engine.setMode("write")).toThrow();
+  expect(await engine.runTeamWorkflow("blocked")).toBe(false);
+  await engine.runSingleTurn("claude", "read");
+  expect(run.mock.calls[0][0]).toMatchObject({ mode: "readonly", allowSubagents: false });
+  access.change("once");
+  engine.setMode("write");
+  run.mockImplementationOnce(() => { throw new Error("provider failed"); });
+  await expect(engine.runSingleTurn("claude", "edit")).rejects.toThrow("provider failed");
+  expect(run.mock.calls[1][0]).toMatchObject({ mode: "write", allowSubagents: false });
+  expect(engine.getMode()).toBe("readonly");
+  expect(access.canWrite).toBe(false);
+});
+
+it("rolls back an interrupted multi-file undo and keeps the checkpoint usable", async () => {
+  init();
+  await record(() => { write("a", "one"); write("b", "two"); });
+  const token = id();
+  fault.destination = join(access.root, "b");
+  expect(() => history.undo(token)).toThrow("simulated write failure");
+  expect(read("a")).toBe("one");
+  expect(read("b")).toBe("two");
+  fault.destination = "";
+  history.undo(token);
+  expect(read("a")).toBe("original\n");
+  expect(read("b")).toBe("second\n");
+}, 15000);
+
+it("captures engine writes and blocks stale authorization", async () => {
+  init();
+  const engine = makeEngine(() => write("a", "task\n"));
+  await engine.runSingleTurn("claude", "edit");
+  expect(history.diff()).toContain("+task");
+  access.change("revoke");
+  await expect(engine.runSingleTurn("claude", "edit")).rejects.toThrow("未获");
+  expect(() => history.undo(id())).toThrow("信任");
+  access.change("once");
+  history.undo(id());
+  expect(access.canWrite).toBe(false);
+  expect(read("a")).toBe("original\n");
+}, 15000);
+
+it("restores dirty and staged data, deleted files and new files across restarts", async () => {
+  init();
+  // A long home directory must not break Windows diff preview creation.
+  state = join(state, "nested-user-profile-".repeat(8));
+  access = new ProjectAccess(root, state);
+  access.change("allow");
+  history = new WorkspaceHistory(access);
+  write("a", "staged\n");
+  git("add", "a");
+  write("a", "手动修改\n");
+  write("preexisting", "old");
+  await record(() => {
+    write("a", "new\n");
+    unlinkSync(path("b"));
+    write("preexisting", "edit");
+    write("新 文件", "added");
+    write("ignored", "ignore me");
+    write(".env", "private");
+  });
+  history = new WorkspaceHistory(new ProjectAccess(root, state));
+  const diff = history.diff();
+  expect(diff).toContain("-手动修改");
+  expect(diff).toContain("+new");
+  expect(diff).toContain("新增  新 文件");
+  expect(diff).not.toContain("private");
+  expect(history.diff("current")).toContain("未跟踪");
+  expect(() => history.undo("bad")).toThrow("ID");
+  const token = id();
+  expect(read("a")).toBe("new\n");
+  history.undo(token);
+  expect(read("a")).toBe("手动修改\n");
+  expect(git("show", ":a")).toBe("staged");
+  expect(read("preexisting")).toBe("old");
+  expect(read("b")).toBe("second\n");
+  expect(existsSync(path("新 文件"))).toBe(false);
+  expect(read("ignored")).toBe("ignore me");
+  expect(read(".env")).toBe("private");
+  expect(() => history.undo(token)).toThrow("没有可用");
+}, 15000);
+
+it.each(["late edit", "staging", "branch", "symlink"])("refuses the entire undo after %s", async scenario => {
+  init();
+  mkdirSync(path("folder"));
+  await record(() => { write("a", "task"); write("folder/b", "task"); });
+  const token = id();
+  if (scenario === "late edit") write("folder/b", "user");
+  if (scenario === "staging") git("add", "a");
+  if (scenario === "branch") git("checkout", "-qb", "other");
+  if (scenario === "symlink") {
+    rmSync(path("folder"), { recursive: true });
+    mkdirSync(join(dir, "external"));
+    writeFileSync(join(dir, "external", "b"), "task");
+    symlinkSync(join(dir, "external"), path("folder"), "junction");
+  }
+  expect(() => history.undo(token)).toThrow();
+  expect(read("a")).toBe("task");
+  expect(read("folder/b")).toBe(scenario === "late edit" ? "user" : "task");
+}, 15000);
+
+it("keeps partial work recoverable, rejects overlapping writes and invalidates stale IDs", async () => {
+  init();
+  await expect(history.record(async () => {
+    await expect(record(() => {})).rejects.toThrow("锁定");
+    write("a", "partial");
+    throw new Error("cancelled");
+  }, () => {})).rejects.toThrow("cancelled");
+  const token = id();
+  await record(() => write("a", "later"));
+  expect(() => history.undo(token)).toThrow("ID");
+  history.undo(id());
+  expect(read("a")).toBe("partial");
+}, 15000);
+
+it("shows isolated task commits without touching the workspace", async () => {
+  init();
+  const store = new TeamStore(root);
+  const task = store.create("demo", true);
+  const baseSha = git("rev-parse", "HEAD");
+  write("a", "team\n");
+  git("commit", "-qam", "team change");
+  task.branches.push({ id: "demo", sub: "demo", baseSha, tip: git("rev-parse", "HEAD") });
+  await store.run(task, async () => true);
+  expect(history.diff(task.id)).toContain("+team");
+  expect(() => history.diff("../bad")).toThrow();
+  expect(() => history.undo()).toThrow();
+}, 15000);

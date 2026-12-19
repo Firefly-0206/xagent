@@ -1,0 +1,245 @@
+import { randomBytes, createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import {
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
+  renameSync, rmSync, unlinkSync, writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { stripVTControlCharacters } from "node:util";
+import { z } from "zod";
+import { ProjectAccess, savePrivate, within } from "../project-access.js";
+import { TeamStore } from "./team-state.js";
+
+const file = z.object({ bytes: z.string(), mode: z.number().int().min(0).max(0o777) }).nullable();
+type FileState = z.infer<typeof file>;
+const journal = z.object({
+  id: z.string().regex(/^[a-f0-9]{12}$/), root: z.string(), base: z.string(),
+  changes: z.array(z.object({ path: z.string(), before: file, after: file })),
+});
+type Snapshot = { base: string; files: Map<string, FileState> };
+
+function git(cwd: string, args: string[], diff = false): string {
+  const result = spawnSync("git", ["--no-pager", "-c", "core.fsmonitor=false", ...args], {
+    cwd, encoding: "utf8", windowsHide: true, timeout: 15000, maxBuffer: 16 * 1024 * 1024,
+  });
+  if (result.status !== 0 && !(diff && result.status === 1)) throw new Error("Git 无法读取工作区或差异过大。");
+  return result.stdout;
+}
+
+function baseState(root: string): string {
+  return createHash("sha256")
+    .update(git(root, ["rev-parse", "--abbrev-ref", "HEAD"]))
+    .update(git(root, ["rev-parse", "--verify", "HEAD"]))
+    .update(git(root, ["ls-files", "--stage", "-z", "--", "."])).digest("hex");
+}
+
+function safePath(root: string, path: string): string {
+  if (!path || /[\\:\x00-\x1f]/.test(path) || path.includes("\uFFFD") ||
+      path.split("/").some(p => !p || p === "." || p === ".." || /^\.git$/i.test(p) || /[. ]$/.test(p))) {
+    throw new Error("不支持的快照路径。");
+  }
+  const full = resolve(root, path);
+  if (!within(root, full)) throw new Error("快照路径超出项目。");
+  let dir = dirname(full);
+  while (dir !== root) {
+    const info = lstatSync(dir, { throwIfNoEntry: false });
+    if (info && (!info.isDirectory() || info.isSymbolicLink() || !within(root, realpathSync(dir)))) {
+      throw new Error("快照目录已变更，拒绝访问。");
+    }
+    dir = dirname(dir);
+  }
+  return full;
+}
+
+function readFile(root: string, path: string): FileState {
+  const full = safePath(root, path);
+  const info = lstatSync(full, { throwIfNoEntry: false });
+  if (!info) return null;
+  if (!info.isFile() || info.nlink !== 1 || info.size > 4 * 1024 * 1024) {
+    throw new Error(`不支持链接、子模块或大于 4 MiB 的文件：${path}`);
+  }
+  return { bytes: readFileSync(full).toString("base64"), mode: info.mode & 0o777 };
+}
+
+function snapshot(root: string): Snapshot {
+  const base = baseState(root);
+  const files = new Map<string, FileState>();
+  let total = 0;
+  for (const path of git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."]).split("\0")) {
+    if (!path || /(^|\/)(\.xagent|\.env(?:\..*)?|\.npmrc|\.xagent\.json|[^/]+\.(pem|key))(\/|$)/i.test(path)) continue;
+    const state = readFile(root, path);
+    total += state?.bytes.length ?? 0;
+    if (files.size >= 10000 || total > 64 * 1024 * 1024) throw new Error("工作区超出快照上限。");
+    files.set(path, state);
+  }
+  return { base, files };
+}
+
+function same(a: FileState, b: FileState): boolean {
+  return a?.bytes === b?.bytes && a?.mode === b?.mode;
+}
+
+function restoreFile(root: string, path: string, expected: FileState, target: FileState): void {
+  const full = safePath(root, path);
+  const verify = () => {
+    if (!same(readFile(root, path), expected)) throw new Error(`${path} 已再次修改，停止撤销。`);
+  };
+  verify();
+  if (!target) {
+    unlinkSync(full);
+    return;
+  }
+  mkdirSync(dirname(full), { recursive: true });
+  const tmp = full + ".xagent-" + randomBytes(6).toString("hex");
+  writeFileSync(tmp, Buffer.from(target.bytes, "base64"), { flag: "wx", mode: 0o600 });
+  try {
+    chmodSync(tmp, target.mode);
+    verify();
+    renameSync(tmp, full);
+  } finally { rmSync(tmp, { force: true }); }
+}
+
+const diffOptions = ["--no-ext-diff", "--no-textconv", "--no-color"];
+const display = (s: string) => stripVTControlCharacters(s).slice(0, 24000) +
+  (s.length > 24000 ? "\n… 差异已截断。" : "");
+
+/** One private, project-scoped checkpoint. Never modify Git HEAD, branches or index. */
+export class WorkspaceHistory {
+  private readonly path: string;
+  constructor(private readonly access: ProjectAccess) {
+    this.path = join(access.dir, "last.json");
+  }
+
+  private lock(): () => void {
+    mkdirSync(this.access.dir, { recursive: true, mode: 0o700 });
+    const lock = join(this.access.dir, "write.lock");
+    try {
+      writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });
+    } catch {
+      throw new Error(`无法锁定项目，请确认没有其他任务运行。异常退出后可检查 ${lock}`);
+    }
+    return () => unlinkSync(lock);
+  }
+
+  async record<T>(run: () => Promise<T>, note: (text: string) => void): Promise<T> {
+    const release = this.lock();
+    const { root } = this.access;
+    try {
+      rmSync(this.path, { force: true });
+      let before: Snapshot | undefined;
+      try { before = snapshot(root); }
+      catch (err) { note(`本轮无法使用 /undo（需要已有提交的 Git 工作区）。${String(err)}`); }
+      try {
+        return await run();
+      } finally {
+        if (before) {
+          try {
+            const after = snapshot(root);
+            if (before.base !== after.base) throw new Error("分支、HEAD 或暂存区已变更。");
+            const changes = [];
+            for (const path of new Set([...before.files.keys(), ...after.files.keys()])) {
+              const a = before.files.get(path) ?? null;
+              const b = after.files.get(path) ?? null;
+              if (!same(a, b)) changes.push({ path, before: a, after: b });
+            }
+            if (changes.length) {
+              // A newly visible file may have existed before a change to ignore rules.
+              if (changes.some(c => /(^|\/)\.gitignore$/.test(c.path)) &&
+                  changes.some(c => !c.before && !before!.files.has(c.path))) {
+                throw new Error("忽略规则和文件集合同时变化，无法识别新增文件。");
+              }
+              const id = randomBytes(6).toString("hex");
+              savePrivate(this.path, { id, root, base: before.base, changes });
+              note(`已记录 ${changes.length} 个文件的改动，可用 /diff 查看，/undo 预览回退。`);
+            }
+          } catch (err) { note(`本轮未生成回退点。${String(err)}`); }
+        }
+      }
+    } finally { release(); }
+  }
+
+  private read() {
+    if (!existsSync(this.path)) throw new Error("没有可用的工作区回退点。隔离任务请使用 /diff 任务ID。");
+    const result = journal.safeParse(JSON.parse(readFileSync(this.path, "utf8")));
+    if (!result.success || result.data.root !== this.access.root) throw new Error("回退点损坏或不属于当前项目。");
+    return result.data;
+  }
+
+  diff(task = ""): string {
+    const { root } = this.access;
+    if (task === "current" || (!task && !existsSync(this.path))) {
+      if (!this.access.trusted) throw new Error("没有可用记录。查看当前 Git 变更需要信任项目。");
+      const tracked = git(root, ["diff", ...diffOptions, "HEAD", "--", "."]);
+      const extra = git(root, ["ls-files", "-z", "--others", "--exclude-standard", "--", "."])
+        .split("\0").filter(Boolean).map(path => "未跟踪 " + path);
+      return display(["当前工作区相对 HEAD 的变化（包括手动修改，不是回退点）",
+        tracked || "无已跟踪文件改动。", ...extra].join("\n"));
+    }
+    if (task) {
+      const state = new TeamStore(root).getTask(task);
+      if (!state.isolated || !state.branches.length) throw new Error("没有隔离分支，请使用 /diff 查看工作区记录。");
+      return display(state.branches.map(b => {
+        const title = "xagent/" + b.id;
+        if (!b.tip) return title + " 尚未保存提交";
+        return title + "\n" + git(root, ["diff", ...diffOptions, b.baseSha, b.tip, "--"]);
+      }).join("\n"));
+    }
+    const { id, changes } = this.read();
+    // Deep project state paths can exceed Windows' mkdtemp and Git limits.
+    const dir = mkdtempSync(join(tmpdir(), "xa-diff-"));
+    try {
+      const lines = [`工作区记录 ${id} · ${changes.length} 个文件`];
+      for (const c of changes) {
+        lines.push(`${!c.before ? "新增" : !c.after ? "删除" : "修改"}  ${c.path}`);
+        if (c.before?.mode !== c.after?.mode && c.before && c.after) {
+          lines.push(`权限 ${c.before.mode.toString(8)} → ${c.after.mode.toString(8)}`);
+        }
+        for (const key of ["before", "after"] as const) {
+          writeFileSync(join(dir, key), Buffer.from(c[key]?.bytes ?? "", "base64"), { mode: 0o600 });
+        }
+        const diff = git(dir, ["diff", "--no-index", ...diffOptions, "--", "before", "after"], true);
+        lines.push(diff.includes("Binary files ") ? "二进制内容有变化" : diff.split("\n").slice(4).join("\n"));
+        if (lines.join("\n").length > 24000) break;
+      }
+      return display(lines.join("\n"));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+
+  undo(confirm = ""): string {
+    const { root } = this.access;
+    const { id, base, changes } = this.read();
+    if (!confirm) {
+      return display([`将恢复以下 ${changes.length} 个文件到本轮开始时的内容。执行期间的手动编辑也会被撤销。`,
+        ...changes.map(c => (c.before ? "恢复 " : "移除新增 ") + c.path)].join("\n")) +
+        `\n确认请执行 /undo --confirm ${id} 或 xagent undo --confirm ${id}`;
+    }
+    if (confirm !== id) throw new Error("确认 ID 不匹配，请重新预览。");
+    if (!this.access.canWrite) throw new Error("撤销需要临时授权或信任项目。");
+    this.access.consumeWrite();
+    const release = this.lock();
+    try {
+      if (this.read().id !== id || baseState(root) !== base) throw new Error("回退点、分支或暂存区已变化，停止撤销。");
+      for (const c of changes) {
+        if (!same(readFile(root, c.path), c.after)) throw new Error(`${c.path} 已再次修改，停止撤销。`);
+      }
+      const restored: typeof changes = [];
+      try {
+        for (const c of changes) {
+          restoreFile(root, c.path, c.after, c.before);
+          restored.push(c);
+        }
+        unlinkSync(this.path);
+      } catch (err) {
+        const failed = [];
+        for (const c of restored.reverse()) {
+          try { restoreFile(root, c.path, c.before, c.after); }
+          catch { failed.push(c.path); }
+        }
+        if (failed.length) throw new Error(`回退未完成，请检查 ${failed.join(", ")}，备份位于 ${this.path}`);
+        throw err;
+      }
+      return `已撤销 ${id}，恢复 ${changes.length} 个文件。Git 暂存区和提交未改变。`;
+    } finally { release(); }
+  }
+}

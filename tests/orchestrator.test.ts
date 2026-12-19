@@ -448,6 +448,21 @@ describe("Cross-Model Subagent MCP Server (JSON-RPC roundtrip)", () => {
       "parallel_subagents",
     ]);
 
+    const outside = await client.callTool({
+      name: "delegate_to_subagent",
+      arguments: { agent: "codex", task: "outside", cwd: ".." },
+    });
+    expect(outside.isError).toBe(true);
+    const mixed = await client.callTool({
+      name: "parallel_subagents",
+      arguments: { subtasks: [
+        { agent: "agy", task: "would run" },
+        { agent: "codex", task: "outside", addDirs: [".."] },
+      ] },
+    });
+    expect(mixed.isError).toBe(true);
+    expect(capturedOpts).toHaveLength(0);
+
     // 1. Single delegation with shorthand model alias ("carbon" -> "gemini-4-carbon")
     const singleRes = await client.callTool({
       name: "delegate_to_subagent",

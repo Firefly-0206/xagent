@@ -88,6 +88,11 @@ export class TeamStore {
     return state;
   }
 
+  getTask(id: string): TeamState {
+    if (!/^[a-f0-9]{12}$/.test(id)) throw new Error("请用 /tasks 查看完整任务 ID。");
+    return this.read(id);
+  }
+
   private list() {
     const tasks: TeamState[] = [];
     const invalid: string[] = [];

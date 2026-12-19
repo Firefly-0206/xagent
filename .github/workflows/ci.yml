@@ -49,7 +49,7 @@ jobs:
     if: >-
       github.repository == 'Firefly-0206/xagent' &&
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      github.event.head_commit.message == 'Release XAgent CLI v1.0.1'
+      github.event.head_commit.message == 'Release XAgent CLI v1.1.0'
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -66,13 +66,13 @@ jobs:
         with:
           name: xagent-candidate
           path: candidate
-      - name: Verify and publish v1.0.1
+      - name: Verify and publish v1.1.0
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          test "$(node -p "require('./package.json').version")" = 1.0.1
+          test "$(node -p "require('./package.json').version")" = 1.1.0
           (cd candidate && sha256sum -c SHA256SUMS)
-          awk '/^## v1\.0\.1$/ { show=1; next } /^## / { show=0 } show' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          awk '/^## v1\.1\.0$/ { show=1; next } /^## / { show=0 } show' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
           test -s "$RUNNER_TEMP/notes.md"
           cat >> "$RUNNER_TEMP/notes.md" <<'EOF'
 
@@ -81,14 +81,14 @@ jobs:
           推荐使用 [npm](https://www.npmjs.com/package/@firefly26/xagent-cli) 安装。需要 Node.js 20 或更高版本。若之前全局安装过 GitHub v1.0.0 附件，请先运行 `npm uninstall -g xagent-cli`。
 
           ```sh
-          npm install -g @firefly26/xagent-cli@1.0.1
+          npm install -g @firefly26/xagent-cli@1.1.0
           xagent --version
           xagent doctor
           ```
 
-          也可以下载附件 `firefly26-xagent-cli-1.0.1.tgz` 和 `SHA256SUMS`，按[校验说明](https://github.com/Firefly-0206/xagent/blob/v1.0.1/docs/release.md)核对后运行 `npm install -g ./firefly26-xagent-cli-1.0.1.tgz`。
+          也可以下载附件 `firefly26-xagent-cli-1.1.0.tgz` 和 `SHA256SUMS`，按[校验说明](https://github.com/Firefly-0206/xagent/blob/v1.1.0/docs/release.md)核对后运行 `npm install -g ./firefly26-xagent-cli-1.1.0.tgz`。
 
-          升级后请检查配置文件中的未知字段和脚本中的退出码处理，详见[命令行说明](https://github.com/Firefly-0206/xagent/blob/v1.0.1/README.md)。测试使用模拟模型。
+          新项目默认只读。用 `/trust once` 授权一次，或在可信项目中运行 `xagent trust allow`。自动化脚本可使用 `--allow-once`，详见[命令行说明](https://github.com/Firefly-0206/xagent/blob/v1.1.0/README.md)。测试使用模拟模型。
           EOF
-          gh release create v1.0.1 candidate/firefly26-xagent-cli-1.0.1.tgz candidate/SHA256SUMS -R "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --title "XAgent CLI v1.0.1" --notes-file "$RUNNER_TEMP/notes.md"
+          gh release create v1.1.0 candidate/firefly26-xagent-cli-1.1.0.tgz candidate/SHA256SUMS -R "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "XAgent CLI v1.1.0" --notes-file "$RUNNER_TEMP/notes.md"

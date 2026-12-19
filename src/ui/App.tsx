@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Box, useApp } from "ink";
 import { SLASH_COMMANDS } from "../commands.js";
+import type { ProjectAccess } from "../project-access.js";
+import { WorkspaceHistory } from "../orchestrator/workspace-history.js";
 import { saveUserPreferences as persistPreferences } from "../config.js";
 import { registerMcpInAntigravityGlobalConfig } from "../mcp/subagent-config.js";
 import {
@@ -46,11 +48,12 @@ function createInitialLiveStatuses(): Record<AgentId, AgentLiveStatus> {
 }
 
 export interface AppProps {
+  access: ProjectAccess;
   cwd: string;
   engine: OrchestratorEngine;
 }
 
-export const App: React.FC<AppProps> = ({ cwd, engine }) => {
+export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
   const { exit } = useApp();
   const [leadAgent, setLeadAgent] = useState<AgentId>(engine.getLeadAgent());
   const [mode, setMode] = useState<PermissionMode>(engine.getMode());
@@ -79,7 +82,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine }) => {
       id: "welcome-0",
       role: "system",
       content:
-        "欢迎使用 XAgent CLI！它通过本机已安装的 Claude Code、Codex 与 Antigravity CLI 协同工作。输入 `/model` 可视化选择具体模型（如 Opus 5.5、Gemini 4 Carbon、GPT-6 Astra），输入 `/help` 查看全部协作指令。",
+        "欢迎使用 XAgent CLI！输入 /model 选择模型，/help 查看指令。\n" + access.status(),
       timestamp: Date.now(),
     },
   ]);
@@ -231,9 +234,13 @@ export const App: React.FC<AppProps> = ({ cwd, engine }) => {
     [appendTimeline]
   );
 
+  const reportError = useCallback((error: unknown) => {
+    appendTimeline({ role: "system", isError: true, content: error instanceof Error ? error.message : String(error) });
+  }, [appendTimeline]);
+
   const handleToggleMode = useCallback(() => {
     const next: PermissionMode = mode === "write" ? "readonly" : "write";
-    engine.setMode(next);
+    try { engine.setMode(next); } catch (error) { reportError(error); return; }
     setMode(next);
     appendTimeline({
       role: "system",
@@ -241,27 +248,15 @@ export const App: React.FC<AppProps> = ({ cwd, engine }) => {
         next === "write" ? "WRITE (允许读写与运行命令)" : "READONLY (只读规划与安全审查)"
       }`,
     });
-  }, [appendTimeline, engine, mode]);
+  }, [appendTimeline, engine, mode, reportError]);
 
   const handleCancelBusy = useCallback(() => {
-    if (team) {
-      // Keep input locked until the worktrees and checkpoint have finished saving.
-      setStopping(true);
-      abortRef.current?.abort();
-      return;
-    }
     if (abortRef.current) {
+      // Keep input locked until subprocesses and checkpoint writes finish.
+      setStopping(true);
       abortRef.current.abort();
-      abortRef.current = null;
     }
-    setLiveStatuses(createInitialLiveStatuses());
-    setIsBusy(false);
-    appendTimeline({
-      role: "system",
-      content: "已中止当前运行中的官方子进程任务。",
-      isError: true,
-    });
-  }, [appendTimeline, team]);
+  }, []);
 
   const handleExit = useCallback(() => {
     if (abortRef.current) {
@@ -277,6 +272,46 @@ export const App: React.FC<AppProps> = ({ cwd, engine }) => {
       const [cmdName, ...restTokens] = raw.trim().split(/\s+/);
       const argText = restTokens.join(" ").trim();
       const cmd = cmdName.toLowerCase();
+
+      if (cmd === "/permissions" || cmd === "/trust") {
+        const status = cmd === "/trust" ? access.change(argText) : access.status();
+        if (cmd === "/trust" && argText === "once") {
+          engine.setMode("write");
+          setMode("write");
+        }
+        if (cmd === "/trust" && argText === "revoke") {
+          engine.setMode("readonly");
+          engine.setEnableSubagents(false);
+          setMode("readonly");
+          setEnableSubagents(false);
+          appendTimeline({ role: "system", content: "已撤销项目信任，正在关闭当前会话。" });
+          // Discard any adapters initialized from trusted project configuration.
+          handleExit();
+          return;
+        }
+        appendTimeline({ role: "system", content: status +
+          `\n模式 ${engine.getMode().toUpperCase()} · 子代理 ${enableSubagents ? "开" : "关"} · Worktree ${useWorktree ? "开" : "关"}` +
+          (argText === "allow" ? "\n当前模式不变，可执行 /mode write。重启后加载项目配置。" : "") });
+        return;
+      }
+      if (cmd === "/diff" || cmd === "/undo") {
+        const history = new WorkspaceHistory(access);
+        if (cmd === "/undo" && argText) {
+          if (!/^--confirm [a-f0-9]{12}$/.test(argText)) throw new Error("请先运行 /undo 获取确认 ID。");
+          if (mode !== "write") throw new Error("只读模式不可撤销，请先使用 /trust once 或在已信任项目中切换到 WRITE。");
+        }
+        const once = access.singleUse;
+        try {
+          const content = cmd === "/diff" ? history.diff(argText) : history.undo(restTokens[1]);
+          appendTimeline({ role: "system", content });
+        } finally {
+          if (once && !access.singleUse) {
+            engine.setMode("readonly");
+            setMode("readonly");
+          }
+        }
+        return;
+      }
 
       if (cmd === "/help") {
         const lines = SLASH_COMMANDS.map(
@@ -478,6 +513,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine }) => {
       }
 
       if (cmd === "/mode") {
+        if (argText && !["readonly", "plan", "write"].includes(argText)) throw new Error("用法：/mode [readonly|write]");
         const next: PermissionMode =
           argText === "readonly" || argText === "plan"
             ? "readonly"
@@ -500,6 +536,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine }) => {
         return;
       }
       if (cmd === "/worktree") {
+        if (argText && !["on", "off"].includes(argText)) throw new Error("用法：/worktree [on|off]");
         const next =
           argText === "on"
             ? true
@@ -517,6 +554,13 @@ export const App: React.FC<AppProps> = ({ cwd, engine }) => {
 
       if (cmd === "/subagents" || cmd === "/subagent") {
         const lowerArg = argText.toLowerCase();
+        if (!access.trusted && lowerArg !== "off") throw new Error("启用或安装子代理前请先信任项目。");
+        if (mode !== "write" && ["install-agy", "register-agy"].includes(lowerArg)) {
+          throw new Error("安装子代理需要 WRITE 模式。");
+        }
+        if (lowerArg && !["on", "off", "install-agy", "register-agy"].includes(lowerArg)) {
+          throw new Error("用法：/subagents [on|off|install-agy]");
+        }
         if (lowerArg === "install-agy" || lowerArg === "register-agy") {
           const res = registerMcpInAntigravityGlobalConfig(cwd);
           appendTimeline({
@@ -707,6 +751,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine }) => {
             appendTimeline({ role: "system", workflowTag: "team", content: lastTeamSummary.current, isError: !passed && !controller.signal.aborted });
           }
           setTeam(undefined);
+          setMode(engine.getMode());
           setStopping(false);
           setLiveStatuses(createInitialLiveStatuses());
           setIsBusy(false);
@@ -724,6 +769,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine }) => {
     [
       appendTimeline,
       cwd,
+      access,
       efforts,
       enableSubagents,
       saveUserPreferences,
@@ -744,13 +790,13 @@ export const App: React.FC<AppProps> = ({ cwd, engine }) => {
       appendTimeline({ role: "user", content: input });
 
       if (input.startsWith("/")) {
-        void runSlashCommand(input);
+        void runSlashCommand(input).catch(reportError).finally(() => setStopping(false));
         return;
       }
 
       const remember = /^记住[：:]\s*(.+)$/s.exec(input.trim());
       if (remember) {
-        void runSlashCommand("/memory add " + remember[1]);
+        void runSlashCommand("/memory add " + remember[1]).catch(reportError);
         return;
       }
       const route = parsePromptRouting(input, leadAgent);
@@ -781,7 +827,9 @@ export const App: React.FC<AppProps> = ({ cwd, engine }) => {
               { modelOverride: route.modelOverride }
             );
 
-      void taskPromise.finally(() => {
+      void taskPromise.catch(reportError).finally(() => {
+        setMode(engine.getMode());
+        setStopping(false);
         setLiveStatuses(createInitialLiveStatuses());
         setIsBusy(false);
         abortRef.current = null;
@@ -794,6 +842,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine }) => {
       handleStreamEvent,
       handleSystemNote,
       leadAgent,
+      reportError,
       runSlashCommand,
     ]
   );

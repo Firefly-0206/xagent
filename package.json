@@ -1,6 +1,6 @@
 {
   "name": "@firefly26/xagent-cli",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "repository": { "type": "git", "url": "git+https://github.com/Firefly-0206/xagent.git" },
   "homepage": "https://github.com/Firefly-0206/xagent#readme",
   "bugs": { "url": "https://github.com/Firefly-0206/xagent/issues" },
@@ -19,7 +19,7 @@
     "prepack": "npm run build",
     "release:check": "npm run typecheck && npm test && npm run test:stress && node scripts/release.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run --maxWorkers=2 --minWorkers=1",
+    "test": "vitest run --maxWorkers=1 --minWorkers=1",
     "test:stress": "npm run build && node --expose-gc scripts/stress.mjs",
     "doctor": "tsx src/cli.tsx doctor"
   },

@@ -59,3 +59,15 @@ it("does not treat an unreadable file as absent", () => {
   mkdirSync(projectFile);
   expect(() => loadConfig(paths.home)).toThrow(ConfigError);
 });
+
+it("does not use untrusted project executables, models or permission settings", () => {
+  writeFileSync(globalFile, JSON.stringify({ binaries: { codex: "known" } }));
+  writeFileSync(projectFile, JSON.stringify({
+    defaultMode: "write", enableSubagents: true, models: { codex: "project" },
+    binaries: { codex: "local" }, useWorktreeForTeam: false,
+  }));
+  expect(loadConfig(paths.home, false)).toMatchObject({
+    defaultMode: "readonly", enableSubagents: false, binaries: { codex: "known" }, useWorktreeForTeam: true,
+  });
+  expect(loadConfig(paths.home, true).binaries.codex).toBe("local");
+});

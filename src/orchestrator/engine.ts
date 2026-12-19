@@ -4,6 +4,8 @@ import { classifyTask, handoffReason, summarizeAttempts, TeamScheduler, type Can
 import { ProjectMemory } from "./project-memory.js";
 import { checkIntegration } from "./team-checks.js";
 import type { XAgentConfig } from "../config.js";
+import type { ProjectAccess } from "../project-access.js";
+import { WorkspaceHistory } from "./workspace-history.js";
 import { resolveModelInput } from "../models.js";
 import {
   AGENT_META,
@@ -255,6 +257,7 @@ interface TeamRun {
 }
 
 export class OrchestratorEngine {
+  private readonly access?: ProjectAccess;
   private readonly providers: Record<AgentId, ProviderAdapter>;
   public readonly blackboard: SharedBlackboard;
   public readonly memory: ProjectMemory;
@@ -275,15 +278,17 @@ export class OrchestratorEngine {
   private readonly preferences: NonNullable<XAgentConfig["teamPreferences"]>;
 
   constructor(options: {
+    access?: ProjectAccess;
     cwd: string;
     config: XAgentConfig;
     providers: Record<AgentId, ProviderAdapter>;
   }) {
     this.cwd = options.cwd;
+    this.access = options.access;
     this.memory = new ProjectMemory(options.cwd);
     this.providers = this.wrapProviders(options.providers);
     this.leadAgent = options.config.defaultAgent;
-    this.mode = options.config.defaultMode;
+    this.mode = this.access && !this.access.canWrite ? "readonly" : options.config.defaultMode;
     this.useWorktree = options.config.useWorktreeForTeam;
     this.smartScheduling = options.config.smartScheduling !== false;
     this.preferences = options.config.teamPreferences ?? {};
@@ -379,7 +384,27 @@ export class OrchestratorEngine {
   }
 
   public setMode(mode: PermissionMode): void {
+    if (mode === "readonly") this.access?.cancelOnce();
+    if (mode === "write" && this.access && !this.access.canWrite) {
+      throw new Error("项目未授权，请先使用 /trust once 或 /trust allow。");
+    }
     this.mode = mode;
+  }
+
+  private async writeTurn<T>(run: () => Promise<T>, isolated: boolean, callbacks?: OrchestratorCallbacks): Promise<T> {
+    if (!this.access) return run();
+    const once = this.access.singleUse;
+    this.access.consumeWrite();
+    try {
+      if (isolated) return await run();
+      return await new WorkspaceHistory(this.access).record(run,
+        text => callbacks?.onSystemNote?.(text, "history"));
+    } finally {
+      if (once) {
+        this.mode = "readonly";
+        callbacks?.onSystemNote?.("本次授权已用完，已恢复只读。", "permission");
+      }
+    }
   }
 
   public getUseWorktree(): boolean {
@@ -515,25 +540,28 @@ export class OrchestratorEngine {
     overrides?: { modelOverride?: string; effortOverride?: EffortLevel }
   ): Promise<RunTurnResult> {
     const handoff = this.blackboard.buildDeltaHandoff(agent);
-    const result = await this.providers[agent].runTurn({
+    const allowSubagents = this.enableSubagents && (!this.access || (this.access.trusted && !this.access.singleUse));
+    const run = () => this.providers[agent].runTurn({
       prompt,
       systemContext: handoff,
       newSessionContext: this.blackboard.buildFullHandoff(),
       cwd: this.cwd,
       mode: this.mode,
-      allowSubagents: this.enableSubagents,
+      allowSubagents,
       modelOverride: overrides?.modelOverride,
       effortOverride: overrides?.effortOverride,
       signal,
       onEvent: callbacks?.onStreamEvent,
     });
 
+    const writing = this.mode === "write";
+    const result = writing ? await this.writeTurn(run, false, callbacks) : await run();
     if (result.ok && result.text.trim().length > 0) {
       this.blackboard.recordTurn(agent, prompt, result.text);
     }
     callbacks?.onAgentResult?.(result);
     // Refusals are expected in READONLY (plan mode); in WRITE they mean the work did not happen.
-    if (this.mode === "write" && result.ok) {
+    if (writing && result.ok) {
       const problem = describeTurnProblem(result);
       if (problem) {
         callbacks?.onSystemNote?.(
@@ -804,12 +832,21 @@ export class OrchestratorEngine {
     if (this.mode === "readonly") {
       // /team writes code in phase 2; never silently escalate past the user's READONLY choice.
       callbacks?.onSystemNote?.(
-        "当前处于 READONLY 只读模式，/team 需要写入代码，已取消。如需执行请先按 Shift+Tab 切换到 WRITE 模式（或在配置中将 defaultMode 设为 write）。",
+        "当前为 READONLY，团队任务需要写入。请使用 /trust once，或信任项目后切换到 WRITE。",
         "team"
       );
       return false;
     }
 
+    return this.writeTurn(() => this.runWritableTeam(task, callbacks, signal, restore), this.useWorktree, callbacks);
+  }
+
+  private async runWritableTeam(
+    task: string,
+    callbacks?: OrchestratorCallbacks,
+    signal?: AbortSignal,
+    restore?: { action: "resume" | "retry"; id: string }
+  ): Promise<boolean> {
     try {
       const store = new TeamStore(this.cwd);
       const state = restore ? store.claim(restore.action, restore.id) : store.create(task, this.useWorktree);
@@ -827,6 +864,9 @@ export class OrchestratorEngine {
         return this.executeTeam(state, store, callbacks, signal);
       }, signal);
       callbacks?.onSystemNote?.(ok ? "任务已完成 " + state.id : "已保存进度，可执行 /resume " + state.id, "team");
+      if (state.isolated && state.branches.length) {
+        callbacks?.onSystemNote?.(`查看隔离分支：/diff ${state.id}。/undo 不会删除分支。`, "team");
+      }
       if (ok && state.issues.length) {
         try {
           const count = this.memory.suggest([...(state.earlierIssues ?? []), ...state.issues]);

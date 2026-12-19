@@ -12,6 +12,8 @@ import { createProviders } from "./providers/index.js";
 import { createHeadlessPrinter } from "./headless.js";
 import { AGENT_META, type AgentId } from "./types.js";
 import { App } from "./ui/App.js";
+import { ProjectAccess } from "./project-access.js";
+import { WorkspaceHistory } from "./orchestrator/workspace-history.js";
 
 function printCliHelp(): void {
   console.log(`
@@ -20,6 +22,10 @@ ${chalk.bold.cyan(`✦ XAgent CLI v${version}`)} — 多 Agent 协同编程终�
 ${chalk.bold("用法:")}
   xagent                           启动类 Claude Code 交互式多 Agent 终端 (TUI)
   xagent doctor                    检查本机 CLI / SDK 是否可用
+  xagent trust [status|allow|revoke] 查看、信任或撤销当前目录授权
+  xagent diff [current|任务ID]      查看最近记录、当前改动或隔离任务分支
+  xagent undo [--confirm 回退点ID]  预览或确认撤销最近工作区改动
+  --allow-once                     仅本次允许写入（ask/team/resume/retry/undo）
   xagent update --check            查询 GitHub 正式版，不自动安装
   xagent ask [options] "<prompt>"  单次非交互调用指定 Agent
   xagent council "<prompt>"        三端并行会诊并输出首席架构师汇总共识
@@ -37,7 +43,7 @@ ${chalk.bold("选项 (用于 ask):")}
   -a, --agent <claude|codex|agy>   指定执行 Agent (默认读取配置)
   --model <model-id-or-alias>      指定具体模型 (如 opus-5.5, fable, gemini-4-carbon, gpt-6-astra)
   --effort <级别>                  low / medium / high / xhigh / max / default
-  -m, --mode <readonly|write>      权限模式 (默认 write)
+  -m, --mode <readonly|write>      权限模式（未信任项目默认只读）
   --                               将后续参数视为正文
   -h, --help                       显示帮助信息
   -v, --version                    显示版本号
@@ -86,7 +92,7 @@ async function main(): Promise<void> {
     console.log(version);
     return;
   }
-  const { sub, args, ask } = parseCli(argv);
+  const { sub, args, ask, once } = parseCli(argv);
   if (sub === "update") {
     try {
       console.log(await checkUpdate());
@@ -98,9 +104,20 @@ async function main(): Promise<void> {
   }
 
   const cwd = process.cwd();
-  const config = loadConfig(cwd);
-  const providers = createProviders(config);
-  const engine = new OrchestratorEngine({ cwd, config, providers });
+  const access = new ProjectAccess(cwd);
+  if (sub === "trust") {
+    console.log(access.change(args[0] ?? ""));
+    return;
+  }
+  if (sub === "diff" || sub === "undo") {
+    const history = new WorkspaceHistory(access);
+    if (once) access.change("once");
+    if (sub === "undo" && args.length && !once && loadConfig(cwd, access.trusted).defaultMode !== "write") {
+      throw new Error("只读模式不可撤销。请确认 ID 后加 --allow-once 单独授权撤销。");
+    }
+    console.log(sub === "diff" ? history.diff(args[0]) : history.undo(args[1]));
+    return;
+  }
 
   if (sub === "mcp-server") {
     await startStdioSubagentServer();
@@ -108,12 +125,25 @@ async function main(): Promise<void> {
   }
 
   if (sub === "mcp-install") {
+    if (!access.trusted) throw new Error("请先确认项目可信并运行 xagent trust allow。");
+    if (loadConfig(cwd, true).defaultMode !== "write") throw new Error("安装子代理需要 WRITE 模式。");
     const res = registerMcpInAntigravityGlobalConfig(cwd);
     console.log(res.ok ? chalk.green(`✔ ${res.message}`) : chalk.red(`✖ ${res.message}`));
     process.exitCode = res.ok ? 0 : 1;
     return;
   }
 
+  const config = loadConfig(cwd, access.trusted);
+  if (once) {
+    access.change("once");
+    config.defaultMode = "write";
+    config.enableSubagents = false;
+  }
+  if (!access.canWrite && (ask?.mode === "write" || ["team", "resume", "retry"].includes(sub))) {
+    throw new Error("项目未授权写入，请使用 --allow-once，或确认可信后运行 xagent trust allow。");
+  }
+  const providers = createProviders(config);
+  const engine = new OrchestratorEngine({ cwd, config, providers, access });
   if (sub === "doctor" || (!sub && !process.stdin.isTTY)) {
     try {
       process.exitCode = await runHeadlessDoctor(engine);
@@ -182,7 +212,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const { waitUntilExit } = render(<App cwd={cwd} engine={engine} />, { exitOnCtrlC: false });
+  const { waitUntilExit } = render(<App cwd={cwd} engine={engine} access={access} />, { exitOnCtrlC: false });
   await waitUntilExit();
 }
 

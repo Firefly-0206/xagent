@@ -6,6 +6,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { loadConfig } from "../config.js";
+import { ProjectAccess, scopedDirectory } from "../project-access.js";
 import { MODEL_CATALOG, parseEffortLevel, resolveModelInput } from "../models.js";
 import { createProviders } from "../providers/index.js";
 import { ProjectMemory } from "../orchestrator/project-memory.js";
@@ -19,6 +20,7 @@ import {
 } from "../types.js";
 
 export interface SubagentServerContext {
+  access?: ProjectAccess;
   cwd: string;
   parentMode: PermissionMode;
   depth: number;
@@ -51,6 +53,14 @@ function formatSubagentReport(
 
 export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
   const memory = new ProjectMemory(ctx.cwd);
+  const scope = (item: { cwd?: string; addDirs?: string[] }) => ({
+    cwd: scopedDirectory(ctx.cwd, item.cwd),
+    addDirs: item.addDirs?.map(dir => scopedDirectory(ctx.cwd, dir)),
+  });
+  const cap = (mode: PermissionMode) => {
+    if (ctx.access && !ctx.access.trusted) throw new Error("项目未信任或授权已撤销。");
+    return ctx.parentMode === "write" ? mode : "readonly";
+  };
   // A tool caller may supply an arbitrary working directory. Never look up another project's notes.
   const contextFor = (task: string, cwd?: string) => {
     if (cwd?.trim() && cwd.trim() !== ctx.cwd) return undefined;
@@ -133,11 +143,11 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
         cwd: z
           .string()
           .optional()
-          .describe("可选子代理工作目录（默认继承当前项目目录；如要在桌面创建文件可直接传桌面路径）"),
+          .describe("仅允许当前项目内已有的目录"),
         addDirs: z
           .array(z.string())
           .optional()
-          .describe("可选额外允许读写的目录路径列表（例如用户桌面路径 C:\\Users\\...\\Desktop）"),
+          .describe("仅允许当前项目内已有的额外目录"),
         role: z
           .string()
           .optional()
@@ -158,8 +168,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
       }
 
       const requestedMode: PermissionMode = args.mode ?? "readonly";
-      const effectiveMode: PermissionMode =
-        ctx.parentMode === "readonly" ? "readonly" : requestedMode;
+      const effectiveMode = cap(requestedMode);
 
       const modelOverride = args.model
         ? resolveModelInput(args.model, args.agent).modelId
@@ -173,8 +182,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
       const res = await ctx.providers[args.agent].runTurn({
         systemContext: contextFor(args.task, args.cwd),
         prompt: `${rolePrefix}${args.task}`,
-        cwd: args.cwd?.trim() || ctx.cwd,
-        addDirs: args.addDirs,
+        ...scope(args),
         mode: effectiveMode,
         freshSession: true,
         allowSubagents: false,
@@ -236,8 +244,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
         const reqMode: PermissionMode = forceReadonly
           ? "readonly"
           : item.mode ?? "readonly";
-        const effectiveMode: PermissionMode =
-          ctx.parentMode === "readonly" ? "readonly" : reqMode;
+        const effectiveMode = cap(reqMode);
         const modelOverride = item.model
           ? resolveModelInput(item.model, item.agent).modelId
           : undefined;
@@ -249,8 +256,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
         const res = await ctx.providers[item.agent].runTurn({
           systemContext: contextFor(item.task, item.cwd),
           prompt: `${rolePrefix}${item.task}`,
-          cwd: item.cwd?.trim() || ctx.cwd,
-          addDirs: item.addDirs,
+          ...scope(item),
           mode: effectiveMode,
           freshSession: true,
           allowSubagents: false,
@@ -262,6 +268,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
       };
 
       // Read-only subtasks run concurrently; if multiple write subtasks are requested, serialize writes safely
+      subtasks.forEach(scope);
       const writeCount = subtasks.filter((s) => s.mode === "write").length;
       let reports: string[];
 
@@ -289,17 +296,21 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
 }
 
 export async function startStdioSubagentServer(): Promise<void> {
+  if (process.env.XAGENT_SUBAGENTS_DISABLED === "1") throw new Error("本轮未授权使用子代理。");
   const cwd = process.env.XAGENT_WORK_CWD || process.cwd();
-  const parentMode: PermissionMode =
-    process.env.XAGENT_PARENT_MODE === "readonly" ? "readonly" : "write";
+  const access = new ProjectAccess(cwd);
+  if (!access.trusted) throw new Error("项目未信任，未启动子代理。请先执行 xagent trust allow。");
+  const parentMode: PermissionMode = process.env.XAGENT_PARENT_MODE === "write" ? "write" : "readonly";
   const depth = Number(process.env.XAGENT_SUBAGENT_DEPTH || "0");
 
   // Force child adapters spawned by this MCP server to run at depth + 1 (no nested subagent recursion)
   process.env.XAGENT_SUBAGENT_DEPTH = String(depth + 1);
 
-  const config = loadConfig(cwd);
+  const config = loadConfig(cwd, access.trusted);
+  if (!config.enableSubagents) throw new Error("当前配置已关闭子代理。");
   const providers = createProviders(config);
   const server = createSubagentMcpServer({
+    access,
     cwd,
     parentMode,
     depth,
