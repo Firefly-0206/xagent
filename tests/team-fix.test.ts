@@ -296,10 +296,11 @@ describe("/team fix round", () => {
     const notes: string[] = [];
     const results: Array<{ tag?: string; text: string }> = [];
     engine.memory.command("add preference 保留导出签名");
-    await engine.runTeamWorkflow("build it", {
+    const passed = await engine.runTeamWorkflow("build it", {
       onSystemNote: (n) => notes.push(n),
       onAgentResult: (r, tag) => results.push({ tag, text: r.text }),
     });
+    expect(passed, notes.join("\n")).toBe(true);
 
     // Codex wrote the subtask, then fixed exactly the reported issue.
     expect(codexPrompts).toHaveLength(2);
@@ -322,7 +323,7 @@ describe("/team fix round", () => {
 
     // The fix is a second commit on the subtask's branch; worktrees are still cleaned up.
     const apiBranch = git(repo, "branch", "--list", "xagent/api-*").replace(/^[*+ ]+/, "");
-    expect(git(repo, "log", "--format=%s", `master..${apiBranch}`).split("\n")).toEqual([
+    expect(git(repo, "log", "--format=%s", `HEAD..${apiBranch}`, "--").split("\n")).toEqual([
       "xagent team fix: API",
       "xagent team: API",
     ]);

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { realpathSync } from "node:fs";
+import { version } from "../version.js";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -58,7 +59,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
   };
   const server = new McpServer({
     name: "xagent_subagents",
-    version: "0.1.0",
+    version,
   });
 
   server.registerTool(

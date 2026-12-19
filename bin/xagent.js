@@ -11,15 +11,13 @@ const srcEntry = resolve(__dirname, "../src/cli.tsx");
 if (existsSync(distEntry)) {
   await import(pathToFileURL(distEntry).href);
 } else {
-  const tsxBin = resolve(
-    __dirname,
-    process.platform === "win32"
-      ? "../node_modules/.bin/tsx.cmd"
-      : "../node_modules/.bin/tsx"
-  );
-  const child = spawn(tsxBin, [srcEntry, ...process.argv.slice(2)], {
+  const tsxBin = resolve(__dirname, "../node_modules/tsx/dist/cli.mjs");
+  if (!existsSync(srcEntry) || !existsSync(tsxBin)) {
+    console.error("XAgent 构建文件缺失，请重新安装。源码目录请运行 npm ci 和 npm run build。");
+    process.exit(1);
+  }
+  const child = spawn(process.execPath, [tsxBin, srcEntry, ...process.argv.slice(2)], {
     stdio: "inherit",
-    shell: process.platform === "win32",
   });
-  child.on("exit", (code) => process.exit(code ?? 0));
+  child.on("exit", (code) => process.exit(code ?? 1));
 }

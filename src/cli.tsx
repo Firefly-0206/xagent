@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import React from "react";
+import { version, checkUpdate } from "./version.js";
 import { render } from "ink";
 import chalk from "chalk";
 import { loadConfig } from "./config.js";
@@ -19,11 +20,12 @@ import { App } from "./ui/App.js";
 
 function printCliHelp(): void {
   console.log(`
-${chalk.bold.cyan("✦ XAgent CLI v0.1.0")} — 多 Agent 协同编程终端 (Claude Code + Codex + Antigravity)
+${chalk.bold.cyan(`✦ XAgent CLI v${version}`)} — 多 Agent 协同编程终端 (Claude Code + Codex + Antigravity)
 
 ${chalk.bold("用法:")}
   xagent                           启动类 Claude Code 交互式多 Agent 终端 (TUI)
-  xagent doctor                    检测三端官方 CLI / SDK 安装与订阅就绪状态
+  xagent doctor                    检查本机 CLI / SDK 是否可用
+  xagent update --check            查询 GitHub 正式版，不自动安装
   xagent ask [options] "<prompt>"  单次非交互调用指定 Agent
   xagent council "<prompt>"        三端并行会诊并输出首席架构师汇总共识
   xagent review [scope]            启动多模型异构交叉 Code Review
@@ -79,10 +81,6 @@ async function runHeadlessDoctor(engine: OrchestratorEngine): Promise<number> {
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
-  const cwd = process.cwd();
-  const config = loadConfig(cwd);
-  const providers = createProviders(config);
-  const engine = new OrchestratorEngine({ cwd, config, providers });
 
   if (argv.includes("-h") || argv.includes("--help")) {
     printCliHelp();
@@ -90,11 +88,30 @@ async function main(): Promise<void> {
   }
 
   if (argv.includes("-v") || argv.includes("--version")) {
-    console.log("0.1.0");
+    console.log(version);
     return;
   }
 
   const sub = argv[0];
+  if (sub === "update") {
+    if (argv.length !== 2 || argv[1] !== "--check") {
+      console.error("用法：xagent update --check");
+      process.exitCode = 2;
+      return;
+    }
+    try {
+      console.log(await checkUpdate());
+    } catch (error) {
+      console.error("检查更新失败", error instanceof Error ? error.message : "请检查网络连接");
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  const cwd = process.cwd();
+  const config = loadConfig(cwd);
+  const providers = createProviders(config);
+  const engine = new OrchestratorEngine({ cwd, config, providers });
 
   if (sub === "mcp-server") {
     await startStdioSubagentServer();

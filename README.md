@@ -1,6 +1,8 @@
 # XAgent CLI (`xagent`)
 
-一个类似 **Claude Code CLI** 的多 Agent 协同编程终端工具，基于 **TypeScript + React + Ink** 构建，可以同时调度：
+在一个终端里调度多个编程助手，拆分任务、并行修改代码、交叉审查，再从中断处继续。基于 **TypeScript + React + Ink** 构建。
+
+[快速开始](#快速开始) · [更新记录](CHANGELOG.md) · [稳定性验证](docs/stability.md) · [发布清单](docs/release.md) · [MIT](LICENSE)
 
 - **Claude Code**（复用本地 Claude Pro / Max 订阅额度）
 - **OpenAI Codex**（复用本地 ChatGPT Plus / Pro 订阅额度）
@@ -10,25 +12,56 @@
 
 XAgent 不直接调用模型 API，而是以子进程方式运行你本机已安装并登录的 `claude`、`codex` 和 `agy` CLI（agy 不可用且配置了 `GEMINI_API_KEY` 时，退回 `google-antigravity` Python SDK），读取它们的流式输出来驱动界面。模型调用、工具执行和登录都由这些 CLI 自己完成，XAgent 不读取或转发它们的登录凭据。
 
-因此用量计入各家的订阅额度，也受各家 CLI 自身的权限设置与使用条款约束。
+模型用量和费用取决于各端的登录方式与配置，SDK 回退可能产生 API 费用。执行任务前请检查写入权限并备份未提交的修改，项目记忆中请勿保存密钥。
 
 ---
 
 ## 快速开始
 
-### 1. 从源码安装并自检
+需要 Node.js 20+ 和 npm，团队并行开发还需要 Git。请先安装并登录要使用的助手。
+
+### 通过 npm 安装（推荐）
+
+[npm 包名](https://www.npmjs.com/package/@firefly26/xagent-cli) 为 `@firefly26/xagent-cli`，安装后使用 `xagent` 命令。如果之前全局安装过 GitHub v1.0.0 附件，请先运行 `npm uninstall -g xagent-cli`，避免两个包占用同一个命令。
 
 ```bash
+npm install -g @firefly26/xagent-cli
+xagent --version
+xagent doctor
+```
+
+进入项目目录，运行 `xagent` 启动交互式终端。运行 `xagent --help` 查看所有命令。
+
+- 更新到 npm 最新版请运行 `npm install -g @firefly26/xagent-cli@latest`。
+- 卸载请运行 `npm uninstall -g @firefly26/xagent-cli`。
+- `xagent update --check` 查询 [GitHub 正式版](https://github.com/Firefly-0206/xagent/releases)，不会自动安装。
+
+### 从 GitHub 附件安装 v1.0.0（可选）
+
+从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.0.0) 下载 `xagent-cli-1.0.0.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
+
+```bash
+npm install -g ./xagent-cli-1.0.0.tgz
+xagent --version
+xagent --help
+xagent doctor
+```
+
+### 从源码运行（开发用）
+
+```bash
+git clone https://github.com/Firefly-0206/xagent.git
+cd xagent
 npm ci
 npm run doctor
 ```
 
-如果某一端尚未安装或登录，`doctor` 会给出对应的官方安装/登录命令：
+`doctor` 用于检查本机工具是否可用，登录状态和剩余额度需在各端确认。
 - **Claude Code**: `npm install -g @anthropic-ai/claude-code && claude login`
 - **Codex**: `npm install -g @openai/codex && codex login`
 - **Antigravity（个人订阅额度）**: PowerShell 运行 `irm https://antigravity.google/cli/install.ps1 | iex` 安装官方 `agy` CLI，随后运行一次 `agy` 完成浏览器 Google 账号登录即可绑定订阅额度（注：`google-antigravity` Python SDK 仅用于 `GEMINI_API_KEY` 计费模式）
 
-### 2. 启动类 Claude Code 交互式终端 (TUI)
+在源码目录中启动交互式终端（TUI）
 
 ```bash
 npm start
@@ -37,20 +70,22 @@ npm run build
 node bin/xagent.js
 ```
 
-### 3. 非交互式命令行直调
+### 非交互式命令
+
+以下示例适用于全局安装。直接运行源码时，将 `xagent` 替换为 `npx tsx src/cli.tsx`。
 
 ```bash
 # 单次指定某一个 Agent 提问
-npx tsx src/cli.tsx ask -a claude "梳理当前目录模块职责"
+xagent ask -a claude "梳理当前目录模块职责"
 
 # 三端并行会诊 + 主架构师汇总共识
-npx tsx src/cli.tsx council "这个模块应该如何设计缓存失效策略？"
+xagent council "这个模块应该如何设计缓存失效策略？"
 
 # 异构多模型并行交叉 Code Review
-npx tsx src/cli.tsx review
+xagent review
 
 # 多 Agent 拆解 -> 编码 -> 异构模型交叉验收流水线
-npx tsx src/cli.tsx team "为配置加载模块补充参数校验和单元测试"
+xagent team "为配置加载模块补充参数校验和单元测试"
 ```
 
 ---
@@ -183,7 +218,7 @@ Remove-Item Env:XAGENT_TEAM_CHECKS
 
 ## 本地稳定性验证
 
-安装开发依赖后，运行 `npm run typecheck`、`npm test` 和 `npm run test:stress`。压力脚本会先构建项目，再用本地 Node 子进程和临时 Git 仓库测试长会话、并发输出与工作区隔离，无需模型调用。
+安装开发依赖后，运行 `npm run typecheck`、`npm test` 和 `npm run test:stress`。压力脚本会先构建项目，再用本地 Node 子进程和临时 Git 仓库测试长会话、并发输出与工作区隔离，无需模型调用。详细结果和范围见[稳定性与兼容性报告](docs/stability.md)。
 
 ## 自定义配置（可选）
 
