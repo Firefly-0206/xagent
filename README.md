@@ -36,12 +36,12 @@ xagent doctor
 - 卸载请运行 `npm uninstall -g @firefly26/xagent-cli`。
 - `xagent update --check` 查询 [GitHub 正式版](https://github.com/Firefly-0206/xagent/releases)，不会自动安装。
 
-### 从 GitHub 附件安装 v1.0.0（可选）
+### 从 GitHub 附件安装 v1.0.1（可选）
 
-从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.0.0) 下载 `xagent-cli-1.0.0.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
+从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.0.1) 下载 `firefly26-xagent-cli-1.0.1.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
 
 ```bash
-npm install -g ./xagent-cli-1.0.0.tgz
+npm install -g ./firefly26-xagent-cli-1.0.1.tgz
 xagent --version
 xagent --help
 xagent doctor
@@ -89,6 +89,17 @@ xagent team "为配置加载模块补充参数校验和单元测试"
 ```
 
 ---
+
+### 命令行错误处理（从 v1.0.1 起）
+
+参数错误会在启动助手前终止。只读提问可用 `xagent ask --mode readonly "解释项目结构"`。正文以短横线开头时，用 `--` 分隔，例如 `xagent ask -m readonly -- "--help 有什么作用？"`。
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 执行成功。自检只要求至少一个本机助手可用，不验证登录和额度。 |
+| 1 | 运行失败。自检无可用助手，或会诊、审查没有可用助手、参与者失败或回复为空时也返回 1。已完成的输出仍保留。 |
+| 2 | 无效命令、参数或配置。修正后重试。 |
+| 130 | 提问、会诊、审查或团队任务收到取消信号。 |
 
 ## 交互式终端核心用法
 
@@ -223,6 +234,8 @@ Remove-Item Env:XAGENT_TEAM_CHECKS
 ## 自定义配置（可选）
 
 可在项目根目录创建 `.xagent.json`（参考 `.xagent.example.json`）或在 `~/.xagent/config.json` 中配置自定义可执行文件路径与默认模型。
+
+从 v1.0.1 起，两个文件都必须是有效的 JSON 对象。未知字段、错误类型及不支持的枚举值会阻止运行，请按提示修正。项目配置优先，同一组中的模型、推理强度、程序路径和团队偏好按键合并。未配置 `defaultMode` 时仍默认使用 `write`。配置出错时仍可用 `xagent --help` 和 `xagent --version`。
 
 - `persistOneOffSessions`（默认 `false`）：`/council`、`/review`、`/team` 和子代理这类一次性运行不会留在各家 CLI 的会话历史里（Claude 用 `--no-session-persistence`，Codex 用 `--ephemeral`，agy 没有对应参数，运行结束后用 `agy conversations clean` 删除这次新建的会话）。需要事后排查时设为 `true`。
 - `autoSwitchModelOnQuota`（默认 `true`）：agy 的额度按模型分组计算（Gemini 一组，Claude/GPT 一组）。某组用完时，XAgent 会查 `agy usage` 确认，然后改用另一组的模型重跑，并在重置前一直沿用，每次都会提示。设为 `false` 则保持报错。

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Box, useApp } from "ink";
 import { SLASH_COMMANDS } from "../commands.js";
-import { saveUserPreferences } from "../config.js";
+import { saveUserPreferences as persistPreferences } from "../config.js";
 import { registerMcpInAntigravityGlobalConfig } from "../mcp/subagent-config.js";
 import {
   formatModelBadge,
@@ -98,6 +98,17 @@ export const App: React.FC<AppProps> = ({ cwd, engine }) => {
       },
     ]);
   }, []);
+
+  const saveUserPreferences = useCallback((patch: Parameters<typeof persistPreferences>[0]) => {
+    try {
+      persistPreferences(patch);
+    } catch (error) {
+      appendTimeline({
+        role: "system", isError: true,
+        content: `偏好仅在本次会话生效，保存失败。\n${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+  }, [appendTimeline]);
 
   useEffect(() => {
     void engine.checkAllHealth().then((h) => {
@@ -715,6 +726,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine }) => {
       cwd,
       efforts,
       enableSubagents,
+      saveUserPreferences,
       engine,
       handleAgentResult,
       handleExit,
@@ -820,7 +832,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine }) => {
         )}]${params.switchLead ? " 并设为主控 Agent" : ""}。`,
       });
     },
-    [appendTimeline, engine]
+    [appendTimeline, engine, saveUserPreferences]
   );
 
   return (

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -44,6 +44,20 @@ try {
   assert.equal(run("--version"), version);
   assert.equal(run("-v"), version);
   assert.ok(run("--help").includes("XAgent CLI v" + version));
+  // Exercise the installed entry point without reading user settings or calling an agent.
+  const invalid = (args, expected) => {
+    const entry = join(cwd, "node_modules", name, "bin", "xagent.js");
+    const result = spawnSync(process.execPath, [entry, ...args], {
+      cwd, encoding: "utf8", timeout: 20000, windowsHide: true,
+      env: { ...process.env, HOME: temp, USERPROFILE: temp },
+    });
+    assert.equal(result.status, 2, result.error?.message || result.stderr);
+    assert.match(result.stderr, expected);
+  };
+  invalid(["ask", "--mode", "readoly"], /--mode/);
+  writeFileSync(join(cwd, ".xagent.json"), '{"defaultMode":"readoly"}');
+  invalid(["scheduler"], /defaultMode/);
+  assert.equal(run("--version"), version);
   const hash = createHash("sha256").update(readFileSync(tar)).digest("hex");
   mkdirSync(out, { recursive: true });
   copyFileSync(tar, join(out, pkg.filename));

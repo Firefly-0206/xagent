@@ -2,39 +2,59 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
-import type { AgentId, EffortLevel, PermissionMode } from "./types.js";
-import type { TaskKind } from "./orchestrator/scheduler.js";
+import { z } from "zod";
+import { kinds } from "./orchestrator/scheduler.js";
+import type { AgentId, EffortLevel } from "./types.js";
 
-export interface XAgentConfig {
-  defaultAgent: AgentId;
-  defaultMode: PermissionMode;
-  useWorktreeForTeam: boolean;
-  enableSubagents: boolean;
-  maxContextHandoffChars: number;
-  /** Keep the sessions of one-off runs (council / review / team / subagents) on disk. */
-  persistOneOffSessions: boolean;
-  /** When agy's model group runs out of quota, switch to the other group (Gemini ↔ Claude/GPT). */
-  autoSwitchModelOnQuota: boolean;
-  /** /team: rounds of handing verifier findings back to the subtask's agent (0 = report only, max 3). */
-  teamFixRounds: number;
-  smartScheduling?: boolean;
-  teamPreferences?: Partial<Record<TaskKind, AgentId>>;
-  binaries: {
-    claude?: string;
-    codex?: string;
-    agy?: string;
-    python?: string;
-  };
-  models: {
-    claude?: string;
-    codex?: string;
-    agy?: string;
-  };
-  efforts: {
-    claude?: EffortLevel;
-    codex?: EffortLevel;
-    agy?: EffortLevel;
-  };
+const agent = z.enum(["claude", "codex", "agy"]);
+const nonEmpty = z.string().trim().min(1);
+const configSchema = z.object({
+  $schema: z.string().optional(),
+  defaultAgent: agent,
+  defaultMode: z.enum(["readonly", "write"]),
+  useWorktreeForTeam: z.boolean(),
+  enableSubagents: z.boolean(),
+  maxContextHandoffChars: z.number().int().positive().safe(),
+  persistOneOffSessions: z.boolean(),
+  autoSwitchModelOnQuota: z.boolean(),
+  teamFixRounds: z.number().int().min(0).max(3),
+  smartScheduling: z.boolean().optional(),
+  teamPreferences: z.record(kinds, agent).optional(),
+  binaries: z.record(z.enum(["claude", "codex", "agy", "python"]), nonEmpty),
+  models: z.record(agent, nonEmpty),
+  efforts: z.record(agent, z.enum(["low", "medium", "high", "xhigh", "max"])),
+}).strict();
+
+export type XAgentConfig = z.infer<typeof configSchema>;
+export class ConfigError extends Error {}
+
+const partialConfig = configSchema.partial();
+function readConfig(filePath: string): Partial<XAgentConfig> {
+  let content: string;
+  try {
+    content = readFileSync(filePath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw new ConfigError(`无法读取配置文件 ${filePath}，请检查路径和权限。`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content.replace(/^\uFEFF/, ""));
+  } catch {
+    // Parser exceptions may contain fragments of private configuration.
+    throw new ConfigError(`配置文件 ${filePath} 不是有效的 JSON，请检查引号、逗号和括号。`);
+  }
+  const result = partialConfig.safeParse(parsed);
+  if (!result.success) {
+    const issue = result.error.issues[0];
+    const path = issue.path.join(".") || "根对象";
+    const reason = issue.code === "unrecognized_keys" ? "未知字段 " + issue.keys.join(", ")
+      : issue.code === "invalid_enum_value" ? "可选值 " + issue.options.join(" / ")
+      : issue.code === "invalid_type" ? "需要 " + issue.expected
+      : issue.message;
+    throw new ConfigError(`配置文件 ${filePath} 的 ${path} 无效（${reason}）。`);
+  }
+  return result.data;
 }
 
 const DEFAULT_CONFIG: XAgentConfig = {
@@ -59,22 +79,16 @@ export function loadConfig(cwd: string): XAgentConfig {
   let merged: XAgentConfig = structuredClone(DEFAULT_CONFIG);
 
   for (const filePath of [globalPath, localPath]) {
-    if (!existsSync(filePath)) continue;
-    try {
-      const raw = JSON.parse(readFileSync(filePath, "utf8")) as Partial<XAgentConfig>;
-      merged = {
-        ...merged,
-        ...raw,
-        teamPreferences: { ...merged.teamPreferences, ...raw.teamPreferences },
-        binaries: { ...merged.binaries, ...(raw.binaries ?? {}) },
-        models: { ...merged.models, ...(raw.models ?? {}) },
-        efforts: { ...merged.efforts, ...(raw.efforts ?? {}) },
-      };
-    } catch {
-      // Ignore malformed optional config file and fall back safely
-    }
+    const raw = readConfig(filePath);
+    merged = {
+      ...merged,
+      ...raw,
+      teamPreferences: { ...merged.teamPreferences, ...raw.teamPreferences },
+      binaries: { ...merged.binaries, ...raw.binaries },
+      models: { ...merged.models, ...raw.models },
+      efforts: { ...merged.efforts, ...raw.efforts },
+    };
   }
-
   return merged;
 }
 
@@ -85,14 +99,7 @@ export function saveUserPreferences(patch: {
   efforts?: Partial<Record<AgentId, EffortLevel | undefined>>;
 }): void {
   const globalPath = join(homedir(), ".xagent", "config.json");
-  let existing: Record<string, unknown> = {};
-  if (existsSync(globalPath)) {
-    try {
-      existing = JSON.parse(readFileSync(globalPath, "utf8")) as Record<string, unknown>;
-    } catch {
-      existing = {};
-    }
-  }
+  const existing = readConfig(globalPath);
 
   if (patch.defaultAgent) {
     existing.defaultAgent = patch.defaultAgent;
@@ -103,11 +110,9 @@ export function saveUserPreferences(patch: {
   }
 
   if (patch.models) {
-    const prevModels =
-      existing.models && typeof existing.models === "object"
-        ? { ...(existing.models as Record<string, unknown>) }
-        : {};
-    for (const [k, v] of Object.entries(patch.models)) {
+    const prevModels = { ...existing.models };
+    for (const k of Object.keys(patch.models) as AgentId[]) {
+      const v = patch.models[k];
       if (v === undefined) delete prevModels[k];
       else prevModels[k] = v;
     }
@@ -115,23 +120,17 @@ export function saveUserPreferences(patch: {
   }
 
   if (patch.efforts) {
-    const prevEfforts =
-      existing.efforts && typeof existing.efforts === "object"
-        ? { ...(existing.efforts as Record<string, unknown>) }
-        : {};
-    for (const [k, v] of Object.entries(patch.efforts)) {
+    const prevEfforts = { ...existing.efforts };
+    for (const k of Object.keys(patch.efforts) as AgentId[]) {
+      const v = patch.efforts[k];
       if (v === undefined) delete prevEfforts[k];
       else prevEfforts[k] = v;
     }
     existing.efforts = prevEfforts;
   }
 
-  try {
-    mkdirSync(dirname(globalPath), { recursive: true });
-    writeFileSync(globalPath, JSON.stringify(existing, null, 2) + "\n", "utf8");
-  } catch {
-    // Ignore write failure in read-only environments
-  }
+  mkdirSync(dirname(globalPath), { recursive: true });
+  writeFileSync(globalPath, JSON.stringify(existing, null, 2) + "\n", "utf8");
 }
 
 function whichBinary(names: string[]): string | undefined {

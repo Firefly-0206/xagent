@@ -3,7 +3,7 @@ import { stripVTControlCharacters } from "node:util";
 import { isQuotaError } from "../providers/quota.js";
 import type { AgentId, RunTurnResult, TeamSubtask } from "../types.js";
 
-const kinds = z.enum(["architecture", "frontend", "backend", "tests", "docs", "general"]);
+export const kinds = z.enum(["architecture", "frontend", "backend", "tests", "docs", "general"]);
 export type TaskKind = z.infer<typeof kinds>;
 export const attemptSchema = z.object({
   agent: z.enum(["claude", "codex", "agy"]),

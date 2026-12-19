@@ -1,6 +1,6 @@
 {
   "name": "@firefly26/xagent-cli",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "repository": { "type": "git", "url": "git+https://github.com/Firefly-0206/xagent.git" },
   "homepage": "https://github.com/Firefly-0206/xagent#readme",
   "bugs": { "url": "https://github.com/Firefly-0206/xagent/issues" },

@@ -3,19 +3,14 @@ import React from "react";
 import { version, checkUpdate } from "./version.js";
 import { render } from "ink";
 import chalk from "chalk";
-import { loadConfig } from "./config.js";
+import { ConfigError, loadConfig } from "./config.js";
 import { registerMcpInAntigravityGlobalConfig } from "./mcp/subagent-config.js";
 import { startStdioSubagentServer } from "./mcp/subagent-server.js";
-import { parseEffortLevel, resolveModelInput } from "./models.js";
+import { parseCli, UsageError } from "./cli-args.js";
 import { OrchestratorEngine } from "./orchestrator/engine.js";
 import { createProviders } from "./providers/index.js";
 import { createHeadlessPrinter } from "./headless.js";
-import {
-  AGENT_META,
-  type AgentId,
-  type EffortLevel,
-  type PermissionMode,
-} from "./types.js";
+import { AGENT_META, type AgentId } from "./types.js";
 import { App } from "./ui/App.js";
 
 function printCliHelp(): void {
@@ -39,10 +34,11 @@ ${chalk.bold("用法:")}
   xagent mcp-server                以 Stdio MCP Server 模式运行（供任意 MCP 客户端挂载）
 
 ${chalk.bold("选项 (用于 ask):")}
-  -a, --agent <claude|codex|agy>   指定执行 Agent (默认读取配置或自动选择就绪端)
+  -a, --agent <claude|codex|agy>   指定执行 Agent (默认读取配置)
   --model <model-id-or-alias>      指定具体模型 (如 opus-5.5, fable, gemini-4-carbon, gpt-6-astra)
-  --effort <low|medium|high|xhigh> 指定推理强度
+  --effort <级别>                  low / medium / high / xhigh / max / default
   -m, --mode <readonly|write>      权限模式 (默认 write)
+  --                               将后续参数视为正文
   -h, --help                       显示帮助信息
   -v, --version                    显示版本号
 `);
@@ -72,33 +68,26 @@ async function runHeadlessDoctor(engine: OrchestratorEngine): Promise<number> {
 
   console.log(
     readyCount > 0
-      ? chalk.green(`共检测到 ${readyCount}/3 个可用的 Agent，可直接运行 npm start 或 xagent 启动交互终端！`)
+      ? chalk.green(`共检测到 ${readyCount}/3 个可用的 Agent。运行 xagent 启动交互终端，登录和额度请在各端确认。`)
       : chalk.yellow("暂未检测到就绪通道，请按上方指引安装并登录任一 CLI。")
   );
-  return 0;
+  return readyCount > 0 ? 0 : 1;
 }
-
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
 
-  if (argv.includes("-h") || argv.includes("--help")) {
+  const flag = argv.length === 2 && !argv[0].startsWith("-") ? argv[1] : argv[0];
+  if (flag === "-h" || flag === "--help") {
     printCliHelp();
     return;
   }
-
-  if (argv.includes("-v") || argv.includes("--version")) {
+  if (flag === "-v" || flag === "--version") {
     console.log(version);
     return;
   }
-
-  const sub = argv[0];
+  const { sub, args, ask } = parseCli(argv);
   if (sub === "update") {
-    if (argv.length !== 2 || argv[1] !== "--check") {
-      console.error("用法：xagent update --check");
-      process.exitCode = 2;
-      return;
-    }
     try {
       console.log(await checkUpdate());
     } catch (error) {
@@ -121,90 +110,16 @@ async function main(): Promise<void> {
   if (sub === "mcp-install") {
     const res = registerMcpInAntigravityGlobalConfig(cwd);
     console.log(res.ok ? chalk.green(`✔ ${res.message}`) : chalk.red(`✖ ${res.message}`));
-    process.exit(res.ok ? 0 : 1);
-  }
-
-  if (sub === "doctor") {
-    const code = await runHeadlessDoctor(engine);
-    await engine.resetAllSessions();
-    process.exit(code);
-  }
-
-  if (sub === "ask") {
-    let agent: AgentId = engine.getLeadAgent();
-    let explicitAgent = false;
-    let mode: PermissionMode = engine.getMode();
-    let rawModel: string | undefined;
-    let effortOverride: EffortLevel | undefined;
-    const promptParts: string[] = [];
-
-    for (let i = 1; i < argv.length; i++) {
-      const arg = argv[i];
-      if ((arg === "-a" || arg === "--agent") && argv[i + 1]) {
-        const val = argv[++i].toLowerCase();
-        if (val === "claude" || val === "codex" || val === "agy") {
-          agent = val;
-          explicitAgent = true;
-        }
-      } else if (arg === "--model" && argv[i + 1]) {
-        rawModel = argv[++i];
-      } else if (arg === "--effort" && argv[i + 1]) {
-        const parsedEff = parseEffortLevel(argv[++i]);
-        if (parsedEff && parsedEff !== "default") {
-          effortOverride = parsedEff;
-        }
-      } else if ((arg === "-m" || arg === "--mode") && argv[i + 1]) {
-        const val = argv[++i].toLowerCase();
-        if (val === "readonly" || val === "write") {
-          mode = val;
-        }
-      } else {
-        promptParts.push(arg);
-      }
-    }
-
-    let modelOverride: string | undefined;
-    if (rawModel) {
-      const resolved = resolveModelInput(rawModel, explicitAgent ? agent : undefined);
-      modelOverride = resolved.modelId;
-      if (!explicitAgent && resolved.agent) {
-        agent = resolved.agent;
-      }
-    }
-
-    const prompt = promptParts.join(" ").trim();
-    if (!prompt) {
-      console.error(chalk.red("请提供提问内容，例如: xagent ask --model opus-5.5 \"分析当前项目架构\""));
-      process.exit(1);
-    }
-
-    engine.setMode(mode);
-    const printer = createHeadlessPrinter();
-    const res = await engine.runSingleTurn(agent, prompt, printer, undefined, {
-      modelOverride,
-      effortOverride,
-    });
-    await engine.resetAllSessions();
-    process.exit(res.ok ? 0 : 1);
-  }
-
-  if (sub === "council") {
-    const prompt = argv.slice(1).join(" ").trim();
-    if (!prompt) {
-      console.error(chalk.red("用法: xagent council \"<需要三方会诊的问题>\""));
-      process.exit(1);
-    }
-    const printer = createHeadlessPrinter();
-    await engine.runCouncil(prompt, printer);
-    await engine.resetAllSessions();
+    process.exitCode = res.ok ? 0 : 1;
     return;
   }
 
-  if (sub === "review") {
-    const scope = argv.slice(1).join(" ").trim();
-    const printer = createHeadlessPrinter();
-    await engine.runCrossReview(scope, printer);
-    await engine.resetAllSessions();
+  if (sub === "doctor" || (!sub && !process.stdin.isTTY)) {
+    try {
+      process.exitCode = await runHeadlessDoctor(engine);
+    } finally {
+      await engine.resetAllSessions();
+    }
     return;
   }
 
@@ -214,7 +129,7 @@ async function main(): Promise<void> {
   }
 
   if (sub === "memory") {
-    const result = engine.memory.command(argv.slice(1).join(" "));
+    const result = engine.memory.command(args.join(" "));
     if (result.ok) console.log(result.text);
     else {
       console.error(result.text);
@@ -224,38 +139,46 @@ async function main(): Promise<void> {
   }
 
   if (sub === "tasks") {
-    console.log(engine.listTeamTasks(argv[1]));
+    console.log(engine.listTeamTasks(args[0]));
     return;
   }
 
-  if (sub === "team" || sub === "resume" || sub === "retry") {
-    const task = argv.slice(1).join(" ").trim();
-    if (!task && sub === "team") {
-      console.error(chalk.red("用法: xagent team \"<复杂开发任务>\""));
-      process.exit(1);
-    }
+  if (sub) {
+    const task = args.join(" ").trim();
     const printer = createHeadlessPrinter();
     const controller = new AbortController();
     const cancel = () => controller.abort();
     process.once("SIGINT", cancel);
     process.once("SIGTERM", cancel);
     try {
-      const passed = sub === "team"
-        ? await engine.runTeamWorkflow(task, printer, controller.signal)
-        : await engine.resumeTeamWorkflow(sub, task, printer, controller.signal);
-      if (!passed) process.exitCode = controller.signal.aborted ? 130 : 1;
+      let passed: boolean;
+      if (ask) {
+        if (ask.mode) engine.setMode(ask.mode);
+        const result = await engine.runSingleTurn(ask.agent ?? engine.getLeadAgent(), ask.prompt, printer,
+          controller.signal, { modelOverride: ask.modelOverride, effortOverride: ask.effortOverride });
+        passed = result.ok;
+      } else if (sub === "review" || sub === "council") {
+        const results = sub === "review"
+          ? await engine.runCrossReview(task, printer, controller.signal)
+          : await engine.runCouncil(task, printer, controller.signal);
+        passed = results.length > 0 && results.every(r => r.ok && r.text.trim().length > 0);
+        if (!passed && !controller.signal.aborted) {
+          console.error(`${sub} 未完整执行，请检查可用的 Agent 和上方输出。`);
+        }
+      } else if (sub === "team") {
+        passed = await engine.runTeamWorkflow(task, printer, controller.signal);
+      } else if (sub === "resume" || sub === "retry") {
+        passed = await engine.resumeTeamWorkflow(sub, task, printer, controller.signal);
+      } else {
+        throw new UsageError(`未知命令 ${sub}`);
+      }
+      if (!passed) process.exitCode = 1;
     } finally {
       process.off("SIGINT", cancel);
       process.off("SIGTERM", cancel);
+      if (controller.signal.aborted) process.exitCode = 130;
       await engine.resetAllSessions();
     }
-    return;
-  }
-
-  if (!process.stdin.isTTY) {
-    console.log("检测到当前非交互式 TTY 终端，自动运行 `xagent doctor` 自检：");
-    await runHeadlessDoctor(engine);
-    await engine.resetAllSessions();
     return;
   }
 
@@ -263,4 +186,9 @@ async function main(): Promise<void> {
   await waitUntilExit();
 }
 
-void main();
+await main().catch((error: unknown) => {
+  console.error(chalk.red(error instanceof Error ? error.message : String(error)));
+  if (process.exitCode !== 130) {
+    process.exitCode = error instanceof UsageError || error instanceof ConfigError ? 2 : 1;
+  }
+});
