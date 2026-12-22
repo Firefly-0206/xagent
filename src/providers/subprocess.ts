@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 
 export interface SpawnJsonlOptions {
@@ -21,12 +23,31 @@ export function isCmdBatchFile(binaryPath: string): boolean {
   return process.platform === "win32" && /\.(cmd|bat)$/i.test(binaryPath);
 }
 
+/** Never pass provider arguments through cmd.exe, even for npm-generated shims. */
+export function directCommand(binary: string, args: string[]): [string, string[]] {
+  if (!isCmdBatchFile(binary)) return [binary, args];
+  const shim = readFileSync(binary, "utf8");
+  const match = /"(?:%dp0%|%~dp0)[\\/]*([^"%\r\n]+\.(?:[cm]?js|exe))"\s+%\*\s*$/im.exec(shim);
+  if (match) {
+    const entry = resolve(dirname(binary), match[1]);
+    if (existsSync(entry)) {
+      return /\.exe$/i.test(entry) ? [entry, args] : [process.execPath, [entry, ...args]];
+    }
+  }
+  throw new Error("无法安全启动此批处理文件，请配置 .exe 或标准 npm 启动脚本：" + binary);
+}
+
+const stopping = new WeakSet<ChildProcess>();
+
 export function killProcessSafely(child: ChildProcess): void {
-  if (!child.pid || child.killed || child.exitCode !== null || child.signalCode !== null) return;
+  if (!child.pid || stopping.has(child)) return;
+  stopping.add(child);
+  const pid = child.pid;
   try {
     if (process.platform === "win32") {
-      const killer = spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], {
-        stdio: "ignore",
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      const killer = spawn(resolve(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe"), ["/pid", String(child.pid), "/t", "/f"], {
+        stdio: "ignore", timeout: 3000,
         windowsHide: true,
       });
       const fallback = () => {
@@ -35,10 +56,14 @@ export function killProcessSafely(child: ChildProcess): void {
       killer.on("error", fallback);
       killer.on("close", code => { if (code !== 0) fallback(); });
     } else {
-      child.kill("SIGTERM");
+      // POSIX children are group leaders. Descendants can keep pipes open after the leader exits.
+      process.kill(-pid, "SIGTERM");
+      setTimeout(() => {
+        try { process.kill(-pid, "SIGKILL"); } catch { /* group already gone */ }
+      }, 1000);
     }
   } catch {
-    // ignore cleanup error
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
   }
 }
 
@@ -63,15 +88,16 @@ export async function runJsonlSubprocess(
     // Allow spawning official `claude` even if user launches xagent from inside another Claude terminal
     delete childEnv.CLAUDECODE;
 
-    const child = spawn(binary, args, {
+    const child = spawn(...directCommand(binary, args), {
       cwd,
       env: childEnv,
-      shell: isCmdBatchFile(binary),
+      detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
 
     let aborted = false;
+    let deadline: NodeJS.Timeout | undefined;
     let stdoutBuffer = "";
     let stderrText = "";
     let inputError: Error | undefined;
@@ -82,6 +108,13 @@ export async function runJsonlSubprocess(
     const onAbort = () => {
       aborted = true;
       killProcessSafely(child);
+      deadline = setTimeout(() => {
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.stderr.destroy();
+        child.unref();
+        resolve({ exitCode: null, stderr: "Aborted", aborted: true });
+      }, 4000);
     };
 
     if (signal) {
@@ -110,11 +143,13 @@ export async function runJsonlSubprocess(
     });
 
     child.on("error", (err) => {
+      clearTimeout(deadline);
       if (signal) signal.removeEventListener("abort", onAbort);
       reject(err);
     });
 
     child.on("close", (code) => {
+      clearTimeout(deadline);
       if (signal) signal.removeEventListener("abort", onAbort);
       const trailing = stdoutBuffer.trim();
       if (trailing.length > 0) {

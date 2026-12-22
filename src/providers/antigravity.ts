@@ -22,7 +22,7 @@ import type {
   TurnUsage,
 } from "../types.js";
 import { addUsage, agyUsage } from "./usage.js";
-import { isCmdBatchFile, killProcessSafely, runJsonlSubprocess } from "./subprocess.js";
+import { directCommand, isCmdBatchFile, killProcessSafely, runJsonlSubprocess } from "./subprocess.js";
 import { parseJsonLoose } from "./structured.js";
 import {
   AGY_FALLBACK_MODEL,
@@ -191,6 +191,7 @@ export function parseAgyJsonLine(
   let obj: Record<string, unknown>;
   try {
     obj = JSON.parse(line) as Record<string, unknown>;
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
   } catch {
     // Fallback if plain text line was emitted
     state.fullText += (state.fullText ? "\n" : "") + line;
@@ -435,9 +436,8 @@ export class AntigravityAdapter implements ProviderAdapter {
     }
     const stdout = await new Promise<string | undefined>((done) => {
       execFile(
-        agyBin,
-        ["usage"],
-        { encoding: "utf8", timeout: 20_000, shell: isCmdBatchFile(agyBin), windowsHide: true },
+        ...directCommand(agyBin, ["usage"]),
+        { encoding: "utf8", timeout: 20_000, windowsHide: true },
         (err, out) => done(err ? undefined : String(out))
       );
     });
@@ -553,13 +553,11 @@ export class AntigravityAdapter implements ProviderAdapter {
    * Only the id this run created is targeted; `clean` refuses unknown ids.
    */
   private discardConversation(agyBin: string, conversationId: string): void {
+    if (conversationId === this.sessionId) return;
     try {
-      spawnSync(agyBin, ["conversations", "clean", "--yes", conversationId], {
-        encoding: "utf8",
-        timeout: 15000,
-        shell: isCmdBatchFile(agyBin),
-        windowsHide: true,
-      });
+      execFile(...directCommand(agyBin, ["conversations", "clean", "--yes", conversationId]), {
+        timeout: 15000, windowsHide: true,
+      }, () => { /* best effort */ });
     } catch {
       // best effort
     }
@@ -619,10 +617,9 @@ export class AntigravityAdapter implements ProviderAdapter {
     const agyBin = resolveAgyBinary(this.configuredAgyBinary);
     if (agyBin) {
       try {
-        const res = spawnSync(agyBin, ["--version"], {
+        const res = spawnSync(...directCommand(agyBin, ["--version"]), {
           encoding: "utf8",
           timeout: 5000,
-          shell: isCmdBatchFile(agyBin),
           windowsHide: true,
         });
         const version = (res.stdout || res.stderr || "").trim().split(/\r?\n/)[0];
@@ -760,7 +757,7 @@ export class AntigravityAdapter implements ProviderAdapter {
     options.onEvent?.({
       type: "init",
       agent: "agy",
-      sessionId: this.sessionId,
+      sessionId: resumeId,
       model: modelArg ?? "agy",
     });
 
@@ -774,6 +771,7 @@ export class AntigravityAdapter implements ProviderAdapter {
           XAGENT_SUBAGENTS_DISABLED: canMountSubagents ? "0" : "1",
           XAGENT_PARENT_MODE: options.mode,
           XAGENT_WORK_CWD: options.cwd,
+          XAGENT_AGY_PROJECT: options.cwd,
         },
         signal: options.signal,
         onLine: (line) => parseAgyJsonLine(line, state, options.onEvent),
@@ -796,7 +794,7 @@ export class AntigravityAdapter implements ProviderAdapter {
           toolCalls: state.toolCalls,
           permissionDenials: state.permissionDenials,
           usage: state.usage,
-          sessionId: state.conversationId ?? this.sessionId,
+          sessionId: state.conversationId ?? resumeId,
           durationMs,
           error: "已取消执行",
         };
@@ -819,7 +817,7 @@ export class AntigravityAdapter implements ProviderAdapter {
           toolCalls: state.toolCalls,
           permissionDenials: state.permissionDenials,
           usage: state.usage,
-          sessionId: state.conversationId ?? this.sessionId,
+          sessionId: state.conversationId ?? resumeId,
           durationMs,
           error: msg,
         };
@@ -829,7 +827,7 @@ export class AntigravityAdapter implements ProviderAdapter {
         type: "done",
         agent: "agy",
         fullText: state.fullText,
-        sessionId: state.conversationId ?? this.sessionId,
+        sessionId: state.conversationId ?? resumeId,
         durationMs,
       });
 
@@ -845,7 +843,7 @@ export class AntigravityAdapter implements ProviderAdapter {
         toolCalls: state.toolCalls,
         permissionDenials: state.permissionDenials,
         usage: state.usage,
-        sessionId: state.conversationId ?? this.sessionId,
+        sessionId: state.conversationId ?? resumeId,
         durationMs,
       };
     } catch (err) {
@@ -986,6 +984,7 @@ export class AntigravityAdapter implements ProviderAdapter {
     }
 
     const child = spawn(pythonBin, args, {
+      detached: process.platform !== "win32",
       cwd,
       env: { ...process.env, PYTHONIOENCODING: "utf-8" },
       stdio: ["pipe", "pipe", "pipe"],
@@ -1187,6 +1186,7 @@ export class AntigravityAdapter implements ProviderAdapter {
         let ev: Record<string, unknown>;
         try {
           ev = JSON.parse(line) as Record<string, unknown>;
+          if (!ev || typeof ev !== "object") return;
         } catch {
           return;
         }

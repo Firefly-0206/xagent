@@ -1,4 +1,6 @@
+import { guardTurns } from "../src/providers/index.js";
 import "./task-env.js";
+import { ProjectAccess } from "../src/project-access.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { XAgentConfig } from "../src/config.js";
 import {
@@ -44,13 +46,13 @@ vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
   return {
     ...actual,
-    spawnSync: ((cmd: string, args: string[], opts: object) => {
+    execFile: ((cmd: string, args: string[]) => {
       if (cmd === "agy") {
         syncCalls.push(args);
         return { status: 0, stdout: "", stderr: "" };
       }
-      return actual.spawnSync(cmd, args, opts as never);
-    }) as typeof actual.spawnSync,
+      throw new Error("Unexpected subprocess " + cmd);
+    }) as unknown as typeof actual.execFile,
   };
 });
 
@@ -517,4 +519,67 @@ describe("/team planner with structured output", () => {
     expect(shown[0].notStreamed).toBe(true);
     expect(codexCalls[0].prompt).toBe("BUILD_API");
   });
+});
+
+it.each([false, true])("loads Claude project settings only with persistent trust (%s)", async trusted => {
+  const getter = vi.spyOn(ProjectAccess.prototype, "trusted", "get").mockReturnValue(trusted);
+  try {
+    for (const mode of ["readonly", "write"] as const) {
+      await new ClaudeCodeAdapter().runTurn({ prompt: "x", cwd: ".", mode, allowSubagents: false });
+      const args = spawned.at(-1)!.args;
+      expect(args.includes("--strict-mcp-config")).toBe(!trusted);
+      expect(args.includes("--setting-sources")).toBe(!trusted);
+      if (!trusted) expect(args[args.indexOf("--setting-sources") + 1]).toBe("user");
+    }
+  } finally { getter.mockRestore(); }
+});
+
+it("never cleans or resumes the AGY main session after a failed one-off", async () => {
+  const agy = new AntigravityAdapter();
+  const opts = { prompt: "x", cwd: ".", mode: "readonly" } as const;
+  scriptedLines = [JSON.stringify({ event: "result", result: { conversation_id: "main", status: "SUCCESS", response: "done" } })];
+  await agy.runTurn(opts);
+  expect(agy.getSessionId()).toBe("main");
+  scriptedLines = ["null"];
+  exitCode = 1;
+  const failed = await agy.runTurn({ ...opts, freshSession: true });
+  expect(failed.sessionId).toBeUndefined();
+  expect(agy.getSessionId()).toBe("main");
+  expect(syncCalls).toEqual([]);
+  expect(spawned).toHaveLength(2);
+});
+
+it.each(["council", "review"])("does not pick a failed leader for %s synthesis", async kind => {
+  const calls: RunTurnOptions[] = [];
+  const engine = new OrchestratorEngine({ cwd: process.cwd(), config, providers: {
+    claude: provider("claude", () => ({ ok: false, error: "offline" }), calls),
+    codex: provider("codex", () => ({ text: "answer" })),
+    agy: provider("agy", () => ({ text: "answer" })),
+  }});
+  const results = kind === "review" ? await engine.runCrossReview("mock") : await engine.runCouncil("mock");
+  expect(calls).toHaveLength(1);
+  expect(results.at(-1)?.ok).toBe(true);
+  expect(results.at(-1)?.agent).not.toBe("claude");
+  if (kind === "review") expect(results.at(-1)?.text).toContain("未完成审查");
+});
+
+it("clears missing sessions without automatically rerunning writes", async () => {
+  const calls: RunTurnOptions[] = [];
+  const p = provider("claude", () => ({ ok: false, error: "Session not found" }), calls);
+  p.getSessionId = () => "old";
+  p.resetSession = vi.fn(async () => {});
+  guardTurns(p);
+  await p.runTurn({ mode: "write", prompt: "x", cwd: "." });
+  expect(p.resetSession).toHaveBeenCalledOnce();
+  expect(calls).toHaveLength(1);
+});
+
+it("aborts an idle provider and reports the timeout", async () => {
+  const p = provider("claude", () => ({}));
+  p.runTurn = ({ signal }) => new Promise(resolve => signal!.addEventListener("abort", () => {
+    resolve({ agent: "claude", ok: false, text: "", thinking: "", toolCalls: [], durationMs: 1 });
+  }));
+  guardTurns(p, 30);
+  const result = await p.runTurn({ mode: "readonly", prompt: "x", cwd: "." });
+  expect(result.error).toContain("空闲");
 });

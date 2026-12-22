@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { terminalText } from "./terminal-text.js";
 import React from "react";
 import { version, checkUpdate } from "./version.js";
 import { render } from "ink";
@@ -115,7 +116,7 @@ async function main(): Promise<void> {
     if (sub === "undo" && args.length && !once && loadConfig(cwd, access.trusted).defaultMode !== "write") {
       throw new Error("只读模式不可撤销。请确认 ID 后加 --allow-once 单独授权撤销。");
     }
-    console.log(sub === "diff" ? history.diff(args[0]) : history.undo(args[1]));
+    console.log(terminalText(sub === "diff" ? history.diff(args[0]) : history.undo(args[1])));
     return;
   }
 
@@ -154,22 +155,22 @@ async function main(): Promise<void> {
   }
 
   if (sub === "scheduler") {
-    console.log(engine.schedulerReport());
+    console.log(terminalText(engine.schedulerReport()));
     return;
   }
 
   if (sub === "memory") {
     const result = engine.memory.command(args.join(" "));
-    if (result.ok) console.log(result.text);
+    if (result.ok) console.log(terminalText(result.text));
     else {
-      console.error(result.text);
+      console.error(terminalText(result.text));
       process.exitCode = 1;
     }
     return;
   }
 
   if (sub === "tasks") {
-    console.log(engine.listTeamTasks(args[0]));
+    console.log(terminalText(engine.listTeamTasks(args[0])));
     return;
   }
 
@@ -217,7 +218,7 @@ async function main(): Promise<void> {
 }
 
 await main().catch((error: unknown) => {
-  console.error(chalk.red(error instanceof Error ? error.message : String(error)));
+  console.error(chalk.red(terminalText(error instanceof Error ? error.message : String(error))));
   if (process.exitCode !== 130) {
     process.exitCode = error instanceof UsageError || error instanceof ConfigError ? 2 : 1;
   }

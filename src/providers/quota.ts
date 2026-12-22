@@ -14,7 +14,8 @@
 const QUOTA_PATTERNS: RegExp[] = [
   /usage limit/i,
   /hit your (?:\w+ )?(?:usage |spend(?:ing)? )?limit/i,
-  /quota (?:reached|exceeded)/i,
+  /quota (?:reached|exceeded|exhausted|depleted)/i,
+  /(?:insufficient[_ ]quota|usage_limit_reached|credit balance is too low|no remaining credits)/i,
   /quota_exceeded/i,
   /out of (?:extra )?(?:usage|credits)/i,
   /spend limit exceeded/i,
@@ -46,11 +47,41 @@ export function parseQuotaReset(message: string, now: Date = new Date()): Date |
   const epoch = /\|(\d{10})\b/.exec(message);
   if (epoch) return new Date(Number(epoch[1]) * 1000);
 
+  // Do not silently interpret a timestamp with a time zone as local time.
+  const iso = /resets?\s+(?:at\s+)?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))/i.exec(message);
+  if (iso) {
+    const date = new Date(iso[1]);
+    return Number.isNaN(date.getTime()) ? undefined : date;
+  }
+
   // "resets 3pm", "resets at 3:30 PM" (local time; the next such moment)
   const clock = /resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i.exec(message);
   if (clock) {
+    if (Number(clock[1]) < 1 || Number(clock[1]) > 12 || Number(clock[2] ?? 0) > 59) return undefined;
     let hour = Number(clock[1]) % 12;
     if (clock[3].toLowerCase() === "pm") hour += 12;
+    const tail = message.slice(clock.index + clock[0].length);
+    const zone = /^\s*\(([A-Za-z_+\-/0-9]+)\)/.exec(tail)?.[1];
+    if (zone) {
+      try {
+        const fmt = new Intl.DateTimeFormat("en-GB", {
+          timeZone: zone, hourCycle: "h23", year: "numeric", month: "2-digit",
+          day: "2-digit", hour: "2-digit", minute: "2-digit",
+        });
+        const wallTime = (time: number) => {
+          const parts = Object.fromEntries(fmt.formatToParts(time).map(p => [p.type, Number(p.value)]));
+          return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute);
+        };
+        const current = wallTime(now.getTime());
+        const target = new Date(current);
+        target.setUTCHours(hour, Number(clock[2] ?? 0), 0, 0);
+        if (target.getTime() <= current) target.setUTCDate(target.getUTCDate() + 1);
+        let utc = target.getTime();
+        for (let n = 0; n < 3; n++) utc += target.getTime() - wallTime(utc);
+        return wallTime(utc) === target.getTime() ? new Date(utc) : undefined;
+      } catch { return undefined; }
+    }
+    if (/^\s*(?:\(|[+-]\d|on\s|UTC|GMT)/i.test(tail)) return undefined;
     const at = new Date(now);
     at.setHours(hour, Number(clock[2] ?? 0), 0, 0);
     if (at.getTime() <= now.getTime()) at.setDate(at.getDate() + 1);
@@ -151,8 +182,9 @@ export function formatResetTime(at: Date | undefined, now: Date = new Date()): s
   if (!at) return "重置时间未知";
   const ms = at.getTime() - now.getTime();
   if (ms <= 0) return "应已重置";
-  const h = Math.floor(ms / 3_600_000);
-  const m = Math.round((ms % 3_600_000) / 60_000);
+  const minutes = Math.max(1, Math.round(ms / 60_000));
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
   const rel = h >= 24 ? `${Math.floor(h / 24)} 天 ${h % 24} 小时` : h > 0 ? `${h} 小时 ${m} 分` : `${m} 分钟`;
   const pad = (n: number) => String(n).padStart(2, "0");
   const abs = `${at.getMonth() + 1}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`;

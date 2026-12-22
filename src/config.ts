@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { savePrivate } from "./project-access.js";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -19,10 +20,11 @@ const configSchema = z.object({
   autoSwitchModelOnQuota: z.boolean(),
   teamFixRounds: z.number().int().min(0).max(3),
   smartScheduling: z.boolean().optional(),
-  teamPreferences: z.record(kinds, agent).optional(),
-  binaries: z.record(z.enum(["claude", "codex", "agy", "python"]), nonEmpty),
-  models: z.record(agent, nonEmpty),
-  efforts: z.record(agent, z.enum(["low", "medium", "high", "xhigh", "max"])),
+  idleTimeoutMs: z.number().int().min(0).max(2147483647).optional(),
+  teamPreferences: z.partialRecord(kinds, agent).optional(),
+  binaries: z.partialRecord(z.enum(["claude", "codex", "agy", "python"]), nonEmpty),
+  models: z.partialRecord(agent, nonEmpty),
+  efforts: z.partialRecord(agent, z.enum(["low", "medium", "high", "xhigh", "max"])),
 }).strict();
 
 export type XAgentConfig = z.infer<typeof configSchema>;
@@ -49,7 +51,7 @@ function readConfig(filePath: string): Partial<XAgentConfig> {
     const issue = result.error.issues[0];
     const path = issue.path.join(".") || "根对象";
     const reason = issue.code === "unrecognized_keys" ? "未知字段 " + issue.keys.join(", ")
-      : issue.code === "invalid_enum_value" ? "可选值 " + issue.options.join(" / ")
+      : issue.code === "invalid_value" ? "可选值 " + issue.values.join(" / ")
       : issue.code === "invalid_type" ? "需要 " + issue.expected
       : issue.message;
     throw new ConfigError(`配置文件 ${filePath} 的 ${path} 无效（${reason}）。`);
@@ -135,7 +137,7 @@ export function saveUserPreferences(patch: {
   }
 
   mkdirSync(dirname(globalPath), { recursive: true });
-  writeFileSync(globalPath, JSON.stringify(existing, null, 2) + "\n", "utf8");
+  savePrivate(globalPath, existing, true);
 }
 
 function whichBinary(names: string[]): string | undefined {

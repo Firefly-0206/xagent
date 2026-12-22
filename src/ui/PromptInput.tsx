@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import { Box, Text, useInput } from "ink";
+import React, { useEffect, useRef, useState } from "react";
+import { Box, Text, useInput, useStdin } from "ink";
 import { matchSuggestions } from "../commands.js";
 import { AGENT_META, type AgentId, type PermissionMode } from "../types.js";
 
@@ -8,6 +8,7 @@ export interface PromptInputProps {
   mode: PermissionMode;
   isBusy: boolean;
   teamActive?: boolean;
+  hidden?: boolean;
   onSubmit: (value: string) => void;
   onToggleMode: () => void;
   onCancelBusy: () => void;
@@ -19,6 +20,7 @@ export const PromptInput: React.FC<PromptInputProps> = ({
   mode,
   isBusy,
   teamActive,
+  hidden,
   onSubmit,
   onToggleMode,
   onCancelBusy,
@@ -28,6 +30,20 @@ export const PromptInput: React.FC<PromptInputProps> = ({
   const [cursor, setCursor] = useState(0);
   const [history, setHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
+
+  const draft = useRef({ chars: [] as string[], cursor: 0 });
+  const { stdin } = useStdin();
+  // Ink 5 removes Home and End sequences before passing keys to useInput.
+  useEffect(() => {
+    if (hidden || isBusy || teamActive) return;
+    const move = (chunk: Buffer | string) => {
+      const raw = chunk.toString();
+      if (/^\x1b(?:\[H|OH|\[[17]~)$/.test(raw)) setCursor(0);
+      if (/^\x1b(?:\[F|OF|\[[48]~)$/.test(raw)) setCursor(chars.length);
+    };
+    stdin.on("data", move);
+    return () => { stdin.off("data", move); };
+  }, [stdin, hidden, isBusy, teamActive, chars.length]);
 
   const value = chars.join("");
   const suggestions = !isBusy ? matchSuggestions(value) : [];
@@ -45,7 +61,8 @@ export const PromptInput: React.FC<PromptInputProps> = ({
     if (key.escape) {
       if (isBusy) {
         onCancelBusy();
-      } else if (chars.length > 0) {
+      } else if (chars.length > 0 || historyIdx !== -1) {
+        setHistoryIdx(-1);
         setChars([]);
         setCursor(0);
       }
@@ -81,6 +98,7 @@ export const PromptInput: React.FC<PromptInputProps> = ({
 
     if (key.upArrow) {
       if (history.length === 0) return;
+      if (historyIdx === -1) draft.current = { chars, cursor };
       const nextIdx =
         historyIdx === -1 ? history.length - 1 : Math.max(0, historyIdx - 1);
       setHistoryIdx(nextIdx);
@@ -94,8 +112,8 @@ export const PromptInput: React.FC<PromptInputProps> = ({
       if (historyIdx === -1) return;
       if (historyIdx >= history.length - 1) {
         setHistoryIdx(-1);
-        setChars([]);
-        setCursor(0);
+        setChars(draft.current.chars);
+        setCursor(draft.current.cursor);
       } else {
         const nextIdx = historyIdx + 1;
         setHistoryIdx(nextIdx);
@@ -116,7 +134,28 @@ export const PromptInput: React.FC<PromptInputProps> = ({
       return;
     }
 
-    if (key.backspace || key.delete) {
+    if (key.ctrl) {
+      if (input === "a") setCursor(0);
+      if (input === "e") setCursor(chars.length);
+      if (input === "u" || input === "w") {
+        let start = cursor;
+        if (input === "u") start = 0;
+        else {
+          while (start && /\s/.test(chars[start - 1])) start--;
+          while (start && !/\s/.test(chars[start - 1])) start--;
+        }
+        setChars([...chars.slice(0, start), ...chars.slice(cursor)]);
+        setCursor(start);
+      }
+      return;
+    }
+
+    if (key.delete) {
+      setChars([...chars.slice(0, cursor), ...chars.slice(cursor + 1)]);
+      return;
+    }
+
+    if (key.backspace) {
       if (cursor > 0) {
         setChars((prev) => [
           ...prev.slice(0, cursor - 1),
@@ -128,7 +167,7 @@ export const PromptInput: React.FC<PromptInputProps> = ({
     }
 
     if (!key.ctrl && !key.meta && input.length > 0) {
-      const clean = input.replace(/[\r\n]+/g, " ");
+      const clean = input.replace(/\r\n?/g, "\n");
       const incoming = Array.from(clean);
       setChars((prev) => [
         ...prev.slice(0, cursor),
@@ -137,9 +176,9 @@ export const PromptInput: React.FC<PromptInputProps> = ({
       ]);
       setCursor((c) => c + incoming.length);
     }
-  });
+  }, { isActive: !hidden });
 
-  if (teamActive) return null;
+  if (teamActive || hidden) return null;
   const beforeCursor = chars.slice(0, cursor).join("");
   const atCursor = chars[cursor] ?? " ";
   const afterCursor = chars.slice(cursor + 1).join("");

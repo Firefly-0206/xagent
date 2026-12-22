@@ -1,3 +1,4 @@
+import { parseJsonLoose } from "../providers/structured.js";
 import { z } from "zod";
 import { AGENT_META, type TeamSubtask } from "../types.js";
 
@@ -103,16 +104,7 @@ export function extractTeamVerdict(
 ): TeamVerdict | undefined {
   const fromStructured = parseTeamVerdict(structured, subtasks);
   if (fromStructured) return fromStructured;
-  const fence = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
-  const candidate = fence ? fence[1] : text;
-  const first = candidate.indexOf("{");
-  const last = candidate.lastIndexOf("}");
-  if (first === -1 || last <= first) return undefined;
-  try {
-    return parseTeamVerdict(JSON.parse(candidate.slice(first, last + 1)), subtasks);
-  } catch {
-    return undefined;
-  }
+  return parseTeamVerdict(parseJsonLoose(text), subtasks);
 }
 
 /** Issues the fix round acts on; optional ones are only reported. */

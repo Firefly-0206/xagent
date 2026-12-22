@@ -79,6 +79,12 @@ describe("team subtask id sanitizing", () => {
     expect(sanitizeRefSegment("a".repeat(100)).length).toBeLessThanOrEqual(40);
   });
 
+  it("avoids collisions with ids already ending in a generated suffix", () => {
+    const subtasks = ["api", "api-3", "api"].map(id => ({ id, title: id, assignee: "codex", prompt: id }));
+    const plan = extractTeamPlanJson(JSON.stringify({ subtasks }), ["codex"])!;
+    expect(plan.map(t => t.id)).toEqual(["api", "api-3", "api-4"]);
+  });
+
   it("sanitizes and de-duplicates ids from model plans", () => {
     const raw = JSON.stringify({
       subtasks: [
@@ -302,4 +308,10 @@ describe("/team workflow", () => {
     if (scenario === "failed-test") expect(review).toContain("npm run test 失败");
     if (scenario === "single") expect(review).toContain("检查通过：test");
   }, 30000);
+});
+
+it("parses planner JSON containing a fenced example", () => {
+  const prompt = "```js\nconst a = 1;\n```";
+  const raw = JSON.stringify({ subtasks: [{ id: "api", title: "A", prompt, assignee: "codex" }] });
+  expect(extractTeamPlanJson(raw, ["codex"])?.[0].prompt).toBe(prompt);
 });

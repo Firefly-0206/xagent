@@ -1,0 +1,72 @@
+import { App } from "../src/ui/App.js";
+import { ProjectAccess } from "../src/project-access.js";
+import type { OrchestratorEngine } from "../src/orchestrator/engine.js";
+import React from "react";
+import { PassThrough } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
+import { render } from "ink";
+import { expect, it, vi } from "vitest";
+import { PromptInput } from "../src/ui/PromptInput.js";
+import { ModelPicker } from "../src/ui/ModelPicker.js";
+
+function terminal(view: React.ReactElement) {
+  const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {}, ref() {}, unref() {} });
+  const output = Object.assign(new PassThrough(), { columns: 110 });
+  output.resume();
+  const app = render(view, { stdin: input as unknown as NodeJS.ReadStream,
+    stdout: output as unknown as NodeJS.WriteStream, debug: true, patchConsole: false });
+  async function send(...keys: string[]) {
+    await delay(25);
+    for (const key of keys) { input.write(key); await delay(25); }
+  }
+  return { app, send };
+}
+
+it("keeps draft and history across picker toggles and edits multiline input", async () => {
+  const submit = vi.fn();
+  const view = (hidden: boolean) => <PromptInput leadAgent="claude" mode="readonly" isBusy={false}
+    hidden={hidden} onSubmit={submit} onToggleMode={vi.fn()} onCancelBusy={vi.fn()} onExit={vi.fn()} />;
+  const { app, send } = terminal(view(false));
+  try {
+    await send("history", "\r", "草稿\r\nline", "\x1b[A", "\x1b[B", "\r");
+    expect(submit.mock.calls.map(c => c[0])).toEqual(["history", "草稿\nline"]);
+    app.rerender(view(true));
+    await send("ignored");
+    app.rerender(view(false));
+    await send("\x1b[A", "\r");
+    expect(submit).toHaveBeenLastCalledWith("草稿\nline");
+    await send("abc", "\x1b[H", "\x1b[3~", "\x1b[F", "d", "\r");
+    expect(submit).toHaveBeenLastCalledWith("bcd");
+    await send("abc def", "\x17", "\x01", "X", "\x05", "Y", "\r");
+    expect(submit).toHaveBeenLastCalledWith("Xabc Y");
+  } finally { app.unmount(); }
+});
+
+it("changing effort alone preserves a custom model", async () => {
+  const apply = vi.fn();
+  const blank = { claude: undefined, codex: undefined, agy: undefined };
+  const { app, send } = terminal(<ModelPicker initialAgent="agy" currentModels={{ ...blank, agy: "custom" }}
+    currentEfforts={blank} onApply={apply} onClose={vi.fn()} />);
+  try {
+    await send("e", "\r");
+    expect(apply).toHaveBeenCalledWith(expect.objectContaining({ model: "custom", effort: "low" }));
+  } finally { app.unmount(); }
+});
+
+it("App treats a Unix path as a prompt and rejects an empty council mention", async () => {
+  const blank = { claude: undefined, codex: undefined, agy: undefined };
+  const available = { available: true };
+  const engine = {
+    getMode: () => "readonly", getLeadAgent: () => "claude", getUseWorktree: () => true,
+    getEnableSubagents: () => false, getAllModels: () => blank, getAllEfforts: () => blank,
+    checkAllHealth: async () => ({ claude: available, codex: available, agy: available }),
+    runSingleTurn: vi.fn(async () => ({})), runCouncil: vi.fn(async () => []),
+  };
+  const cwd = process.cwd();
+  const { app, send } = terminal(<App cwd={cwd} engine={engine as unknown as OrchestratorEngine} access={new ProjectAccess(cwd)} />);
+  try {
+    await send("@all", "\r", "/home/a.log 帮我分析", "\r");
+    expect(engine.runCouncil).not.toHaveBeenCalled();
+    expect(engine.runSingleTurn.mock.calls[0]).toEqual(expect.arrayContaining(["/home/a.log 帮我分析"]));
+  } finally { app.unmount(); }
+});

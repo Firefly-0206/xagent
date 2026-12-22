@@ -1,3 +1,4 @@
+import { terminalText } from "../terminal-text.js";
 import React, { useEffect, useState } from "react";
 import { Box, Text, useStdout } from "ink";
 import { AGENT_META } from "../types.js";
@@ -60,10 +61,10 @@ export function TeamPanel({ progress: p, stopping }: { progress: TeamProgress; s
                 <Text color={AGENT_META[row.agent].badgeColor} bold>{row.agent}</Text>
               </Box>
               <Box flexGrow={1} flexBasis={0} marginRight={1}>
-                <Text wrap="truncate-end">{row.title || row.id}</Text>
+                <Text wrap="truncate-end">{terminalText(row.title || row.id)}</Text>
               </Box>
               <Box width={wide ? 22 : 6} flexShrink={0}>
-                <Text wrap="truncate-end" color={color}>{row.state}{wide && row.activity ? " · " + row.activity : ""}</Text>
+                <Text wrap="truncate-end" color={color}>{row.state}{wide && row.activity ? " · " + terminalText(row.activity) : ""}</Text>
               </Box>
               {!narrow && <Box width={9} flexShrink={0} justifyContent="flex-end">
                 <Text dimColor>{row.state === "等待" || (!duration && row.state === "复用") ? "—" : clock(duration)}</Text>

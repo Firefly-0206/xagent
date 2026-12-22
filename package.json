@@ -1,13 +1,36 @@
 {
   "name": "@firefly26/xagent-cli",
-  "version": "1.1.0",
-  "repository": { "type": "git", "url": "git+https://github.com/Firefly-0206/xagent.git" },
+  "version": "1.1.1",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Firefly-0206/xagent.git"
+  },
   "homepage": "https://github.com/Firefly-0206/xagent#readme",
-  "bugs": { "url": "https://github.com/Firefly-0206/xagent/issues" },
-  "keywords": ["cli", "multi-agent", "claude-code", "codex", "antigravity"],
+  "bugs": {
+    "url": "https://github.com/Firefly-0206/xagent/issues"
+  },
+  "keywords": [
+    "cli",
+    "multi-agent",
+    "claude-code",
+    "codex",
+    "antigravity"
+  ],
   "description": "Multi-agent coding CLI orchestrating Claude Code, OpenAI Codex, and Google Antigravity",
   "license": "MIT",
-  "files": ["bin/xagent.js", "LICENSE", "dist/**/*.js", "bridges/antigravity_bridge.py", ".xagent.example.json", "CHANGELOG.md", "docs/*.md"],
+  "files": [
+    "bin/xagent.js",
+    "LICENSE",
+    "dist/*.js",
+    "dist/mcp/*.js",
+    "dist/orchestrator/*.js",
+    "dist/providers/*.js",
+    "dist/ui/*.js",
+    "bridges/antigravity_bridge.py",
+    ".xagent.example.json",
+    "CHANGELOG.md",
+    "docs/*.md"
+  ],
   "type": "module",
   "bin": {
     "xagent": "./bin/xagent.js"
@@ -18,8 +41,8 @@
     "build": "tsc -p tsconfig.json",
     "prepack": "npm run build",
     "release:check": "npm run typecheck && npm test && npm run test:stress && node scripts/release.mjs",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run --maxWorkers=1 --minWorkers=1",
+    "typecheck": "tsc -p tsconfig.test.json",
+    "test": "vitest run",
     "test:stress": "npm run build && node --expose-gc scripts/stress.mjs",
     "doctor": "tsx src/cli.tsx doctor"
   },
@@ -31,13 +54,13 @@
     "chalk": "^5.4.1",
     "ink": "^5.1.0",
     "react": "^18.3.1",
-    "zod": "^3.24.2"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.13.4",
     "@types/react": "^18.3.18",
     "tsx": "^4.19.3",
     "typescript": "^5.7.3",
-    "vitest": "^3.0.7"
+    "vitest": "^4.1.12"
   }
 }

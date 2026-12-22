@@ -1,3 +1,4 @@
+import { directCommand } from "../providers/subprocess.js";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -95,31 +96,26 @@ let agyCliMcpSyncedKey: string | undefined;
  */
 export function ensureAgyCliMcpRegistered(agyBin: string, cwd: string): boolean {
   const launch = resolveSubagentServerLaunch();
-  const cacheKey = `${cwd}|${agyBin}|${launch.command}|${launch.args.join(",")}`;
+  const cacheKey = `${agyBin}|${launch.command}|${launch.args.join(",")}`;
   if (agyCliMcpSyncedKey === cacheKey) {
     return true;
   }
 
   try {
-    const isBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(agyBin);
     const res = spawnSync(
-      agyBin,
-      [
+      ...directCommand(agyBin, [
         "mcp",
         "add",
         "-e",
         "XAGENT_PARENT_AGENT=agy",
-        "-e",
-        `XAGENT_WORK_CWD=${cwd}`,
         "xagent_subagents",
         launch.command,
         ...launch.args,
-      ],
+      ]),
       {
         cwd,
         encoding: "utf8",
         timeout: 8000,
-        shell: isBatch,
         windowsHide: true,
       }
     );
@@ -174,7 +170,6 @@ export function registerMcpInAntigravityGlobalConfig(cwd: string): {
     args: launch.args,
     env: {
       XAGENT_PARENT_AGENT: "agy",
-      XAGENT_WORK_CWD: cwd,
     },
   };
 

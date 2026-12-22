@@ -25,13 +25,13 @@ vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
   return {
     ...actual,
-    spawnSync: ((cmd: string, args: string[], opts: object) => {
+    execFile: ((cmd: string, args: string[]) => {
       if (cmd === "agy") {
         cleaned.push(args);
         return { status: 0, stdout: "", stderr: "" };
       }
-      return actual.spawnSync(cmd, args, opts as never);
-    }) as typeof actual.spawnSync,
+      throw new Error("Unexpected subprocess " + cmd);
+    }) as unknown as typeof actual.execFile,
   };
 });
 

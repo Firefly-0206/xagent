@@ -17,6 +17,7 @@ export interface WorktreeLease {
 export interface FinalizedLease {
   lease: WorktreeLease;
   tip?: string;
+  incomplete?: boolean;
   /** The branch holds commits beyond baseSha (agent edits are preserved there). */
   hasChanges: boolean;
   /** `git diff --stat` plus a (possibly truncated) patch against baseSha. */
@@ -96,8 +97,23 @@ export class WorktreeManager {
     this.baseDir = join(this.rootCwd, ".xagent", "worktrees");
   }
 
+  public hasLocalChanges(): boolean {
+    const status = runGit(this.rootCwd, ["status", "--porcelain", "--untracked-files=normal"]);
+    return status.ok && !!status.stdout;
+  }
+
+  public isSubdirectory(): boolean {
+    const prefix = runGit(this.rootCwd, ["rev-parse", "--show-prefix"]);
+    return prefix.ok && prefix.stdout.length > 0;
+  }
+
+  private isRoot(): boolean {
+    const prefix = runGit(this.rootCwd, ["rev-parse", "--show-prefix"]);
+    return prefix.ok && prefix.stdout === "";
+  }
+
   public canUseWorktrees(): boolean {
-    return hasCommittedHead(this.rootCwd);
+    return hasCommittedHead(this.rootCwd) && this.isRoot();
   }
 
   /** Reattach a saved branch or reuse its still-dirty checkout after a hard exit. */
@@ -105,7 +121,7 @@ export class WorktreeManager {
     const path = join(this.baseDir, id);
     const branchName = "xagent/" + id;
     const fail = () => new Error(`无法安全恢复 ${branchName}，请核查分支及目录 ${path}。未切换到当前工作区。`);
-    if (!/^[A-Za-z0-9_-]+$/.test(id) ||
+    if (!this.isRoot() || !/^[A-Za-z0-9_-]+$/.test(id) ||
         !runGit(this.rootCwd, ["merge-base", "--is-ancestor", tip, "refs/heads/" + branchName]).ok) throw fail();
     mkdirSync(this.baseDir, { recursive: true });
     if (realpathSync(this.baseDir) !== join(realpathSync(this.rootCwd), ".xagent", "worktrees")) throw fail();
@@ -129,7 +145,7 @@ export class WorktreeManager {
     const first = branches[0];
     const temp = this.createLease("integration", first.agent, first.baseSha);
     if (!temp) return { ok: false, message: "无法创建临时集成工作区，未完成验证。" };
-    try {
+    const rehearse = async (): Promise<IntegrationResult> => {
       for (const branch of branches) {
         if (signal?.aborted) return { ok: false, message: "已取消试合并。" };
         const merge = runGit(temp.path, [
@@ -143,12 +159,18 @@ export class WorktreeManager {
       }
       const result = await check(temp.path);
       return { ok: result.ok, message: `试合并成功（基线 ${first.baseSha.slice(0, 8)}，${branches.length} 个分支）。${result.message}` };
-    } finally {
-      this.removeLease(temp, true, true);
-    }
+    };
+    let result: IntegrationResult;
+    try { result = await rehearse(); }
+    catch (err) { result = { ok: false, message: String(err) }; }
+    this.removeLease(temp, true, true, reason => {
+      result.message += "\n保留集成目录 " + temp.path + "：" + reason;
+    });
+    return result;
   }
 
   public createLease(taskId: string, agent: AgentId, baseSha?: string): WorktreeLease | undefined {
+    if (!this.isRoot()) return undefined;
     if (!baseSha) {
       const base = runGit(this.rootCwd, ["rev-parse", "--verify", "HEAD"]);
       if (!base.ok || !base.stdout) return undefined;
@@ -180,9 +202,13 @@ export class WorktreeManager {
    * Commit whatever the agent left in the worktree onto its branch and collect the diff
    * against the base commit, so the work survives removal of the worktree directory.
    */
-  public finalizeLease(lease: WorktreeLease, commitMessage: string, maxDiffChars = 6000): FinalizedLease {
+  public finalizeLease(lease: WorktreeLease, commitMessage: string, maxDiffChars = 48000): FinalizedLease {
     if (detectGitBranch(lease.path) !== lease.branchName) {
       return { lease, hasChanges: false, diff: "", error: "工作区分支已变化，保留现场供核查" };
+    }
+    const committed = runGit(lease.path, ["diff", "--raw", "--no-renames", lease.baseSha, "HEAD", "--"]);
+    if (!committed.ok || /^:\d+ 160000 /m.test(committed.stdout)) {
+      return { lease, hasChanges: false, diff: "", error: "无法安全保存嵌套仓库，保留工作区" };
     }
     const status = runGit(lease.path, ["status", "--porcelain"]);
     if (!status.ok) {
@@ -193,6 +219,11 @@ export class WorktreeManager {
       const add = runGit(lease.path, ["add", "-A"]);
       if (!add.ok) {
         return { lease, hasChanges: false, diff: "", error: add.stderr || "git add 失败" };
+      }
+      // git add records nested repositories as gitlinks, without their files.
+      const links = runGit(lease.path, ["diff", "--cached", "--raw", "--no-renames", lease.baseSha, "--"]);
+      if (!links.ok || /^:\d+ 160000 /m.test(links.stdout)) {
+        return { lease, hasChanges: false, diff: "", error: "无法安全保存嵌套仓库，保留工作区" };
       }
       let commit = runGit(lease.path, ["commit", "-m", commitMessage]);
       if (!commit.ok && /user\.(name|email)|tell me who you are/i.test(commit.stderr)) {
@@ -219,7 +250,7 @@ export class WorktreeManager {
     }
     // Explicit revision arguments keep Git from probing a long SHA..SHA as a Windows path.
     const stat = runGit(lease.path, ["diff", "--stat", lease.baseSha, tip.stdout, "--"]);
-    const patch = runGit(lease.path, ["diff", lease.baseSha, tip.stdout, "--"]);
+    const patch = runGit(lease.path, ["diff", "--no-ext-diff", "--no-textconv", lease.baseSha, tip.stdout, "--"]);
     let patchText = patch.ok ? patch.stdout : "";
     if (patchText.length > maxDiffChars) {
       patchText = `${patchText.slice(0, maxDiffChars)}\n...(diff 过长已截断，完整内容请查看分支 ${lease.branchName})`;
@@ -227,6 +258,7 @@ export class WorktreeManager {
     return {
       lease,
       tip: tip.stdout,
+      incomplete: !patch.ok || patch.stdout.length > maxDiffChars,
       hasChanges: true,
       diff: [stat.ok ? stat.stdout : "", patchText].filter(Boolean).join("\n\n"),
     };
@@ -249,11 +281,19 @@ export class WorktreeManager {
     }
   }
 
-  public removeLease(lease: WorktreeLease, deleteBranch = false, disposable = false): boolean {
+  public removeLease(lease: WorktreeLease, deleteBranch = false, disposable = false, note?: (reason: string) => void): boolean {
     // Only the temporary integration tree may contain intentional merge conflicts.
     // Respect Git locks and late edits. Never prune unrelated worktrees or delete a path behind Git's back.
     if (!/^[A-Za-z0-9_-]+$/.test(lease.id) || lease.path !== join(this.baseDir, lease.id) ||
         lease.branchName !== "xagent/" + lease.id) return false;
+    // Even non-forced Git removal silently deletes ignored outputs.
+    const ignored = runGit(lease.path, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]);
+    if (!ignored.ok || ignored.stdout) {
+      const files = ignored.stdout.split("\0").filter(Boolean);
+      note?.(ignored.ok ? "含 Git 忽略的文件或目录：" + files.slice(0, 12).map(f => JSON.stringify(f)).join("、") +
+        (files.length > 12 ? " 等 " + files.length + " 项" : "") : "无法检查忽略文件");
+      return false;
+    }
     const args = ["worktree", "remove", ...(disposable ? ["--force"] : []), lease.path];
     if (!runGit(this.rootCwd, args).ok) return false;
     if (deleteBranch) return runGit(this.rootCwd, ["branch", disposable ? "-D" : "-d", lease.branchName]).ok;

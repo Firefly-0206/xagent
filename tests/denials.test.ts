@@ -131,6 +131,21 @@ describe("engine handling of refused work", () => {
     expect(notes.join("\n")).toContain("1/2 个子任务未能完成");
   });
 
+  it("accepts a repaired denial only after a clean recheck", async () => {
+    let reviews = 0;
+    let writes = 0;
+    const issue = { subtask: "api", severity: "must_fix", file: "index.ts", title: "API", detail: "missing", fix: "implement" };
+    const engine = engineWith({
+      claude: provider("claude", o => ({ text: o.prompt.startsWith("原始需求")
+        ? JSON.stringify({ summary: "checked", issues: reviews++ ? [] : [issue] }) : planText })),
+      codex: provider("codex", () => writes++ ? { text: "fixed" } : { text: "blocked", permissionDenials: DENIED }),
+      agy: provider("agy", () => ({ text: "tests" })),
+    }, { teamFixRounds: 1, smartScheduling: false });
+    expect(await engine.runTeamWorkflow("repair")).toBe(true);
+    expect(reviews).toBe(2);
+    expect(writes).toBe(2);
+  });
+
   it("skips verification when no subtask got done", async () => {
     const claudeCalls: RunTurnOptions[] = [];
     const engine = engineWith({

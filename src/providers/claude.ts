@@ -1,3 +1,4 @@
+import { ProjectAccess } from "../project-access.js";
 import { spawnSync } from "node:child_process";
 import { inferExtraWritableDirs, resolveClaudeBinary } from "../config.js";
 import {
@@ -17,7 +18,7 @@ import type {
   TurnUsage,
 } from "../types.js";
 import { claudeUsage } from "./usage.js";
-import { isCmdBatchFile, runJsonlSubprocess } from "./subprocess.js";
+import { directCommand, runJsonlSubprocess } from "./subprocess.js";
 import { firstLine, markToolCallFailed, toolOutputText } from "./tool-summary.js";
 
 export interface ClaudeParserState {
@@ -89,11 +90,13 @@ export function parseClaudeJsonLine(
   let obj: Record<string, unknown>;
   try {
     obj = JSON.parse(line) as Record<string, unknown>;
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
   } catch {
     return;
   }
 
   const type = obj.type;
+  if (obj.parent_tool_use_id && (type === "assistant" || type === "stream_event" || type === "result")) return;
 
   if (type === "system" && obj.subtype === "init") {
     if (typeof obj.session_id === "string") state.sessionId = obj.session_id;
@@ -306,10 +309,9 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
     try {
       const env = { ...process.env };
       delete env.CLAUDECODE;
-      const res = spawnSync(bin, ["--version"], {
+      const res = spawnSync(...directCommand(bin, ["--version"]), {
         encoding: "utf8",
         timeout: 5000,
-        shell: isCmdBatchFile(bin),
         env,
         windowsHide: true,
       });
@@ -369,6 +371,9 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
       "--include-partial-messages",
     ];
 
+    const trusted = new ProjectAccess(options.cwd).trusted;
+    if (!trusted) args.push("--setting-sources", "user", "--strict-mcp-config");
+
     const model = options.modelOverride ?? this.activeModel;
     if (model) {
       args.push("--model", model);
@@ -399,7 +404,7 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
     }
 
     const canMountSubagents =
-      options.allowSubagents === true &&
+      trusted && options.allowSubagents === true &&
       Number(process.env.XAGENT_SUBAGENT_DEPTH || "0") === 0;
 
     if (canMountSubagents) {

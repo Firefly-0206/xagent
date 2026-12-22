@@ -1,5 +1,5 @@
 import "./task-env.js";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -221,3 +221,48 @@ it("shows isolated task commits without touching the workspace", async () => {
   expect(() => history.diff("../bad")).toThrow();
   expect(() => history.undo()).toThrow();
 }, 15000);
+
+it("retains the last checkpoint after an empty write and a failed empty turn", async () => {
+  init();
+  await record(() => write("a", "change"));
+  const token = id();
+  await record(() => {});
+  await expect(record(() => { throw new Error("cancelled"); })).rejects.toThrow("cancelled");
+  expect(id()).toBe(token);
+  history.undo(token);
+  expect(read("a")).toBe("original\n");
+}, 20000);
+
+it("preserves single-use permission when the project is busy", async () => {
+  const engine = makeEngine(vi.fn());
+  access.change("once");
+  engine.setMode("write");
+  await history.record(async () => {
+    await expect(engine.runSingleTurn("claude", "edit")).rejects.toThrow("锁定");
+  }, () => {});
+  expect(access.singleUse).toBe(true);
+});
+
+it("recovers a write lock only when its owner has exited", async () => {
+  const finished = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+  expect(finished.status).toBe(0);
+  mkdirSync(access.dir, { recursive: true });
+  const lock = join(access.dir, "write.lock");
+  writeFileSync(lock, String(finished.pid));
+  await record(() => {});
+  expect(existsSync(lock)).toBe(false);
+  writeFileSync(lock, "invalid");
+  await expect(record(() => {})).rejects.toThrow("锁定");
+  expect(readFileSync(lock, "utf8")).toBe("invalid");
+});
+
+it("invalidates persistent trust when a project config changes or disappears", () => {
+  write(".xagent.json", "{}");
+  access.change("allow");
+  expect(access.trusted).toBe(true);
+  write(".xagent.json", '{"defaultMode":"write"}');
+  expect(access.trusted).toBe(false);
+  access.change("allow");
+  unlinkSync(path(".xagent.json"));
+  expect(access.trusted).toBe(false);
+});

@@ -39,7 +39,7 @@ const checkpoint = z.object({
     baseSha: commit,
     tip: commit.optional(),
   })),
-  replies: z.record(z.string()),
+  replies: z.record(z.string(), z.string()),
   started: z.array(z.string()),
   round: z.number().int().nonnegative(),
   issues: z.array(IssueSchema),

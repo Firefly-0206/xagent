@@ -29,13 +29,19 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
     Math.max(0, AGENT_TABS.indexOf(initialAgent))
   );
   const activeTab = AGENT_TABS[tabIdx];
-  const presets = MODEL_CATALOG[activeTab];
+  const choices = (agent: AgentId) => {
+    const items = MODEL_CATALOG[agent];
+    const id = currentModels[agent];
+    if (!id || items.some(p => p.id.toLowerCase() === id.toLowerCase())) return items;
+    return [...items, { agent, id, label: "自定义模型", description: "当前配置", aliases: [] }];
+  };
+  const presets = choices(activeTab);
 
   const [cursorByAgent, setCursorByAgent] = useState<Record<AgentId, number>>(() => {
     const initCursor = (ag: AgentId) => {
       const cur = currentModels[ag];
       if (!cur) return 0;
-      const idx = MODEL_CATALOG[ag].findIndex(
+      const idx = choices(ag).findIndex(
         (p) => p.id.toLowerCase() === cur.toLowerCase()
       );
       return idx >= 0 ? idx : 0;

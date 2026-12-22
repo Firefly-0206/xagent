@@ -69,3 +69,14 @@ describe("terminal text width", () => {
     expect(padDisplay("Claude Code", 12)).toBe("Claude Code ");
   });
 });
+
+it("does not emit terminal control bytes from split model output, notes or tools", () => {
+  const printer = createHeadlessPrinter();
+  for (const text of ["中文\x1b", "]52;c;YQ==\x07", "\x9b2J\r", "\x1b]8;;https://example.org\x07link\x1b]8;;\x07"]) {
+    printer.onStreamEvent({ type: "text", agent: "claude", text });
+  }
+  printer.onSystemNote("note\x1b[2J");
+  printer.onStreamEvent({ type: "tool_call", agent: "claude", toolName: "tool\x1b", summary: "summary\x07" });
+  expect(plain(out)).toContain("中文");
+  expect(plain(out)).not.toMatch(/[\x07\x1b\x9b\r]/);
+});

@@ -4,6 +4,7 @@ import { OrchestratorEngine } from "../src/orchestrator/engine.js";
 import { AntigravityAdapter } from "../src/providers/antigravity.js";
 import {
   agyGroupStatus,
+  formatResetTime,
   agyModelGroup,
   isQuotaError,
   parseAgyUsage,
@@ -46,6 +47,10 @@ describe("quota messages", () => {
     // A time already past today means tomorrow.
     expect(parseQuotaReset("resets at 9:30 am", now)).toEqual(new Date(2026, 11, 19, 9, 30, 0));
     expect(parseQuotaReset("You’ve hit your usage limit.", now)).toBeUndefined();
+  });
+
+  it("carries rounded minutes into hours", () => {
+    expect(formatResetTime(new Date(7199000), new Date(0))).toContain("2 小时 0 分");
   });
 
   it("parses agy usage and tells which model group is out", () => {
@@ -129,6 +134,7 @@ describe("agy: out of Gemini quota, Claude/GPT still available", () => {
     expect(await new AntigravityAdapter().getRemainingQuotaPct()).toBeUndefined();
   });
   it("reruns on the other group and keeps using it until the reset", async () => {
+    usageOutput = USAGE_GEMINI_OUT.replace("2026-12-20T14:00:46Z", new Date(Date.now() + 3600000).toISOString());
     scripts = [QUOTA_FAIL, OK, OK];
     const agy = new AntigravityAdapter();
     const notes: string[] = [];
@@ -179,7 +185,7 @@ describe("agy: out of Gemini quota, Claude/GPT still available", () => {
 
 // ---- engine: skipping agents that are out of quota
 // Keeps its model on `this`, like the real adapters, so wrapping must not split state.
-function provider(id: AgentId, reply: () => Partial<RunTurnResult>, calls: string[]): ProviderAdapter {
+function provider(id: AgentId, reply: () => Partial<RunTurnResult>, calls: string[]): ProviderAdapter & { model?: string } {
   return {
     id,
     model: undefined as string | undefined,
@@ -264,4 +270,12 @@ describe("engine: agents out of quota are skipped by multi-agent commands", () =
     await engine.runSingleTurn("codex", "hi");
     expect(calls).toEqual(["codex:gpt-6"]);
   });
+});
+
+it("recognizes explicit offsets and named reset zones", () => {
+  const now = new Date("2026-12-18T08:00:00Z");
+  expect(parseQuotaReset("resets 3pm (Asia/Shanghai)", now)?.toISOString()).toBe("2026-12-19T07:00:00.000Z");
+  expect(parseQuotaReset("resets at 2026-12-19T15:00:00+08:00", now)?.toISOString()).toBe("2026-12-19T07:00:00.000Z");
+  expect(parseQuotaReset("resets 3pm (Unknown/Zone)", now)).toBeUndefined();
+  expect(isQuotaError("usage_limit_reached")).toBe(true);
 });

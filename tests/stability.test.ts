@@ -1,6 +1,6 @@
 import "./task-env.js";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -111,3 +111,65 @@ it("protects late edits and locked worktrees in a repository with spaces and Chi
     rmSync(cwd, { recursive: true, force: true });
   }
 }, 20000);
+
+it("keeps ignored files even for forced worktree cleanup and reports their names", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "xa-ignored-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, windowsHide: true });
+  try {
+    git("init", "-q");
+    writeFileSync(join(cwd, ".gitignore"), ".env\nout/\n");
+    git("add", ".gitignore");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base");
+    const manager = new WorktreeManager(cwd);
+    const sub = join(cwd, "sub");
+    mkdirSync(sub);
+    const scoped = new WorktreeManager(sub);
+    expect(scoped.canUseWorktrees()).toBe(false);
+    expect(scoped.createLease("unsafe", "codex")).toBeUndefined();
+    expect(existsSync(join(sub, ".xagent"))).toBe(false);
+    const lease = manager.createLease("ignored", "codex")!;
+    writeFileSync(join(lease.path, ".env"), "private");
+    mkdirSync(join(lease.path, "out"));
+    writeFileSync(join(lease.path, "out", "file"), "artifact");
+    expect(manager.finalizeLease(lease, "test").hasChanges).toBe(false);
+    for (const force of [false, true]) {
+      let reason = "";
+      expect(manager.removeLease(lease, true, force, msg => { reason = msg; })).toBe(false);
+      expect(reason).toContain(".env");
+      expect(reason).toContain("out/");
+      expect(reason).not.toContain("private");
+      expect(readFileSync(join(lease.path, "out", "file"), "utf8")).toBe("artifact");
+    }
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+}, 20000);
+
+it("cancels a child and a grandchild that ignores SIGTERM", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "xa-abort-"));
+  const controller = new AbortController();
+  const grandchild = "process.on('SIGTERM',()=>{}); console.log('ready'); setTimeout(()=>require('fs').writeFileSync('late','bad'),1800)";
+  try {
+    const result = await child(`
+      require("child_process").spawn(process.execPath, ["-e", ${JSON.stringify(grandchild)}], {stdio:"inherit"});
+      setInterval(()=>{},1000);
+    `, { cwd, signal: controller.signal, onLine: () => controller.abort() });
+    expect(result.aborted).toBe(true);
+    await new Promise(done => setTimeout(done, 2000));
+    expect(existsSync(join(cwd, "late"))).toBe(false);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+}, 12000);
+
+it.skipIf(process.platform !== "win32")("passes Windows npm shim arguments literally without cmd expansion", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "xa 中文-"));
+  try {
+    const binary = join(cwd, "mock.cmd");
+    writeFileSync(binary, '@echo off\r\n"%_prog%" "%dp0%\\mock.cjs" %*\r\n');
+    writeFileSync(join(cwd, "mock.cjs"), "console.log(JSON.stringify(process.argv.slice(2)))");
+    const args = ['a & b | c', '%PATH%', 'a "quoted" value', '中文\nline', '^ < > !', ''];
+    const lines: string[] = [];
+    const result = await runJsonlSubprocess({ binary, args, cwd, onLine: line => lines.push(line) });
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(lines[0])).toEqual(args);
+    writeFileSync(binary, "@echo off");
+    await expect(runJsonlSubprocess({ binary, args, cwd, onLine: () => {} })).rejects.toThrow("批处理");
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});

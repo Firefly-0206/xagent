@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { runJsonlSubprocess } from "../providers/subprocess.js";
 
@@ -35,11 +35,12 @@ export async function checkIntegration(
       signal?.addEventListener("abort", cancel, { once: true });
       let tail = "";
       const append = (text: string) => { tail = (tail + text).slice(-1800); };
-      // Windows npm is a batch file. Only fixed commands from the list above enter cmd.
+      // Avoid resolving npm.cmd from a repository via cmd.exe.
+      const npm = join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
       const windows = process.platform === "win32";
       const result = await runJsonlSubprocess({
-        binary: windows ? process.env.ComSpec || "cmd.exe" : "npm",
-        args: windows ? ["/d", "/c", "npm.cmd", ...args] : args,
+        binary: windows ? process.execPath : "npm",
+        args: windows ? [npm, ...args] : args,
         cwd,
         env: { CI: "true" },
         signal: controller.signal,

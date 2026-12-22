@@ -374,3 +374,9 @@ describe("/team fix round", () => {
     expect(notes.join("\n")).toContain("已自动修复 1 轮，复验仍指出 1 个需要修复的问题");
   });
 });
+
+it("reads a verdict containing fenced examples inside a JSON string", () => {
+  const summary = "example ```js\ncode\n```";
+  const payload = JSON.stringify({ summary, issues: [] });
+  expect(extractTeamVerdict(undefined, payload, SUBTASKS)?.summary).toBe(summary);
+});

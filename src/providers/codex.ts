@@ -18,7 +18,7 @@ import type {
   TurnUsage,
 } from "../types.js";
 import { addUsage, codexUsage } from "./usage.js";
-import { isCmdBatchFile, runJsonlSubprocess } from "./subprocess.js";
+import { directCommand, runJsonlSubprocess } from "./subprocess.js";
 import { parseJsonLoose } from "./structured.js";
 import { firstLine, markToolCallFailed } from "./tool-summary.js";
 
@@ -29,6 +29,7 @@ export interface CodexParserState {
   fullThinking: string;
   toolCalls: ToolCallRecord[];
   errorMessage?: string;
+  turnFailed?: boolean;
   /** item id -> position in toolCalls, to attach results to their call. */
   toolItemIndex: Map<string, number>;
   /** Full text of the latest agent_message: the final answer (JSON under --output-schema). */
@@ -66,6 +67,7 @@ export function parseCodexJsonLine(
   let obj: Record<string, unknown>;
   try {
     obj = JSON.parse(line) as Record<string, unknown>;
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
   } catch {
     return;
   }
@@ -224,12 +226,14 @@ export function parseCodexJsonLine(
   }
 
   if (type === "turn.completed") {
+    if (!state.turnFailed) state.errorMessage = undefined;
     state.usage = addUsage(state.usage, codexUsage(obj.usage));
     return;
   }
 
-  if (type === "turn.failed" && obj.error && typeof obj.error === "object") {
-    const errObj = obj.error as Record<string, unknown>;
+  if (type === "turn.failed") {
+    state.turnFailed = true;
+    const errObj = (obj.error ?? {}) as Record<string, unknown>;
     const msg = typeof errObj.message === "string" ? errObj.message : "Codex turn failed";
     state.errorMessage = msg;
     emit?.({ type: "error", agent: "codex", message: msg });
@@ -375,10 +379,9 @@ export class CodexAdapter implements ProviderAdapter {
     }
 
     try {
-      const res = spawnSync(bin, ["--version"], {
+      const res = spawnSync(...directCommand(bin, ["--version"]), {
         encoding: "utf8",
         timeout: 5000,
-        shell: isCmdBatchFile(bin),
         windowsHide: true,
       });
       const version = (res.stdout || res.stderr || "").trim().split(/\r?\n/)[0];

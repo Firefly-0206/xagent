@@ -1,3 +1,4 @@
+import { terminalText } from "./terminal-text.js";
 import chalk from "chalk";
 import { formatUsage } from "./providers/usage.js";
 import { AGENT_META, type AgentId, type RunTurnResult, type StreamEvent } from "./types.js";
@@ -17,7 +18,7 @@ export function createHeadlessPrinter() {
     onSystemNote: (note: string, tag?: string) => {
       endLine();
       currentStreamingAgent = null;
-      console.log(chalk.cyan(`\n◆ ${tag ? `[${tag}] ` : ""}${note}`));
+      console.log(chalk.cyan(`\n◆ ${tag ? `[${terminalText(tag)}] ` : ""}${terminalText(note)}`));
     },
     onStreamEvent: (ev: StreamEvent) => {
       if (ev.type === "init") {
@@ -30,21 +31,21 @@ export function createHeadlessPrinter() {
         // XAgent's own notes (model switched for quota, readonly second round), not model thinking.
         endLine();
         currentStreamingAgent = null;
-        console.log(chalk.yellow(`  ↻ ${ev.text.trim().replace(/^\[xagent\]\s*/, "")}`));
+        console.log(chalk.yellow(`  ↻ ${terminalText(ev.text).trim().replace(/^\[xagent\]\s*/, "")}`));
       } else if (ev.type === "tool_call") {
         endLine();
         currentStreamingAgent = null;
         console.log(
-          chalk.dim(`  ↳ 🛠 [${AGENT_META[ev.agent].name}] ${ev.toolName}${ev.summary ? `: ${ev.summary}` : ""}`)
+          chalk.dim(`  ↳ 🛠 [${AGENT_META[ev.agent].name}] ${terminalText(ev.toolName)}${ev.summary ? `: ${terminalText(ev.summary ?? "")}` : ""}`)
         );
       } else if (ev.type === "tool_result") {
         endLine();
         currentStreamingAgent = null;
-        const label = ev.toolName ? `${ev.toolName}: ` : "";
+        const label = ev.toolName ? `${terminalText(ev.toolName)}: ` : "";
         console.log(
           ev.isError
-            ? chalk.red(`    ✗ ${label}${ev.summary}`)
-            : chalk.dim(`    ✓ ${label}${ev.summary}`)
+            ? chalk.red(`    ✗ ${terminalText(label)}${terminalText(ev.summary ?? "")}`)
+            : chalk.dim(`    ✓ ${terminalText(label)}${terminalText(ev.summary ?? "")}`)
         );
       } else if (ev.type === "text") {
         if (currentStreamingAgent !== ev.agent) {
@@ -52,7 +53,7 @@ export function createHeadlessPrinter() {
           process.stdout.write(chalk.bold(`\n[${AGENT_META[ev.agent].name}]:\n`));
           currentStreamingAgent = ev.agent;
         }
-        process.stdout.write(ev.text);
+        process.stdout.write(terminalText(ev.text));
         if (ev.text.length > 0) midLine = !ev.text.endsWith("\n");
       } else if (ev.type === "done") {
         endLine();
@@ -60,7 +61,7 @@ export function createHeadlessPrinter() {
       } else if (ev.type === "error") {
         endLine();
         currentStreamingAgent = null;
-        console.error(chalk.red(`\n✖ [${AGENT_META[ev.agent].name}] ${ev.message}`));
+        console.error(chalk.red(`\n✖ [${AGENT_META[ev.agent].name}] ${terminalText(ev.message)}`));
       }
     },
     onAgentResult: (res: RunTurnResult, tag?: string) => {
@@ -70,8 +71,8 @@ export function createHeadlessPrinter() {
       if (res.notStreamed) {
         // Nothing of this answer was printed while it ran (raw JSON is held back): show it now.
         const label = res.modelUsed?.startsWith("xagent") ? res.modelUsed : AGENT_META[res.agent].name;
-        console.log(chalk.bold(`\n● ${tag ? `[${tag}] ` : ""}${label}`));
-        if (res.ok) console.log(res.text);
+        console.log(chalk.bold(`\n● ${tag ? `[${terminalText(tag)}] ` : ""}${terminalText(label)}`));
+        if (res.ok) console.log(terminalText(res.text));
       }
       if (!res.usage) return;
       console.log(

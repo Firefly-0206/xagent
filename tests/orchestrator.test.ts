@@ -389,6 +389,9 @@ describe("Routing & Multi-Agent Orchestrator workflows", () => {
         useWorktreeForTeam: false,
         enableSubagents: true,
         maxContextHandoffChars: 4000,
+        persistOneOffSessions: false,
+        autoSwitchModelOnQuota: true,
+        teamFixRounds: 1,
         binaries: {},
         models: {},
         efforts: {},
@@ -529,4 +532,94 @@ describe("Cross-Model Subagent MCP Server (JSON-RPC roundtrip)", () => {
     await client.close();
     await mcpServer.close();
   });
+});
+
+it.each(["delegate_to_subagent", "parallel_subagents"])("propagates MCP cancellation and stops queued writes in %s", async name => {
+  const provider = createMockProvider("claude", () => "unused");
+  const controller = new AbortController();
+  let count = 0;
+  let cancelled = false;
+  provider.runTurn = async ({ signal }) => {
+    count++;
+    if (!signal) throw new Error("missing signal");
+    const stopped = new Promise<void>(resolve => signal.addEventListener("abort", () => {
+      cancelled = true;
+      resolve();
+    }, { once: true }));
+    controller.abort();
+    await stopped;
+    return { agent: "claude", ok: false, text: "", thinking: "", toolCalls: [], durationMs: 1 };
+  };
+  const server = createSubagentMcpServer({
+    cwd: process.cwd(), parentMode: "write", depth: 0,
+    providers: { claude: provider, codex: provider, agy: provider },
+  });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test", version: "1" });
+  await Promise.all([server.connect(b), client.connect(a)]);
+  try {
+    const task = { agent: "claude", task: "mock", mode: "write" };
+    const args = name === "parallel_subagents" ? { subtasks: [task, task] } : task;
+    await expect(client.callTool({ name, arguments: args }, undefined,
+      { signal: controller.signal, timeout: 2000 })).rejects.toThrow();
+    await new Promise(done => setImmediate(done));
+    expect(cancelled).toBe(true);
+    expect(count).toBe(1);
+  } finally { await client.close(); await server.close(); }
+});
+
+it("ignores null records in all three JSONL parsers", () => {
+  parseClaudeJsonLine("null", createClaudeParserState());
+  parseCodexJsonLine("null", createCodexParserState());
+  parseAgyJsonLine("null", createAgyCliParserState());
+});
+
+it("reports permission denials as failed MCP writes", async () => {
+  const provider = createMockProvider("claude", () => "unused");
+  provider.runTurn = async () => ({
+    agent: "claude", ok: true, text: "done", thinking: "", toolCalls: [], durationMs: 1,
+    permissionDenials: [{ toolName: "Edit", detail: "blocked" }],
+  });
+  const server = createSubagentMcpServer({
+    cwd: process.cwd(), parentMode: "write", depth: 0,
+    providers: { claude: provider, codex: provider, agy: provider },
+  });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test", version: "1" });
+  await Promise.all([server.connect(b), client.connect(a)]);
+  try {
+    const task = { agent: "claude", task: "mock", mode: "write" };
+    for (const name of ["delegate_to_subagent", "parallel_subagents"]) {
+      const args = name === "parallel_subagents" ? { subtasks: [task, task] } : task;
+      const result = await client.callTool({ name, arguments: args });
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toContain("被拒绝");
+    }
+  } finally { await client.close(); await server.close(); }
+});
+
+it("handles punctuation, bare mentions and filenames", () => {
+  expect(parsePromptRouting("@claude, 你好", "agy").prompt).toBe("你好");
+  expect(parsePromptRouting("@all", "agy").prompt).toBe("");
+  expect(parsePromptRouting("@codex.md 是什么", "agy")).toMatchObject({ agent: "agy", prompt: "@codex.md 是什么" });
+});
+
+it("does not mix nested Claude text into parent replies", () => {
+  const state = createClaudeParserState();
+  const reply = (text: string, parent_tool_use_id?: string) => JSON.stringify({
+    type: "assistant", parent_tool_use_id, message: { content: [{ type: "text", text }] },
+  });
+  parseClaudeJsonLine(reply("nested", "tool"), state);
+  parseClaudeJsonLine(reply("main"), state);
+  expect(state.fullText).toBe("main");
+});
+
+it("distinguishes Codex reconnection events from a failed turn", () => {
+  const state = createCodexParserState();
+  parseCodexJsonLine('{"type":"error","message":"retry"}', state);
+  parseCodexJsonLine('{"type":"turn.completed"}', state);
+  expect(state.errorMessage).toBeUndefined();
+  parseCodexJsonLine('{"type":"turn.failed","error":{"message":"fatal"}}', state);
+  parseCodexJsonLine('{"type":"turn.completed"}', state);
+  expect(state.errorMessage).toBe("fatal");
 });

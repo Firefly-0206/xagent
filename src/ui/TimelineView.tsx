@@ -1,5 +1,6 @@
+import { terminalText } from "../terminal-text.js";
 import React, { useEffect, useState } from "react";
-import { Box, Static, Text } from "ink";
+import { Box, Static, Text, useStdout } from "ink";
 import { formatUsage } from "../providers/usage.js";
 import {
   AGENT_META,
@@ -19,6 +20,8 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
   items,
   liveStatuses,
 }) => {
+  const { stdout } = useStdout();
+  const previewWidth = Math.max(8, Math.floor(((stdout.columns || 80) - 12) / 2));
   const [frameIdx, setFrameIdx] = useState(0);
   const activeAgents = (["claude", "codex", "agy"] as AgentId[]).filter((id) => {
     const st = liveStatuses[id]?.state;
@@ -56,10 +59,11 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
             const elapsedSec = st.startedAt
               ? ((Date.now() - st.startedAt) / 1000).toFixed(1)
               : "0.0";
-            const preview = (st.previewText || "")
+            const preview = terminalText(st.previewText || "")
               .trim()
               .split(/\r?\n/)
-              .slice(-3)
+              .slice(-2)
+              .map(line => Array.from(line.replace(/\t/g, " ")).slice(-previewWidth).join(""))
               .join("\n");
 
             return (
@@ -73,7 +77,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                     {st.state === "thinking"
                       ? "思考推理中..."
                       : st.state === "tool"
-                      ? `调用工具: ${st.detail || ""}`
+                      ? `调用工具: ${terminalText(st.detail || "")}`
                       : "流式生成回复中..."}
                   </Text>
                 </Box>
@@ -83,13 +87,13 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                       {st.toolResult.isError ? "✗ " : "✓ "}
                     </Text>
                     <Text color={st.toolResult.isError ? "red" : undefined} dimColor={!st.toolResult.isError}>
-                      {st.toolResult.summary}
+                      {terminalText(st.toolResult.summary)}
                     </Text>
                   </Box>
                 )}
                 {preview.length > 0 && (
                   <Box marginLeft={2}>
-                    <Text dimColor>{preview}</Text>
+                    <Text dimColor wrap="truncate-end">{preview}</Text>
                   </Box>
                 )}
               </Box>
@@ -109,7 +113,7 @@ const CompletedTimelineItem: React.FC<{ item: TimelineItem }> = ({ item }) => {
           <Text bold color="white" backgroundColor="blue">
             {" YOU "}
           </Text>
-          <Text bold> {item.content}</Text>
+          <Text bold> {terminalText(item.content)}</Text>
         </Box>
       </Box>
     );
@@ -120,8 +124,8 @@ const CompletedTimelineItem: React.FC<{ item: TimelineItem }> = ({ item }) => {
       <Box flexDirection="column" marginBottom={1} paddingLeft={1}>
         <Text color={item.isError ? "red" : "cyan"}>
           {item.isError ? "✖ " : "◆ "}
-          {item.workflowTag ? `[${item.workflowTag}] ` : ""}
-          {item.content}
+          {item.workflowTag ? `[${terminalText(item.workflowTag)}] ` : ""}
+          {terminalText(item.content)}
         </Text>
       </Box>
     );
@@ -150,10 +154,10 @@ const CompletedTimelineItem: React.FC<{ item: TimelineItem }> = ({ item }) => {
           ● {meta?.name ?? "Agent"}
         </Text>
         {item.modelUsed ? (
-          <Text color="cyan"> ({item.modelUsed})</Text>
+          <Text color="cyan"> ({terminalText(item.modelUsed)})</Text>
         ) : null}
         {item.workflowTag ? (
-          <Text dimColor> [{item.workflowTag}]</Text>
+          <Text dimColor> [{terminalText(item.workflowTag)}]</Text>
         ) : null}
         {durationLabel ? <Text dimColor> · {durationLabel}</Text> : null}
         {item.usage ? <Text dimColor> · {formatUsage(item.usage)}</Text> : null}
@@ -170,13 +174,13 @@ const CompletedTimelineItem: React.FC<{ item: TimelineItem }> = ({ item }) => {
           {item.toolCalls.slice(-5).map((tc, i) =>
             tc.isError ? (
               <Text key={i} color="red">
-                ↳ ✗ {tc.toolName}
-                {tc.summary ? `: ${tc.summary}` : ""}
+                ↳ ✗ {terminalText(tc.toolName)}
+                {tc.summary ? `: ${terminalText(tc.summary)}` : ""}
               </Text>
             ) : (
               <Text key={i} dimColor>
-                ↳ 🛠 {tc.toolName}
-                {tc.summary ? `: ${tc.summary}` : ""}
+                ↳ 🛠 {terminalText(tc.toolName)}
+                {tc.summary ? `: ${terminalText(tc.summary)}` : ""}
               </Text>
             )
           )}
@@ -185,7 +189,7 @@ const CompletedTimelineItem: React.FC<{ item: TimelineItem }> = ({ item }) => {
 
       <Box marginTop={0} marginLeft={1}>
         <Text color={item.isError ? "red" : undefined}>
-          {item.content.trim() || "（无文本输出）"}
+          {terminalText(item.content).trim() || "（无文本输出）"}
         </Text>
       </Box>
     </Box>

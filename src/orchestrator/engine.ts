@@ -66,7 +66,7 @@ export type PromptRoute =
 
 export function parsePromptRouting(input: string, defaultAgent: AgentId): PromptRoute {
   const trimmed = input.trim();
-  const match = /^@(claude|codex|agy|antigravity|all)(?::([^\s]+))?\b\s*([\s\S]*)$/i.exec(
+  const match = /^@(claude|codex|agy|antigravity|all)(?::([^\s,，]+))?(?=$|[\s,，])[,，]?\s*([\s\S]*)$/i.exec(
     trimmed
   );
   if (!match) {
@@ -76,7 +76,7 @@ export function parsePromptRouting(input: string, defaultAgent: AgentId): Prompt
   const tag = match[1].toLowerCase();
   const rawModelTag = match[2]?.trim();
   const rest = match[3].trim();
-  const prompt = rest.length > 0 ? rest : trimmed;
+  const prompt = rest;
 
   if (tag === "all") {
     return { kind: "council", prompt };
@@ -123,20 +123,7 @@ export function teamPlanJsonSchema(agents: AgentId[]): Record<string, unknown> {
 }
 
 export function extractTeamPlanJson(rawText: string, fallbackAgents: AgentId[]): TeamSubtask[] | undefined {
-  const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(rawText);
-  const candidate = fenceMatch ? fenceMatch[1].trim() : rawText.trim();
-
-  const firstBrace = candidate.indexOf("{");
-  const lastBrace = candidate.lastIndexOf("}");
-  if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
-    return undefined;
-  }
-
-  try {
-    return normalizeTeamPlan(JSON.parse(candidate.slice(firstBrace, lastBrace + 1)), fallbackAgents);
-  } catch {
-    return undefined;
-  }
+  return normalizeTeamPlan(parseJsonLoose(rawText), fallbackAgents);
 }
 
 /** Validate a planner answer (already parsed) and turn it into safe subtasks. */
@@ -150,8 +137,10 @@ export function normalizeTeamPlan(value: unknown, fallbackAgents: AgentId[]): Te
       ? task.assignee
       : fallbackAgents[idx % fallbackAgents.length];
     // The id comes from model output and ends up in git branch names and paths.
-    let id = sanitizeRefSegment(task.id, `step-${idx + 1}`);
-    if (usedIds.has(id)) id = `${id}-${idx + 1}`;
+    const baseId = sanitizeRefSegment(task.id, `step-${idx + 1}`);
+    let id = baseId;
+    let suffix = idx + 1;
+    while (usedIds.has(id)) id = `${baseId}-${suffix++}`;
     usedIds.add(id);
     return {
       id,
@@ -394,13 +383,18 @@ export class OrchestratorEngine {
   private async writeTurn<T>(run: () => Promise<T>, isolated: boolean, callbacks?: OrchestratorCallbacks): Promise<T> {
     if (!this.access) return run();
     const once = this.access.singleUse;
-    this.access.consumeWrite();
+    const access = this.access;
+    const authorized = () => {
+      access.consumeWrite();
+      return run();
+    };
+    if (!access.canWrite) throw new Error("未获写入授权。");
     try {
-      if (isolated) return await run();
-      return await new WorkspaceHistory(this.access).record(run,
+      if (isolated) return await authorized();
+      return await new WorkspaceHistory(access).record(authorized,
         text => callbacks?.onSystemNote?.(text, "history"));
     } finally {
-      if (once) {
+      if (once && !access.singleUse) {
         this.mode = "readonly";
         callbacks?.onSystemNote?.("本次授权已用完，已恢复只读。", "permission");
       }
@@ -616,7 +610,7 @@ export class OrchestratorEngine {
 
     const succeeded = results.filter((r) => r.ok && r.text.trim().length > 0);
     if (succeeded.length >= 2 && !signal?.aborted) {
-      const synthesizer: AgentId = available.includes(this.leadAgent)
+      const synthesizer: AgentId = succeeded.some(r => r.agent === this.leadAgent)
         ? this.leadAgent
         : succeeded[0].agent;
 
@@ -738,6 +732,9 @@ export class OrchestratorEngine {
     const results: RunTurnResult[] = reviews.map((r) => r.res);
 
     const succeeded = results.filter((r) => r.ok && r.text.trim().length > 0);
+    const missing = results.filter(r => !succeeded.includes(r)).map(r => AGENT_META[r.agent].name);
+    const warning = missing.length ? "未完成审查：" + missing.join("、") + "。以下结论仅基于成功返回的报告。\n\n" : "";
+    if (warning) callbacks?.onSystemNote?.(warning.trim(), "review");
     const structuredReports = reviews.filter(
       (r): r is { res: RunTurnResult; report: ReviewReport } => r.res.ok && r.report !== undefined
     );
@@ -745,8 +742,8 @@ export class OrchestratorEngine {
     // Every reviewer answered in the schema: merge in code, no extra model call.
     if (succeeded.length >= 2 && structuredReports.length === succeeded.length && !signal?.aborted) {
       const reports = structuredReports.map((r) => ({ agent: r.res.agent, report: r.report }));
-      const text = renderMergedReview(mergeReviewFindings(reports), reports);
-      const owner = available.includes(this.leadAgent) ? this.leadAgent : succeeded[0].agent;
+      const text = warning + renderMergedReview(mergeReviewFindings(reports), reports);
+      const owner = succeeded.some(r => r.agent === this.leadAgent) ? this.leadAgent : succeeded[0].agent;
       const merged: RunTurnResult = {
         agent: owner,
         modelUsed: "xagent 代码合并（未调用模型）",
@@ -771,7 +768,7 @@ export class OrchestratorEngine {
         `${unstructured.join("、")} 没有按要求的结构给出审查结果，改由模型合并（会多调用一次模型）。`,
         "review"
       );
-      const synthesizer = available.includes(this.leadAgent)
+      const synthesizer = succeeded.some(r => r.agent === this.leadAgent)
         ? this.leadAgent
         : succeeded[0].agent;
 
@@ -798,6 +795,7 @@ export class OrchestratorEngine {
       });
 
       if (merged.ok && merged.text.trim().length > 0) {
+        if (warning) merged.text = warning + merged.text;
         this.blackboard.recordTurn(
           synthesizer,
           `[Review] ${scopeDesc}`,
@@ -838,6 +836,10 @@ export class OrchestratorEngine {
       return false;
     }
 
+    if (this.useWorktree && this.worktrees.isSubdirectory()) {
+      callbacks?.onSystemNote?.("隔离任务需要整个仓库。请从仓库根目录启动并单独授权，或用 /worktree off 在当前目录执行。", "team");
+      return false;
+    }
     return this.writeTurn(() => this.runWritableTeam(task, callbacks, signal, restore), this.useWorktree, callbacks);
   }
 
@@ -886,6 +888,9 @@ export class OrchestratorEngine {
     state: TeamState, store: TeamStore, callbacks?: OrchestratorCallbacks, signal?: AbortSignal
   ): Promise<boolean> {
     const task = state.task;
+    if (state.isolated && this.worktrees.hasLocalChanges()) {
+      callbacks?.onSystemNote?.("当前工作区有未提交的修改。隔离任务从 Git 提交开始，不包含这些修改。", "team");
+    }
     const notify = (text: string) => callbacks?.onSystemNote?.(text, "team-scheduler");
     if (this.smartScheduling && this.healthCache) await this.checkAllHealth(true);
     let available = await this.getAvailableAgents(callbacks, "team");
@@ -1047,6 +1052,10 @@ export class OrchestratorEngine {
           });
           const problem = signal?.aborted ? undefined : describeTurnProblem(res);
           if (problem) fixProblems.push({ sub, problem });
+          else if (!signal?.aborted) {
+            const index = problems.findIndex(p => p.sub.id === sub.id);
+            if (index >= 0) problems.splice(index, 1);
+          }
           fixSummaries.push(teamSubtaskSection(sub, res, problem).join("\n").replace("### 子任务", "### 修复子任务"));
         }
       },
@@ -1216,6 +1225,7 @@ export class OrchestratorEngine {
     if (problem) state.reason = sub.title + " · " + problem;
     if (!options.signal?.aborted && !problem) {
       state.replies[key] = result.text.slice(0, 2000);
+      if (kind === "fix") state.replies["exec:" + sub.id] = state.replies[key];
       store.save(state);
     }
     callbacks?.onAgentResult?.(result, "team-" + kind + ":" + sub.id);
@@ -1354,6 +1364,11 @@ export class OrchestratorEngine {
       });
       if (report.message) note(report.message);
       if (!report.ok) state.reason = report.message.slice(0, 300);
+      const incomplete = finalized.filter(f => f.incomplete);
+      if (incomplete.length) {
+        state.reason = "差异无法完整展示，不能自动通过验收。请手动核查分支 " + incomplete.map(f => f.lease.branchName).join("、");
+        note(state.reason);
+      }
       const sections = subtasks.map((sub, idx) => {
         const fin = finalized[idx];
         const changeInfo = fin.error
@@ -1373,7 +1388,7 @@ export class OrchestratorEngine {
         ].join("\n");
       });
       return {
-        ready: report.ok && !problems.length && !fixProblems.length,
+        ready: report.ok && !incomplete.length && !problems.length && !fixProblems.length,
         body: [
           "各执行 Agent 已在各自独立的 Git Worktree 分支中并发完成以下子任务。",
           "注意：这些改动**尚未合并**到当前工作区，当前工作区代码仍是改动前的基线；请以下方各分支的 diff（及附加的 worktree 目录）为准进行审查。",
@@ -1415,6 +1430,10 @@ export class OrchestratorEngine {
             fixReplies.set(sub.id, res);
             const problem = signal?.aborted ? undefined : describeTurnProblem(res);
             if (problem) fixProblems.push({ sub, problem });
+            else if (!signal?.aborted) {
+              const index = problems.findIndex(p => p.sub.id === sub.id);
+              if (index >= 0) problems.splice(index, 1);
+            }
             const fin = this.worktrees.finalizeLease(lease, `xagent team fix: ${sub.title}`.slice(0, 200));
             finalized[idx] = fin;
             finalizedOut.set(sub.id, fin);
@@ -1448,8 +1467,9 @@ export class OrchestratorEngine {
         state.branches.find(b => b.sub === subId)!.tip = fin.tip;
         store.save(state);
       }
-      if (!this.worktrees.removeLease(lease, passed && !fin.hasChanges)) {
-        leftOnDisk.push(`\`${lease.path}\`（分支 \`${lease.branchName}\`）`);
+      let reason = "";
+      if (!this.worktrees.removeLease(lease, passed && !fin.hasChanges, false, message => { reason = message; })) {
+        leftOnDisk.push(`\`${lease.path}\`（分支 \`${lease.branchName}\`）${reason}`);
       }
       if (fin.hasChanges) kept.push(lease.branchName);
     }
@@ -1463,7 +1483,7 @@ export class OrchestratorEngine {
         ...kept.map((b) => `  git merge ${b}`)
       );
     } else {
-      lines.push("各子任务均未产生可保留的改动。");
+      lines.push("各子任务均未产生分支提交。");
     }
     if (leftOnDisk.length > 0) {
       lines.push("以下 Worktree 或分支提交或清理未完成，请核查：", ...leftOnDisk.map((p) => `  ${p}`));
@@ -1484,7 +1504,9 @@ export class OrchestratorEngine {
   ): Promise<TeamVerdict | undefined> {
     callbacks?.onSystemNote?.(
       round === 0
-        ? `[阶段 3/3] 正在由异构模型 (${AGENT_META[reviewer].name}) 对完成的改动进行交叉验收审查...`
+        ? subtasks.every(s => s.assignee === reviewer)
+          ? `[阶段 3/3] 由 ${AGENT_META[reviewer].name} 自审本轮改动。`
+          : `[阶段 3/3] 正在由异构模型 (${AGENT_META[reviewer].name}) 对完成的改动进行交叉验收审查...`
         : `[复验 ${round}] 由 ${AGENT_META[reviewer].name} 复验修复后的改动...`,
       "team-verify"
     );
@@ -1501,6 +1523,11 @@ export class OrchestratorEngine {
       onEvent: withoutAnswerText(callbacks?.onStreamEvent),
     }, opts => this.providers[reviewer].runTurn(opts));
 
+    if (verifyRes.permissionDenials?.length) {
+      callbacks?.onSystemNote?.("验收时有操作被拒绝，无法确认通过。", "team-verify");
+      callbacks?.onAgentResult?.({ ...verifyRes, ok: false, error: "验收权限不足", notStreamed: true }, "team-verify");
+      return undefined;
+    }
     const verdict = verifyRes.ok ? extractTeamVerdict(verifyRes.structured, verifyRes.text, subtasks) : undefined;
     const shown = verdict ? renderTeamVerdict(verdict, subtasks) : verifyRes.text;
     if (verifyRes.ok && shown.trim().length > 0) {

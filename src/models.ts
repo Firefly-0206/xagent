@@ -193,14 +193,14 @@ const STATIC_MODEL_CATALOG: Record<AgentId, ModelPreset[]> = {
       description: "官方动态双模型编排（Neon 规划器 + 高速执行器）",
     },
     {
-      id: "claude-opus-5-5-high",
+      id: "claude-opus-5-5",
       label: "Claude Opus 5.5 (via AGY)",
       agent: "agy",
       aliases: ["agy-opus-5.5", "claude-opus-5-5-medium", "claude-opus-5-5-low"],
       description: "通过 Antigravity 订阅额度调用的内置 Claude Opus 5.5",
     },
     {
-      id: "claude-sonnet-5-5-high",
+      id: "claude-sonnet-5-5",
       label: "Claude Sonnet 5.5 (via AGY)",
       agent: "agy",
       aliases: ["agy-sonnet-5.5", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-low"],

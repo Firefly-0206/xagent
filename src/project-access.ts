@@ -17,10 +17,15 @@ export function scopedDirectory(root: string, requested?: string): string {
   return dir;
 }
 
-export function savePrivate(path: string, data: unknown): void {
+export function savePrivate(path: string, data: unknown, pretty = false): void {
   const tmp = path + "." + randomBytes(8).toString("hex");
-  writeFileSync(tmp, JSON.stringify(data), { mode: 0o600, flag: "wx" });
-  renameSync(tmp, path);
+  const content = pretty ? JSON.stringify(data, null, 2) + "\n" : JSON.stringify(data);
+  writeFileSync(tmp, content, { mode: 0o600, flag: "wx" });
+  try { renameSync(tmp, path); }
+  catch (error) {
+    try { unlinkSync(tmp); } catch { /* preserve the original error */ }
+    throw error;
+  }
 }
 
 export class ProjectAccess {
@@ -38,11 +43,22 @@ export class ProjectAccess {
     this.file = join(this.dir, "trust.json");
   }
 
+  private configFingerprint(): string {
+    try {
+      return createHash("sha256").update(readFileSync(join(this.root, ".xagent.json"))).digest("hex");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
+      throw error;
+    }
+  }
+
   get trusted(): boolean {
     try {
       const stat = statSync(this.root, { bigint: true });
       const current = JSON.stringify([realpathSync(this.root), String(stat.dev), String(stat.ino)]);
-      return current === this.identity && JSON.parse(readFileSync(this.file, "utf8")).identity === current;
+      const grant = JSON.parse(readFileSync(this.file, "utf8"));
+      return current === this.identity && grant.identity === current &&
+        (grant.config ?? "absent") === this.configFingerprint();
     } catch {
       return false;
     }
@@ -63,7 +79,7 @@ export class ProjectAccess {
       this.once = true;
     } else if (action === "allow") {
       mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-      savePrivate(this.file, { identity: this.identity });
+      savePrivate(this.file, { identity: this.identity, config: this.configFingerprint() });
       this.once = false;
     } else if (action === "revoke") {
       this.once = false;

@@ -789,7 +789,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
     (input: string) => {
       appendTimeline({ role: "user", content: input });
 
-      if (input.startsWith("/")) {
+      if (/^\/[^\s/]+(?:\s|$)/.test(input)) {
         void runSlashCommand(input).catch(reportError).finally(() => setStopping(false));
         return;
       }
@@ -800,6 +800,10 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         return;
       }
       const route = parsePromptRouting(input, leadAgent);
+      if (!route.prompt) {
+        appendTimeline({ role: "system", content: "请在 @ 标签后输入问题。" });
+        return;
+      }
       setIsBusy(true);
       const controller = new AbortController();
       abortRef.current = controller;
@@ -898,7 +902,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         models={models}
         efforts={efforts}
       />}
-      {showModelPicker ? (
+      {showModelPicker && (
         <ModelPicker
           initialAgent={leadAgent}
           currentModels={models}
@@ -906,18 +910,18 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
           onApply={handleApplyModelPicker}
           onClose={() => setShowModelPicker(false)}
         />
-      ) : (
-        <PromptInput
-          leadAgent={leadAgent}
-          mode={mode}
-          isBusy={isBusy}
-          teamActive={!!team}
-          onSubmit={handleSubmit}
-          onToggleMode={handleToggleMode}
-          onCancelBusy={handleCancelBusy}
-          onExit={handleExit}
-        />
       )}
+      <PromptInput
+        hidden={showModelPicker}
+        leadAgent={leadAgent}
+        mode={mode}
+        isBusy={isBusy}
+        teamActive={!!team}
+        onSubmit={handleSubmit}
+        onToggleMode={handleToggleMode}
+        onCancelBusy={handleCancelBusy}
+        onExit={handleExit}
+      />
     </Box>
   );
 };

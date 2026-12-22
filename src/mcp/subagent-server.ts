@@ -27,6 +27,11 @@ export interface SubagentServerContext {
   providers: Record<AgentId, ProviderAdapter>;
 }
 
+function checkResult(mode: PermissionMode, res: RunTurnResult): RunTurnResult {
+  if (mode !== "write" || !res.ok || !res.permissionDenials?.length) return res;
+  return { ...res, ok: false, error: "写入任务存在被拒绝的操作，请核查实际改动。\n" + res.text };
+}
+
 function formatSubagentReport(
   roleLabel: string | undefined,
   res: RunTurnResult
@@ -154,7 +159,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
           .describe("可选角色头衔，如 Security Auditor / Python Developer"),
       },
     },
-    async (args) => {
+    async (args, { signal }) => {
       if (ctx.depth >= 1) {
         return {
           isError: true,
@@ -179,7 +184,9 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
 
       const rolePrefix = args.role ? `你的角色定位: ${args.role}\n\n` : "";
 
-      const res = await ctx.providers[args.agent].runTurn({
+      signal.throwIfAborted();
+      const res = checkResult(effectiveMode, await ctx.providers[args.agent].runTurn({
+        signal,
         systemContext: contextFor(args.task, args.cwd),
         prompt: `${rolePrefix}${args.task}`,
         ...scope(args),
@@ -188,7 +195,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
         allowSubagents: false,
         modelOverride,
         effortOverride,
-      });
+      }));
 
       return {
         isError: !res.ok,
@@ -227,7 +234,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
           .describe("要并行执行的子代理任务列表（最多 4 个）"),
       },
     },
-    async ({ subtasks }) => {
+    async ({ subtasks }, { signal }) => {
       if (ctx.depth >= 1) {
         return {
           isError: true,
@@ -240,6 +247,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
         };
       }
 
+      let failed = false;
       const executeItem = async (item: (typeof subtasks)[number], forceReadonly: boolean) => {
         const reqMode: PermissionMode = forceReadonly
           ? "readonly"
@@ -253,7 +261,9 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
           effortParsed && effortParsed !== "default" ? effortParsed : undefined;
         const rolePrefix = item.role ? `你的角色定位: ${item.role}\n\n` : "";
 
-        const res = await ctx.providers[item.agent].runTurn({
+        signal.throwIfAborted();
+        const res = checkResult(effectiveMode, await ctx.providers[item.agent].runTurn({
+          signal,
           systemContext: contextFor(item.task, item.cwd),
           prompt: `${rolePrefix}${item.task}`,
           ...scope(item),
@@ -262,7 +272,8 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
           allowSubagents: false,
           modelOverride,
           effortOverride,
-        });
+        }));
+        if (!res.ok) failed = true;
 
         return formatSubagentReport(item.role, res);
       };
@@ -282,6 +293,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
       }
 
       return {
+        isError: failed,
         content: [
           {
             type: "text",
@@ -297,7 +309,9 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
 
 export async function startStdioSubagentServer(): Promise<void> {
   if (process.env.XAGENT_SUBAGENTS_DISABLED === "1") throw new Error("本轮未授权使用子代理。");
-  const cwd = process.env.XAGENT_WORK_CWD || process.cwd();
+  const agy = process.env.XAGENT_PARENT_AGENT === "agy";
+  const cwd = agy ? process.env.XAGENT_AGY_PROJECT : process.env.XAGENT_WORK_CWD || process.cwd();
+  if (!cwd) throw new Error("当前 AGY 进程未提供项目目录，已拒绝启动子代理。");
   const access = new ProjectAccess(cwd);
   if (!access.trusted) throw new Error("项目未信任，未启动子代理。请先执行 xagent trust allow。");
   const parentMode: PermissionMode = process.env.XAGENT_PARENT_MODE === "write" ? "write" : "readonly";
@@ -319,6 +333,11 @@ export async function startStdioSubagentServer(): Promise<void> {
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  // Closing the SDK transport aborts all outstanding tool request signals.
+  const close = () => { void server.close(); };
+  process.stdin.once("end", close);
+  process.once("SIGTERM", close);
+  process.once("SIGINT", close);
 }
 
 const isDirectEntry = (() => {
