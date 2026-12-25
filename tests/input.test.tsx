@@ -37,6 +37,10 @@ it("keeps draft and history across picker toggles and edits multiline input", as
     expect(submit).toHaveBeenLastCalledWith("草稿\nline");
     await send("abc", "\x1b[H", "\x1b[3~", "\x1b[F", "d", "\r");
     expect(submit).toHaveBeenLastCalledWith("bcd");
+    await send("abcd", "\x7f", "\x7f", "\r");
+    expect(submit).toHaveBeenLastCalledWith("ab");
+    await send("hello\r");
+    expect(submit).toHaveBeenLastCalledWith("hello");
     await send("abc def", "\x17", "\x01", "X", "\x05", "Y", "\r");
     expect(submit).toHaveBeenLastCalledWith("Xabc Y");
   } finally { app.unmount(); }

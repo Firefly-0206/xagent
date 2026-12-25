@@ -1,9 +1,14 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, lstatSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { runJsonlSubprocess } from "../providers/subprocess.js";
 
-export interface IntegrationResult { ok: boolean; message: string }
+export interface IntegrationResult { ok: boolean; message: string; installedModules?: string }
+
+export function modulesIdentity(cwd: string): string | undefined {
+  const stat = lstatSync(join(cwd, "node_modules"), { bigint: true, throwIfNoEntry: false });
+  return stat?.isDirectory() ? [stat.dev, stat.ino, stat.birthtimeNs].join(":") : undefined;
+}
 
 /** Only opt in from the launching environment, never from a repository's config. */
 export async function checkIntegration(
@@ -23,6 +28,11 @@ export async function checkIntegration(
     if (existsSync(join(cwd, "package-lock.json"))) {
       commands.unshift(["ci", "--ignore-scripts", "--no-audit", "--no-fund"]);
     }
+    const modules = join(cwd, "node_modules");
+    if (commands[0][0] === "ci" && lstatSync(modules, { throwIfNoEntry: false })) {
+      return { ok: false, message: "集成目录已存在 node_modules，未运行 npm ci。" };
+    }
+    let installedModules: string | undefined;
     for (const args of commands) {
       if (signal?.aborted) return { ok: false, message: "已取消 npm 检查。" };
       const label = "npm " + args.join(" ");
@@ -50,10 +60,11 @@ export async function checkIntegration(
         clearTimeout(timeout);
         signal?.removeEventListener("abort", cancel);
       });
-      if (result.aborted) return { ok: false, message: label + (signal?.aborted ? " 已取消。" : " 超时。") };
-      if (result.exitCode !== 0) return { ok: false, message: label + " 失败：\n" + stripVTControlCharacters(tail).trim() };
+      if (args[0] === "ci" && result.exitCode === 0) installedModules = modulesIdentity(cwd);
+      if (result.aborted) return { installedModules, ok: false, message: label + (signal?.aborted ? " 已取消。" : " 超时。") };
+      if (result.exitCode !== 0) return { installedModules, ok: false, message: label + " 失败：\n" + stripVTControlCharacters(tail).trim() };
     }
-    return { ok: true, message: "检查通过：" + checks.join("、") + "。" };
+    return { installedModules, ok: true, message: "检查通过：" + checks.join("、") + "。" };
   } catch (error) {
     return { ok: false, message: "npm 检查失败：" + String(error) };
   }

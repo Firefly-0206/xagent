@@ -7,6 +7,9 @@
   "autoSwitchModelOnQuota": true,
   "teamFixRounds": 1,
   "smartScheduling": true,
+  "enableSubagents": true,
+  "idleTimeoutMs": 0,
+  "efforts": {},
   "teamPreferences": {},
   "binaries": {},
   "models": {}

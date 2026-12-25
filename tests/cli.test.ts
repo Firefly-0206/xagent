@@ -102,10 +102,10 @@ it("cleans up sessions and signal handlers on failure", async () => {
   expect(process.listenerCount("SIGINT")).toBe(before);
 });
 
-it("reports cancellation even when the provider returns late", async () => {
+it.each(["SIGINT", "SIGHUP", "SIGTERM"] as const)("reports cancellation on %s even when the provider returns late", async sig => {
   engine.runSingleTurn.mockImplementation(async (_agent, _text, _printer, signal) => {
-    const handler = process.listeners("SIGINT").at(-1)!;
-    handler("SIGINT");
+    const handler = process.listeners(sig).at(-1)!;
+    handler(sig);
     return { ok: signal.aborted };
   });
   expect(await run("ask", "task")).toBe(130);

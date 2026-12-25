@@ -91,7 +91,8 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
   const idCounter = useRef(1);
 
   const appendTimeline = useCallback((item: Omit<TimelineItem, "id" | "timestamp">) => {
-    idCounter.current += 1;
+    const id = "msg-" + ++idCounter.current;
+    const timestamp = Date.now();
     setTimeline((prev) => [
       ...prev,
       {
@@ -131,6 +132,9 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
   }, [engine]);
 
   const handleStreamEvent = useCallback((ev: StreamEvent) => {
+    if (ev.type === "thinking" && ev.text.trim().startsWith("[xagent]")) {
+      appendTimeline({ role: "system", content: ev.text.trim().slice(8).trim() });
+    }
     setLiveStatuses((prev) => {
       const cur = prev[ev.agent];
       if (ev.type === "init") {
@@ -203,7 +207,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
       }
       return prev;
     });
-  }, []);
+  }, [appendTimeline]);
 
   const handleAgentResult = useCallback(
     (res: RunTurnResult, workflowTag?: string) => {
@@ -212,7 +216,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         agent: res.agent,
         modelUsed: res.modelUsed,
         workflowTag,
-        content: res.ok ? res.text : res.error || "执行失败",
+        content: res.ok ? res.text : [res.text, res.error || "执行失败"].filter(Boolean).join("\n\n"),
         thinking: res.thinking,
         toolCalls: res.toolCalls,
         durationMs: res.durationMs,
@@ -266,6 +270,18 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
       exit();
     });
   }, [engine, exit]);
+
+  useEffect(() => {
+    process.once("SIGHUP", handleExit);
+    process.once("SIGTERM", handleExit);
+    process.stdin.once("end", handleExit);
+    return () => {
+      process.off("SIGHUP", handleExit);
+      process.off("SIGTERM", handleExit);
+      process.stdin.off("end", handleExit);
+      abortRef.current?.abort();
+    };
+  }, [handleExit]);
 
   const runSlashCommand = useCallback(
     async (raw: string) => {
@@ -732,6 +748,11 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         setTeam(snapshot);
         try {
           const callbacks = {
+            onStreamEvent: (event: StreamEvent) => {
+              if (event.type === "thinking" && event.text.trim().startsWith("[xagent]")) {
+                handleSystemNote(event.text.trim().slice(8).trim());
+              }
+            },
             onTeamEvent: (event: TeamEvent) => {
               snapshot = updateProgress(snapshot, event);
               setTeam(snapshot);

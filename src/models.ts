@@ -34,11 +34,23 @@ const STATIC_MODEL_CATALOG: Record<AgentId, ModelPreset[]> = {
       description: "跟随本机 claude 默认配置",
     },
     {
+      id: "claude-opus-5-6", label: "Claude Opus 5.6", agent: "claude",
+      aliases: ["opus", "opus-5.6", "opus5.6", "opus-5-6"], description: "复杂工程与长任务",
+    },
+    {
+      id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6", agent: "claude",
+      aliases: ["sonnet-5.6", "sonnet5.6", "sonnet-5-6"], description: "通用编码模型",
+    },
+    {
+      id: "claude-haiku-5-5", label: "Claude Haiku 5.5", agent: "claude",
+      aliases: ["haiku-5.5", "haiku5.5", "haiku-5-5"], description: "轻量低延迟任务",
+    },
+    {
       id: "claude-opus-5-5",
       label: "Claude Opus 5.5",
       agent: "claude",
-      aliases: ["opus-5.5", "opus5.5", "opus-5-5", "opus"],
-      description: "最新 Opus 5.5，擅长深度推理与复杂工程编码",
+      aliases: ["opus-5.5", "opus5.5", "opus-5-5"],
+      description: "Opus 5.5，擅长深度推理与复杂工程编码",
     },
     {
       id: "claude-fable-5-2",

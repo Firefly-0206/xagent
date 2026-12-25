@@ -36,12 +36,12 @@ xagent doctor
 - 卸载请运行 `npm uninstall -g @firefly26/xagent-cli`。
 - `xagent update --check` 查询 [GitHub 正式版](https://github.com/Firefly-0206/xagent/releases)，不会自动安装。
 
-### 从 GitHub 附件安装 v1.1.1（可选）
+### 从 GitHub 附件安装 v1.1.2（可选）
 
-从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.1.1) 下载 `firefly26-xagent-cli-1.1.1.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
+从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.1.2) 下载 `firefly26-xagent-cli-1.1.2.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
 
 ```bash
-npm install -g ./firefly26-xagent-cli-1.1.1.tgz
+npm install -g ./firefly26-xagent-cli-1.1.2.tgz
 xagent --version
 xagent --help
 xagent doctor
@@ -101,7 +101,7 @@ xagent team --allow-once "为配置加载模块补充参数校验和单元测试
 | 信任此目录 | `/trust allow`，再用 `/mode write` | `xagent trust allow` |
 | 撤销信任 | `/trust revoke`，结束当前会话 | `xagent trust revoke` |
 
-持久信任会记录 `.xagent.json` 的内容摘要。文件新增、修改或删除后需要重新确认。旧版授权下已有配置的项目也要重新确认一次。确认前请检查项目代码、脚本及 `.xagent.json`。交互终端中持久授权后重启才会加载项目配置。写入权限允许助手修改文件和运行命令。只读模式通过各客户端的规划或只读选项实现，不能替代操作系统隔离，也不阻止助手读取项目或向服务商发送上下文。撤销后请停止其他已运行的会话。
+持久信任会记录 `.xagent.json`、`.claude/settings.json`、`.claude/settings.local.json`、`.mcp.json`、`.codex/config.toml` 和 `.codex/hooks.json` 的内容摘要。文件新增、修改或删除后需要重新确认。旧版授权下已有配置的项目也要重新确认一次。确认前请检查项目代码、脚本及 `.xagent.json`。交互终端中持久授权后重启才会加载项目配置。写入权限允许助手修改文件和运行命令。只读模式通过各客户端的规划或只读选项实现，不能替代操作系统隔离，也不阻止助手读取项目或向服务商发送上下文。撤销后请停止其他已运行的会话。
 
 未持久信任时，Claude 只加载用户级设置并启用严格 MCP 配置，单次授权也不会开启项目钩子。Windows 支持直接运行可执行文件及可识别的标准 npm 启动脚本。自定义批处理脚本若无法解析，请改用原生可执行文件。
 
@@ -154,7 +154,7 @@ AGY 的全局 MCP 注册不再写入当前目录。子代理依赖运行时传�
 - `/doctor`：重新检测三端官方 CLI / SDK 状态
 - `/agent <claude|codex|agy>`：切换默认主控模型
 - `/council <问题>`：多模型并行头脑风暴 + 首席架构师综合决策
-- `/subagents [on|off|install-agy]`：管理跨模型子代理 MCP 自动挂载。信任项目后，可用 `/subagents install-agy` 或 `xagent mcp-install` 注册到 Antigravity 配置。
+- `/subagents [on|off|install-agy]`：管理跨模型子代理 MCP 自动挂载。信任项目后，可用 `/subagents install-agy` 或 `xagent mcp-install` 注册到 Antigravity 配置。普通写入不会自动注册。
 - `/review [范围]`：多模型从不同侧重点（架构逻辑、并发安全、接口一致性）交叉审查代码并去重分级汇总
 - `/team <任务>`：三阶段流水线（主控拆解 JSON 子任务 → Git Worktree 独立分支并发或按序编码 → 异构模型交叉验收）。验收按"必须修复 / 建议修复 / 可选"列出问题；有前两类时，会把问题交回负责该子任务的 Agent，在它原来的分支上修复，再复验一次（轮数见 `teamFixRounds`）
 - `/worktree [on|off]`：开关 `/team` 的 Git Worktree 隔离，默认开启，单任务也生效
@@ -250,7 +250,7 @@ AGY 的全局 MCP 注册不再写入当前目录。子代理依赖运行时传�
 
 ## 团队任务的交付与验证
 
-隔离任务需要从 Git 仓库根目录启动并获得授权。在子目录中可使用 `/worktree off`。清理遇到被 Git 忽略的产物（包括 `node_modules`）会保留目录并提示路径，请核对后自行清理。
+隔离任务需要从 Git 仓库根目录启动并获得授权。在子目录中可使用 `/worktree off`。仅当前任务管理的工作树可临时继承项目授权，要求原目录仍受信任且上述配置摘要一致。忽略文件缺失也可能导致摘要不同。自动 Git 操作禁用钩子。清理时遇到被 Git 忽略的产物会保留目录并提示路径，唯一例外是临时试合并中由本次 npm 检查新建且身份匹配的 `node_modules`。
 
 默认情况下，所有子任务从同一个 Git 提交开始，未提交的本地修改不会进入子任务分支。没有初始提交或创建 Worktree 失败时，任务会停止。如需直接在当前目录按序执行，可使用 `/worktree off` 或设置 `useWorktreeForTeam: false`，此时不会试合并或运行下述 npm 检查。
 

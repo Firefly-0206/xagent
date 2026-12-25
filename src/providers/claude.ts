@@ -1,5 +1,4 @@
 import { ProjectAccess } from "../project-access.js";
-import { spawnSync } from "node:child_process";
 import { inferExtraWritableDirs, resolveClaudeBinary } from "../config.js";
 import {
   buildClaudeMcpConfigJson,
@@ -18,7 +17,7 @@ import type {
   TurnUsage,
 } from "../types.js";
 import { claudeUsage } from "./usage.js";
-import { directCommand, runJsonlSubprocess } from "./subprocess.js";
+import { probe, directCommand, runJsonlSubprocess } from "./subprocess.js";
 import { firstLine, markToolCallFailed, toolOutputText } from "./tool-summary.js";
 
 export interface ClaudeParserState {
@@ -30,6 +29,7 @@ export interface ClaudeParserState {
   fullThinking: string;
   toolCalls: ToolCallRecord[];
   errorMessage?: string;
+  separateText?: boolean;
   /** tool_use id -> position in toolCalls, to attach results to their call. */
   toolUseIndex: Map<string, number>;
   /** From the final result's `permission_denials`. */
@@ -112,12 +112,19 @@ export function parseClaudeJsonLine(
 
   if (type === "stream_event" && obj.event && typeof obj.event === "object") {
     const ev = obj.event as Record<string, unknown>;
+    if (ev.type === "message_start") {
+      state.separateText = !!state.fullText;
+      state.emittedStreamText = false;
+      state.emittedStreamThinking = false;
+    }
     if (ev.type === "content_block_delta" && ev.delta && typeof ev.delta === "object") {
       const delta = ev.delta as Record<string, unknown>;
       if (delta.type === "text_delta" && typeof delta.text === "string") {
         state.emittedStreamText = true;
-        state.fullText += delta.text;
-        emit?.({ type: "text", agent: "claude", text: delta.text });
+        const text = (state.separateText ? "\n\n" : "") + delta.text;
+        state.separateText = false;
+        state.fullText += text;
+        emit?.({ type: "text", agent: "claude", text });
       } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
         state.emittedStreamThinking = true;
         state.fullThinking += delta.thinking;
@@ -138,8 +145,9 @@ export function parseClaudeJsonLine(
         state.fullThinking += b.thinking;
         emit?.({ type: "thinking", agent: "claude", text: b.thinking });
       } else if (b.type === "text" && typeof b.text === "string" && !state.emittedStreamText) {
-        state.fullText += b.text;
-        emit?.({ type: "text", agent: "claude", text: b.text });
+        const text = (state.fullText ? "\n\n" : "") + b.text;
+        state.fullText += text;
+        emit?.({ type: "text", agent: "claude", text });
       } else if (b.type === "tool_use" && b.name === "StructuredOutput") {
         // How Claude Code delivers --json-schema answers; not a real action worth showing.
         continue;
@@ -155,6 +163,7 @@ export function parseClaudeJsonLine(
         });
       }
     }
+    state.separateText = !!state.fullText;
     // Reset per-message partial flags for subsequent agentic turns
     state.emittedStreamText = false;
     state.emittedStreamThinking = false;
@@ -202,10 +211,10 @@ export function parseClaudeJsonLine(
       });
     }
     if (obj.is_error === true) {
-      const errText =
-        typeof obj.result === "string"
-          ? obj.result
-          : "Claude Code CLI reported an execution error.";
+      const details = Array.isArray(obj.errors) ? obj.errors.map(e =>
+        typeof e === "string" ? e : typeof e?.message === "string" ? e.message : "") : [];
+      const errText = [typeof obj.result === "string" ? obj.result : "", ...details]
+        .filter(Boolean).join("\n") || "Claude Code CLI reported an execution error.";
       state.errorMessage = errText;
       emit?.({ type: "error", agent: "claude", message: errText });
       return;
@@ -309,7 +318,7 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
     try {
       const env = { ...process.env };
       delete env.CLAUDECODE;
-      const res = spawnSync(...directCommand(bin, ["--version"]), {
+      const res = await probe(...directCommand(bin, ["--version"]), {
         encoding: "utf8",
         timeout: 5000,
         env,
@@ -371,7 +380,7 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
       "--include-partial-messages",
     ];
 
-    const trusted = new ProjectAccess(options.cwd).trusted;
+    const trusted = options.trustLease ? options.trustLease() : new ProjectAccess(options.cwd).trusted;
     if (!trusted) args.push("--setting-sources", "user", "--strict-mcp-config");
 
     const model = options.modelOverride ?? this.activeModel;
@@ -423,9 +432,10 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
     const handoff = isResume
       ? options.systemContext
       : options.newSessionContext ?? options.systemContext;
-    if (handoff) {
-      systemParts.push(handoff);
-    }
+    // A resumed CLI may ignore a new system prompt. Deliver dynamic context with the turn.
+    const prompt = handoff
+      ? `<context_handoff>\n${handoff}\n</context_handoff>\n\n${options.prompt}`
+      : options.prompt;
     if (systemParts.length > 0) {
       args.push("--append-system-prompt", systemParts.join("\n\n"));
     }
@@ -439,13 +449,13 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
         binary: bin,
         args,
         cwd: options.cwd,
-        stdinText: options.prompt,
+        stdinText: prompt,
         signal: options.signal,
         onLine: (line) => parseClaudeJsonLine(line, state, options.onEvent),
       });
 
       const durationMs = Date.now() - startTime;
-      if (state.sessionId && !options.freshSession) {
+      if (state.sessionId && !options.freshSession && !state.errorMessage && outcome.exitCode === 0) {
         this.sessionId = state.sessionId;
       }
 

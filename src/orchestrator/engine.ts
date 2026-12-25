@@ -32,7 +32,7 @@ import {
   REVIEW_JSON_SCHEMA,
   type ReviewReport,
 } from "./review.js";
-import { SharedBlackboard } from "./blackboard.js";
+import { headAndTail, SharedBlackboard } from "./blackboard.js";
 import {
   buildTeamFixPrompt,
   extractTeamVerdict,
@@ -128,6 +128,13 @@ export function extractTeamPlanJson(rawText: string, fallbackAgents: AgentId[]):
 
 /** Validate a planner answer (already parsed) and turn it into safe subtasks. */
 export function normalizeTeamPlan(value: unknown, fallbackAgents: AgentId[]): TeamSubtask[] | undefined {
+  if (!fallbackAgents.length) return undefined;
+  const tasks = (value as { subtasks?: unknown } | null)?.subtasks;
+  if (Array.isArray(tasks) && tasks.length <= 5) {
+    value = { ...value as object, subtasks: tasks.map((sub, index) =>
+      typeof sub?.assignee === "string" && !fallbackAgents.includes(sub.assignee)
+        ? { ...sub, assignee: fallbackAgents[index % fallbackAgents.length] } : sub) };
+  }
   const parsed = TeamPlanSchema.safeParse(value);
   if (!parsed.success) return undefined;
 
@@ -623,7 +630,7 @@ export class OrchestratorEngine {
         `用户问题：\n${prompt}\n`,
         "以下是多个不同模型 Agent 的独立分析结果：",
         ...succeeded.map(
-          (r) => `\n=== ${AGENT_META[r.agent].name} ===\n${r.text.slice(0, 4000)}`
+          (r) => `\n=== ${AGENT_META[r.agent].name} ===\n${headAndTail(r.text, 4000)}`
         ),
         "\n请你作为首席架构师进行客观汇总：",
         "1. **核心共识**：各方一致认同的方案要点；",
@@ -739,6 +746,11 @@ export class OrchestratorEngine {
       (r): r is { res: RunTurnResult; report: ReviewReport } => r.res.ok && r.report !== undefined
     );
 
+    if (succeeded.length === 1 && !signal?.aborted) {
+      const only = succeeded[0];
+      this.blackboard.recordTurn(only.agent, "[Review] " + scopeDesc, warning + only.text, { inNativeSession: false });
+    }
+
     // Every reviewer answered in the schema: merge in code, no extra model call.
     if (succeeded.length >= 2 && structuredReports.length === succeeded.length && !signal?.aborted) {
       const reports = structuredReports.map((r) => ({ agent: r.res.agent, report: r.report }));
@@ -780,7 +792,7 @@ export class OrchestratorEngine {
       const mergePrompt = [
         `请将以下多模型独立 Code Review 报告去重合并为一份结构清晰的最终审查清单（${scopeDesc}）：`,
         ...succeeded.map(
-          (r) => `\n=== Reviewer: ${AGENT_META[r.agent].name} ===\n${r.text.slice(0, 4000)}`
+          (r) => `\n=== Reviewer: ${AGENT_META[r.agent].name} ===\n${headAndTail(r.text, 4000)}`
         ),
         "\n输出要求：按严重程度排序，标注是由哪几个模型共同发现或单独发现的问题，并给出具体修复优先级。",
       ].join("\n");
@@ -836,8 +848,8 @@ export class OrchestratorEngine {
       return false;
     }
 
-    if (this.useWorktree && this.worktrees.isSubdirectory()) {
-      callbacks?.onSystemNote?.("隔离任务需要整个仓库。请从仓库根目录启动并单独授权，或用 /worktree off 在当前目录执行。", "team");
+    if (this.useWorktree && !this.worktrees.canUseWorktrees()) {
+      callbacks?.onSystemNote?.("无法隔离，已停止。请从已有提交的 Git 仓库根目录启动并授权，或用 /worktree off 在当前目录执行。", "team");
       return false;
     }
     return this.writeTurn(() => this.runWritableTeam(task, callbacks, signal, restore), this.useWorktree, callbacks);
@@ -909,7 +921,9 @@ export class OrchestratorEngine {
     if (signal?.aborted) return false;
     const run = { state, store, scheduler };
     if (available.length === 0) {
-      state.reason = "当前没有就绪的官方 Agent CLI/SDK，请先运行 /doctor 查看配置指引。";
+      state.reason = Object.values(this.healthCache ?? {}).some(h => h.available)
+        ? "可用助手额度均已用完，请稍后恢复任务。"
+        : "当前没有就绪的官方 Agent CLI/SDK，请先运行 /doctor 查看配置指引。";
       callbacks?.onSystemNote?.(state.reason, "team");
       return false;
     }
@@ -960,8 +974,9 @@ export class OrchestratorEngine {
       }
 
       // Prefer the CLI-validated structured answer; the text parse covers backends without it.
-      const subtasks: TeamSubtask[] = normalizeTeamPlan(planRes.structured, available) ??
-        extractTeamPlanJson(planRes.text, available) ?? [
+      const plan = normalizeTeamPlan(planRes.structured, available) ?? extractTeamPlanJson(planRes.text, available);
+      if (!plan) callbacks?.onSystemNote?.("规划格式无效，将由规划者执行原始任务。", "team-plan");
+      const subtasks: TeamSubtask[] = plan ?? [
         {
           id: "step-1",
           title: "执行核心任务实现",
@@ -1316,6 +1331,7 @@ export class OrchestratorEngine {
         const res = await this.runSavedStep(run, sub, "exec", callbacks, {
           prompt: `${sub.prompt}\n\n注意：请只修改与你负责模块相关的文件（参考：${(sub.filesHint ?? []).join(", ") || "按需"}）。`,
           cwd: lease.path,
+          trustLease: () => this.access?.trustsLease(lease.path) ?? false,
           mode: "write",
           freshSession: true,
           signal,
@@ -1422,6 +1438,7 @@ export class OrchestratorEngine {
             const res = await this.runSavedStep(run, sub, "fix", callbacks, {
               prompt: `${buildTeamFixPrompt(task, sub, issues)}\n\n注意：请只修改与你负责模块相关的文件（参考：${(sub.filesHint ?? []).join(", ") || "按需"}）。`,
               cwd: lease.path,
+              trustLease: () => this.access?.trustsLease(lease.path) ?? false,
               mode: "write",
               freshSession: true,
               signal,
@@ -1523,7 +1540,15 @@ export class OrchestratorEngine {
       onEvent: withoutAnswerText(callbacks?.onStreamEvent),
     }, opts => this.providers[reviewer].runTurn(opts));
 
-    if (verifyRes.permissionDenials?.length) {
+    const denied = verifyRes.permissionDenials ?? [];
+    const previous = verifyRes.priorPermissionDenials?.length ?? 0;
+    // A refused optional web lookup need not invalidate a complete local review.
+    // Never discount a denied read, or an unknown tool in the final attempt.
+    const blocked = denied.some(({ toolName }, index) =>
+      !/^(WebSearch|WebFetch)$/i.test(toolName) &&
+      (index >= previous || !/^(Bash|PowerShell|run_command|command)$/i.test(toolName)));
+    if (denied.length && !blocked) callbacks?.onSystemNote?.("验收存在早期命令或可选联网操作被拒，已保留记录。", "team-verify");
+    if (blocked) {
       callbacks?.onSystemNote?.("验收时有操作被拒绝，无法确认通过。", "team-verify");
       callbacks?.onAgentResult?.({ ...verifyRes, ok: false, error: "验收权限不足", notStreamed: true }, "team-verify");
       return undefined;

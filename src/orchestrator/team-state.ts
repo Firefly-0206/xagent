@@ -1,5 +1,6 @@
+import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
@@ -49,9 +50,21 @@ const checkpoint = z.object({
 });
 export type TeamState = z.infer<typeof checkpoint>;
 
-function alive(pid: number): boolean {
-  try { process.kill(pid, 0); return true; }
+/** PID reuse is possible. Only reclaim a live PID when its process started after the record. */
+function alive(pid: number, recordedAt: number): boolean {
+  try { process.kill(pid, 0); }
   catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+  if (pid === process.pid) return Date.now() - process.uptime() * 1000 <= recordedAt + 2000;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return true;
+  try {
+    const options = { encoding: "utf8" as const, timeout: 2500, windowsHide: true, env: { ...process.env, LC_ALL: "C" } };
+    const started = process.platform === "win32"
+      ? Number(execFileSync(join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+          ["-NoProfile", "-NonInteractive", "-Command", "[DateTimeOffset]::new((Get-Process -Id " + pid + ").StartTime).ToUnixTimeMilliseconds()"], options))
+      : Date.parse(execFileSync(process.platform === "darwin" ? "/bin/ps" : "/usr/bin/ps", ["-p", String(pid), "-o", "lstart="], options).trim());
+    return !Number.isFinite(started) || started <= recordedAt + 2000;
+  } catch { return true; }
+
 }
 
 /** Per-project journal outside the checkout. Never accept a worktree path from JSON. */
@@ -84,7 +97,7 @@ export class TeamStore {
   private read(id: string): TeamState {
     const state = checkpoint.parse(JSON.parse(readFileSync(join(this.dir, id + ".json"), "utf8")));
     if (state.cwd !== this.root || state.id !== id) throw new Error("任务与当前项目不匹配");
-    if (state.status === "running" && !alive(state.pid)) state.status = "paused";
+    if (state.status === "running" && !alive(state.pid, state.updated)) state.status = "paused";
     return state;
   }
 
@@ -144,7 +157,7 @@ export class TeamStore {
     const lock = join(this.dir, state.id + ".lock");
     if (existsSync(lock)) {
       const pid = Number(readFileSync(lock, "utf8"));
-      if (!Number.isSafeInteger(pid) || pid <= 0 || alive(pid)) throw new Error("任务正在运行。");
+      if (!Number.isSafeInteger(pid) || pid <= 0 || alive(pid, statSync(lock).mtimeMs)) throw new Error("任务正在运行。");
       unlinkSync(lock);
     }
     writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });

@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, relative, isAbsolute, sep, resolve } from "node:path";
+import { dirname, join, relative, isAbsolute, sep, resolve } from "node:path";
 
 export function within(root: string, path: string): boolean {
   const rel = relative(root, path);
@@ -43,13 +43,32 @@ export class ProjectAccess {
     this.file = join(this.dir, "trust.json");
   }
 
-  private configFingerprint(): string {
+  private configFingerprint(root = this.root): string {
+    const fingerprint = (path: string) => {
+      try {
+        const file = join(root, path);
+        const canonical = realpathSync(file);
+        if (canonical !== file) throw new Error("请先检查配置文件链接：" + file);
+        return createHash("sha256").update(readFileSync(file)).digest("hex");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
+        throw error;
+      }
+    };
+    const base = fingerprint(".xagent.json");
+    const extra = [".claude/settings.json", ".claude/settings.local.json", ".mcp.json",
+      ".codex/config.toml", ".codex/hooks.json"].map(fingerprint);
+    return extra.every(x => x === "absent") ? base : JSON.stringify([base, ...extra]);
+  }
+
+  /** Only for leases selected by the engine. Never persist a grant for a checkout. */
+  trustsLease(path: string): boolean {
     try {
-      return createHash("sha256").update(readFileSync(join(this.root, ".xagent.json"))).digest("hex");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
-      throw error;
-    }
+      const parent = join(this.root, ".xagent", "worktrees");
+      const child = realpathSync(path);
+      return this.trusted && dirname(child) === parent && realpathSync(parent) === parent &&
+        this.configFingerprint(child) === this.configFingerprint();
+    } catch { return false; }
   }
 
   get trusted(): boolean {

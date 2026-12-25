@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { SharedBlackboard } from "../src/orchestrator/blackboard.js";
 import { TeamStore } from "../src/orchestrator/team-state.js";
+import { modulesIdentity } from "../src/orchestrator/team-checks.js";
 import { WorktreeManager } from "../src/orchestrator/worktree.js";
 import { runJsonlSubprocess } from "../src/providers/subprocess.js";
 
@@ -173,3 +174,48 @@ it.skipIf(process.platform !== "win32")("passes Windows npm shim arguments liter
     await expect(runJsonlSubprocess({ binary, args, cwd, onLine: () => {} })).rejects.toThrow("批处理");
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
+
+it("finishes after a CLI exits despite inherited pipes and drains its final record", async () => {
+  const lines: string[] = [];
+  const pending = child(`
+    const bg = require("child_process").spawn(process.execPath, ["-e", "setTimeout(()=>{}, 4500)"], {stdio:"inherit"});
+    bg.unref();
+    process.stdout.write("trailing");
+    process.exitCode = 3;
+  `, { onLine: line => lines.push(line) });
+  const result = await pending;
+  expect(result.exitCode).toBe(3);
+  expect(lines).toEqual(["trailing"]);
+}, 3500);
+
+it("recovers only its missing checkout and avoids project hooks on automatic commits", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "xa-lease-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, windowsHide: true, encoding: "utf8" });
+  try {
+    git("init", "-q");
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.org");
+    writeFileSync(join(cwd, ".gitignore"), "node_modules/\n");
+    git("add", ".");
+    git("commit", "-qm", "init");
+    writeFileSync(join(cwd, ".git", "hooks", "pre-commit"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const mgr = new WorktreeManager(cwd);
+    const original = mgr.createLease("test", "claude")!;
+    rmSync(original.path, { recursive: true, force: true });
+    const restored = mgr.restoreLease(original.id, original.agent, original.baseSha);
+    writeFileSync(join(restored.path, "file.txt"), "saved");
+    const change = mgr.finalizeLease(restored, "auto");
+    expect(change.error).toBeUndefined();
+    let integration = "";
+    const report = await mgr.integrate([change], async dir => {
+      integration = dir;
+      mkdirSync(join(dir, "node_modules"));
+      writeFileSync(join(dir, "node_modules", "generated"), "x");
+      return { ok: true, installedModules: modulesIdentity(dir), message: "ok" };
+    });
+    expect(report.ok).toBe(true);
+    expect(existsSync(integration)).toBe(false);
+    expect(git("show", original.branchName + ":file.txt")).toBe("saved");
+    expect(git("config", "user.name").trim()).toBe("Test");
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+}, 20000);

@@ -1,5 +1,12 @@
 import { AGENT_META, type AgentId } from "../types.js";
 
+/** Keep the opening context and the final conclusion within a fixed budget. */
+export function headAndTail(value: string, limit: number): string {
+  if (value.length <= limit) return value;
+  const half = Math.floor((limit - 5) / 2);
+  return value.slice(0, half) + "\n...\n" + value.slice(half + 5 - limit);
+}
+
 export interface BlackboardEntry {
   seq: number;
   userPrompt: string;
@@ -49,14 +56,11 @@ export class SharedBlackboard {
     const inNativeSession = options.inNativeSession ?? true;
     this.seqCounter += 1;
     if (!this.maxChars) return;
-    const trimmedResponse =
-      responseText.length > 1800
-        ? `${responseText.slice(0, 1797)}...`
-        : responseText;
+    const trimmedResponse = headAndTail(responseText, 1800);
 
     this.entries.push({
       seq: this.seqCounter,
-      userPrompt: userPrompt.length > 600 ? `${userPrompt.slice(0, 597)}...` : userPrompt,
+      userPrompt: headAndTail(userPrompt, 600),
       agent,
       responseSummary: trimmedResponse,
       timestamp: Date.now(),

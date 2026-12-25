@@ -1,4 +1,4 @@
-import { execFile, spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -6,7 +6,6 @@ import { fileURLToPath } from "node:url";
 import { inferExtraWritableDirs, resolveAgyBinary, resolvePythonBinary } from "../config.js";
 import {
   buildSubagentSystemHint,
-  ensureAgyCliMcpRegistered,
 } from "../mcp/subagent-config.js";
 import { resolveAgyCliModelFlag } from "../models.js";
 import type {
@@ -22,7 +21,7 @@ import type {
   TurnUsage,
 } from "../types.js";
 import { addUsage, agyUsage } from "./usage.js";
-import { directCommand, isCmdBatchFile, killProcessSafely, runJsonlSubprocess } from "./subprocess.js";
+import { probe, trackChild, directCommand, isCmdBatchFile, killProcessSafely, runJsonlSubprocess } from "./subprocess.js";
 import { parseJsonLoose } from "./structured.js";
 import {
   AGY_FALLBACK_MODEL,
@@ -525,7 +524,7 @@ export class AntigravityAdapter implements ProviderAdapter {
     this.quotaSwitch = {
       from: group,
       model: AGY_FALLBACK_MODEL[other],
-      until: mine.resetsAt ?? parseQuotaReset(first.error ?? ""),
+      until: mine.resetsAt ?? parseQuotaReset(first.error ?? "") ?? new Date(Date.now() + 30 * 60_000),
     };
     const second = await this.runSwitched(agyBin, options, this.quotaSwitch);
     return {
@@ -591,10 +590,10 @@ export class AntigravityAdapter implements ProviderAdapter {
     }
   }
 
-  private checkPythonSdk(pythonBin: string): { ok: boolean; version?: string } {
+  private async checkPythonSdk(pythonBin: string): Promise<{ ok: boolean; version?: string }> {
     if (!existsSync(BRIDGE_SCRIPT_PATH)) return { ok: false };
     try {
-      const res = spawnSync(pythonBin, [BRIDGE_SCRIPT_PATH, "--check"], {
+      const res = await probe(pythonBin, [BRIDGE_SCRIPT_PATH, "--check"], {
         encoding: "utf8",
         timeout: 6000,
         windowsHide: true,
@@ -617,7 +616,7 @@ export class AntigravityAdapter implements ProviderAdapter {
     const agyBin = resolveAgyBinary(this.configuredAgyBinary);
     if (agyBin) {
       try {
-        const res = spawnSync(...directCommand(agyBin, ["--version"]), {
+        const res = await probe(...directCommand(agyBin, ["--version"]), {
           encoding: "utf8",
           timeout: 5000,
           windowsHide: true,
@@ -638,9 +637,13 @@ export class AntigravityAdapter implements ProviderAdapter {
       }
     }
 
+    if (this.configuredAgyBinary) {
+      return { agent: "agy", available: false, backend: "agy CLI",
+        readyMessage: "指定的 agy CLI 不可用，请检查配置路径和执行权限。" };
+    }
     // 2. PRIORITY 2: Official `google-antigravity` Python SDK (requires GEMINI_API_KEY)
     const pythonBin = resolvePythonBinary(this.configuredPythonBinary);
-    const sdkInstalled = pythonBin ? this.checkPythonSdk(pythonBin) : { ok: false };
+    const sdkInstalled = pythonBin ? await this.checkPythonSdk(pythonBin) : { ok: false };
 
     if (pythonBin && sdkInstalled.ok && hasGeminiApiKey()) {
       return {
@@ -686,10 +689,6 @@ export class AntigravityAdapter implements ProviderAdapter {
     const canMountSubagents =
       options.allowSubagents === true &&
       Number(process.env.XAGENT_SUBAGENT_DEPTH || "0") === 0;
-
-    if (canMountSubagents && options.mode === "write") {
-      ensureAgyCliMcpRegistered(agyBin, options.cwd);
-    }
 
     const contextBlocks: string[] = [];
     // A fresh or first conversation has never seen the hint, even if an older id is cached.
@@ -908,6 +907,7 @@ export class AntigravityAdapter implements ProviderAdapter {
         text: second.ok || second.text.trim() ? second.text : first.text,
         thinking: [first.thinking, second.thinking].filter(Boolean).join("\n"),
         toolCalls: [...first.toolCalls, ...second.toolCalls],
+        priorPermissionDenials: first.permissionDenials,
         permissionDenials: [...(first.permissionDenials ?? []), ...(second.permissionDenials ?? [])],
         sessionId: second.sessionId ?? first.sessionId,
         durationMs: first.durationMs + second.durationMs,
@@ -973,12 +973,9 @@ export class AntigravityAdapter implements ProviderAdapter {
   ): Promise<DaemonHandle> {
     if (signal?.aborted) throw Error("已取消执行");
     const args = [BRIDGE_SCRIPT_PATH, "--daemon", "--mode", mode, "--cwd", cwd];
-    if (model) {
-      args.push("--model", model);
-    }
-    if (effort) {
-      args.push("--effort", effort);
-    }
+    const resolved = resolveAgyCliModelFlag(model, effort);
+    if (resolved.modelArg) args.push("--model", resolved.modelArg);
+    if (resolved.effortArg) args.push("--effort", resolved.effortArg);
     if (systemContext) {
       args.push("--system", systemContext);
     }
@@ -991,6 +988,7 @@ export class AntigravityAdapter implements ProviderAdapter {
       windowsHide: true,
     });
 
+    trackChild(child);
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdin.on("error", () => killProcessSafely(child));
@@ -1304,9 +1302,14 @@ export class AntigravityAdapter implements ProviderAdapter {
       return this.runWithQuotaSwitch(agyBin, options);
     }
 
+    if (this.configuredAgyBinary) {
+      const error = "指定的 agy CLI 不可用，请检查配置路径和执行权限。";
+      options.onEvent?.({ type: "error", agent: "agy", message: error });
+      return { agent: "agy", ok: false, text: "", thinking: "", toolCalls: [], durationMs: Date.now() - startTime, error };
+    }
     // 2. Fall back to Python SDK only if GEMINI_API_KEY is configured
     const pythonBin = resolvePythonBinary(this.configuredPythonBinary);
-    if (pythonBin && hasGeminiApiKey() && this.checkPythonSdk(pythonBin).ok) {
+    if (pythonBin && hasGeminiApiKey() && (await this.checkPythonSdk(pythonBin)).ok) {
       return this.runViaPythonSdk(pythonBin, options);
     }
 

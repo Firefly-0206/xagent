@@ -120,6 +120,8 @@ export interface RunTurnOptions {
    */
   outputSchema?: Record<string, unknown>;
   allowSubagents?: boolean;
+  /** In-memory check supplied only for managed team worktrees. */
+  trustLease?: () => boolean;
   modelOverride?: string;
   effortOverride?: EffortLevel;
   onEvent?: (event: StreamEvent) => void;
@@ -164,6 +166,8 @@ export interface RunTurnResult {
    * answered) while the work it was asked to do never happened.
    */
   permissionDenials?: PermissionDenial[];
+  /** Denials before an automatic follow-up, already included above. */
+  priorPermissionDenials?: PermissionDenial[];
   usage?: TurnUsage;
   /** Produced by XAgent itself (e.g. the code-merged review): nothing was streamed, so show `text`. */
   notStreamed?: boolean;

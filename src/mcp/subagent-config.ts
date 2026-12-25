@@ -72,6 +72,8 @@ export function buildCodexMcpArgs(params: {
   const launch = resolveSubagentServerLaunch();
   return [
     "-c",
+    "mcp_servers.xagent_subagents.tool_timeout_sec=600",
+    "-c",
     `mcp_servers.xagent_subagents.command=${JSON.stringify(launch.command)}`,
     "-c",
     `mcp_servers.xagent_subagents.args=${JSON.stringify(launch.args)}`,

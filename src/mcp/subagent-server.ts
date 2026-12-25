@@ -336,6 +336,7 @@ export async function startStdioSubagentServer(): Promise<void> {
   // Closing the SDK transport aborts all outstanding tool request signals.
   const close = () => { void server.close(); };
   process.stdin.once("end", close);
+  process.once("SIGHUP", close);
   process.once("SIGTERM", close);
   process.once("SIGINT", close);
 }

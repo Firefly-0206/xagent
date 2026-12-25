@@ -22,7 +22,7 @@ import { parseJsonLoose } from "../src/providers/structured.js";
 import type { AgentId, ProviderAdapter, RunTurnOptions, RunTurnResult } from "../src/types.js";
 
 // ---- capture what the adapters would launch, without launching anything
-const spawned: Array<{ binary: string; args: string[] }> = [];
+const spawned: Array<{ binary: string; args: string[]; stdinText?: string }> = [];
 let scriptedLines: string[] = [];
 let exitCode = 0;
 const syncCalls: string[][] = [];
@@ -31,8 +31,8 @@ vi.mock("../src/providers/subprocess.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/providers/subprocess.js")>();
   return {
     ...actual,
-    runJsonlSubprocess: async (o: { binary: string; args: string[]; onLine: (l: string) => void }) => {
-      spawned.push({ binary: o.binary, args: o.args });
+    runJsonlSubprocess: async (o: { binary: string; args: string[]; stdinText?: string; onLine: (l: string) => void }) => {
+      spawned.push({ binary: o.binary, args: o.args, stdinText: o.stdinText });
       for (const l of scriptedLines) o.onLine(l);
       return { exitCode, stderr: "", aborted: false };
     },
@@ -582,4 +582,30 @@ it("aborts an idle provider and reports the timeout", async () => {
   guardTurns(p, 30);
   const result = await p.runTurn({ mode: "readonly", prompt: "x", cwd: "." });
   expect(result.error).toContain("空闲");
+});
+
+it("sends new context on Claude resume and clears lost sessions reported in errors", async () => {
+  const claude = new ClaudeCodeAdapter();
+  guardTurns(claude);
+  const turn = { cwd: ".", mode: "readonly", prompt: "next" } as const;
+  scriptedLines = ['{"type":"result","session_id":"old","result":"ok"}'];
+  await claude.runTurn(turn);
+  scriptedLines = ['{"type":"result","is_error":true,"errors":["No conversation found with session ID: old"]}'];
+  const failed = await claude.runTurn({ ...turn, systemContext: "handoff", newSessionContext: "full" });
+  expect(spawned[1].args).toContain("--resume");
+  expect(spawned[1].stdinText).toContain("handoff");
+  expect(spawned[1].stdinText).toContain("next");
+  expect(failed.error).toContain("No conversation");
+  expect(claude.getSessionId()).toBeUndefined();
+  expect(spawned).toHaveLength(2);
+});
+
+it("records a single successful review for the next native turn", async () => {
+  const engine = new OrchestratorEngine({ cwd: process.cwd(), config, providers: {
+    claude: provider("claude", () => ({ text: "single finding" })),
+    codex: provider("codex", () => ({ ok: false })),
+    agy: provider("agy", () => ({ ok: false })),
+  }});
+  await engine.runCrossReview("mock");
+  expect(engine.blackboard.buildDeltaHandoff("claude")).toContain("single finding");
 });

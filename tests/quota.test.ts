@@ -279,3 +279,11 @@ it("recognizes explicit offsets and named reset zones", () => {
   expect(parseQuotaReset("resets 3pm (Unknown/Zone)", now)).toBeUndefined();
   expect(isQuotaError("usage_limit_reached")).toBe(true);
 });
+
+it("recognizes long units and try-again clock prompts", () => {
+  const now = new Date(2026, 0, 1, 1);
+  expect(parseQuotaReset("3 days 4 hours", now)?.getTime()).toBe(now.getTime() + 76 * 3600000);
+  expect(parseQuotaReset("3:14 PM", now)).toEqual(new Date(2026, 0, 1, 15, 14));
+  expect(parseQuotaReset("Resets in 3 days 4 hours", now)?.getTime()).toBe(now.getTime() + 76 * 3600000);
+  expect(parseQuotaReset("Try again at 3:14 PM", now)).toEqual(new Date(2026, 0, 1, 15, 14));
+});

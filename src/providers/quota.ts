@@ -32,7 +32,8 @@ export function isQuotaError(message: string | undefined): boolean {
 /** Best-effort reset time from a quota message; undefined when the message gives none. */
 export function parseQuotaReset(message: string, now: Date = new Date()): Date | undefined {
   // "Resets in 48h37m59s", "resets in 2d 3h", "resets in 45m"
-  const rel = /resets?\s+in\s+((?:\d+\s*[dhms]\s*)+)/i.exec(message);
+  const normalized = message.replace(/(\d)\s*(days?|hours?|minutes?|seconds?)\b/gi, (_, n, unit) => n + unit[0]);
+  const rel = /(?:resets?\s+in\s+|^\s*(?=(?:\d+\s*[dhms]\s*)+$))((?:\d+\s*[dhms]\s*)+)/i.exec(normalized);
   if (rel) {
     let ms = 0;
     for (const m of rel[1].matchAll(/(\d+)\s*([dhms])/gi)) {
@@ -55,7 +56,7 @@ export function parseQuotaReset(message: string, now: Date = new Date()): Date |
   }
 
   // "resets 3pm", "resets at 3:30 PM" (local time; the next such moment)
-  const clock = /resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i.exec(message);
+  const clock = /(?:(?:resets?|try again|available again)\s+(?:at\s+)?|^\s*)(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i.exec(message);
   if (clock) {
     if (Number(clock[1]) < 1 || Number(clock[1]) > 12 || Number(clock[2] ?? 0) > 59) return undefined;
     let hour = Number(clock[1]) % 12;

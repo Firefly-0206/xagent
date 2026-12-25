@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process";
 
 export interface SpawnJsonlOptions {
   binary: string;
@@ -35,6 +35,45 @@ export function directCommand(binary: string, args: string[]): [string, string[]
     }
   }
   throw new Error("无法安全启动此批处理文件，请配置 .exe 或标准 npm 启动脚本：" + binary);
+}
+
+/** Track only processes launched by this instance. */
+const running = new Set<ChildProcess>();
+export function trackChild(child: ChildProcess): void {
+  if (running.size === 0) process.once("exit", reapOnExit);
+  running.add(child);
+  const remove = () => {
+    running.delete(child);
+    if (!running.size) process.off("exit", reapOnExit);
+  };
+  child.once("exit", remove);
+  child.once("error", remove);
+}
+
+export function stopChildren(): void {
+  for (const child of running) killProcessSafely(child);
+}
+
+// The exit event cannot wait for asynchronous cleanup.
+export function reapOnExit(): void {
+  for (const child of running) {
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) continue;
+    try {
+      if (process.platform === "win32") {
+        spawnSync(resolve(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe"),
+          ["/pid", String(child.pid), "/t", "/f"], { windowsHide: true, stdio: "ignore", timeout: 2000 });
+      } else process.kill(-child.pid, "SIGKILL");
+    } catch { /* already exited */ }
+  }
+}
+
+export function probe(binary: string, args: string[], options: {
+  encoding: "utf8"; timeout: number; windowsHide: boolean; env?: NodeJS.ProcessEnv;
+}): Promise<{ status: number; stdout: string; stderr: string }> {
+  return new Promise(resolve => {
+    execFile(binary, args, { ...options, killSignal: "SIGKILL", maxBuffer: 256 * 1024 },
+      (error, stdout, stderr) => resolve({ status: error ? 1 : 0, stdout, stderr }));
+  });
 }
 
 const stopping = new WeakSet<ChildProcess>();
@@ -96,6 +135,16 @@ export async function runJsonlSubprocess(
       windowsHide: true,
     });
 
+    trackChild(child);
+    // Inherited descriptors may outlive the CLI. Drain buffered records before closing.
+    let drain: NodeJS.Timeout | undefined;
+    child.once("exit", () => {
+      drain = setTimeout(() => {
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, 350);
+    });
     let aborted = false;
     let deadline: NodeJS.Timeout | undefined;
     let stdoutBuffer = "";
@@ -143,12 +192,14 @@ export async function runJsonlSubprocess(
     });
 
     child.on("error", (err) => {
+      clearTimeout(drain);
       clearTimeout(deadline);
       if (signal) signal.removeEventListener("abort", onAbort);
       reject(err);
     });
 
     child.on("close", (code) => {
+      clearTimeout(drain);
       clearTimeout(deadline);
       if (signal) signal.removeEventListener("abort", onAbort);
       const trailing = stdoutBuffer.trim();

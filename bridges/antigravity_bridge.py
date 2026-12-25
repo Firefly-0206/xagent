@@ -116,12 +116,11 @@ async def run_daemon(
         kwargs["capabilities"] = CapabilitiesConfig()
 
     resolved_model = model_name.strip()
-    if resolved_model and effort_level and resolved_model != "Orchestrator":
-        # Support Gemini 4 effort tier suffix if user didn't already include one
-        mapped_effort = "xhigh" if effort_level == "max" else effort_level
-        if not any(resolved_model.endswith(f"-{lvl}") for lvl in ("low", "medium", "high", "xhigh")):
-            # Try passing explicit model name; keep clean model id for SDK compatibility
-            pass
+    if resolved_model and effort_level and not resolved_model.endswith(("-low", "-medium", "-high", "-xhigh")):
+        if resolved_model in ("gemini-4-carbon", "claude-opus-5-5", "claude-sonnet-5-5"):
+            resolved_model += "-" + (effort_level if effort_level in ("low", "medium") else "high")
+        elif resolved_model in ("gemini-4-neon", "gemini-4-hydrogen"):
+            resolved_model += "-" + ("xhigh" if effort_level == "max" else effort_level)
 
     if resolved_model:
         kwargs["model"] = resolved_model

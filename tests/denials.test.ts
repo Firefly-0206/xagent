@@ -146,6 +146,21 @@ describe("engine handling of refused work", () => {
     expect(writes).toBe(2);
   });
 
+  it.each([
+    ["Read", false, false], ["Read", true, false], ["Bash", true, true],
+    ["Bash", false, false], ["WebSearch", false, true],
+  ] as const)("checks verifier denial %s, previous attempt %s", async (toolName, previous, expected) => {
+    const refused = [{ toolName, detail: "example" }];
+    const engine = engineWith({
+      claude: provider("claude", o => o.prompt.startsWith("原始需求")
+        ? { text: '{"summary":"reviewed","issues":[]}', permissionDenials: refused, priorPermissionDenials: previous ? refused : [] }
+        : { text: planText }),
+      codex: provider("codex", () => ({ text: "done" })),
+      agy: provider("agy", () => ({ text: "done" })),
+    }, { smartScheduling: false });
+    expect(await engine.runTeamWorkflow("verify")).toBe(expected);
+  });
+
   it("skips verification when no subtask got done", async () => {
     const claudeCalls: RunTurnOptions[] = [];
     const engine = engineWith({

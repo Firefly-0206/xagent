@@ -2,7 +2,8 @@ import { savePrivate } from "./project-access.js";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import { accessSync, constants, statSync } from "node:fs";
+import { delimiter, isAbsolute } from "node:path";
 import { z } from "zod";
 import { kinds } from "./orchestrator/scheduler.js";
 import type { AgentId, EffortLevel } from "./types.js";
@@ -141,34 +142,23 @@ export function saveUserPreferences(patch: {
 }
 
 function whichBinary(names: string[]): string | undefined {
-  const isWin = process.platform === "win32";
-  const locator = isWin ? "where.exe" : "which";
+  // Never search the project itself via implicit or relative PATH entries.
+  const dirs = (process.env.PATH ?? "").split(delimiter).map(p => p.replace(/^"|"$/g, "")).filter(isAbsolute);
   for (const name of names) {
-    try {
-      const res = spawnSync(locator, [name], {
-        cwd: homedir(),
-        encoding: "utf8",
-        timeout: 3000,
-        windowsHide: true,
-      });
-      if (res.status === 0 && res.stdout) {
-        const firstLine = res.stdout
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .find((l) => l.length > 0);
-        if (firstLine) {
-          return firstLine;
-        }
-      }
-    } catch {
-      // ignore and continue checking fallbacks
+    for (const dir of dirs) {
+      const path = join(dir, name);
+      try {
+        if (!statSync(path).isFile()) continue;
+        accessSync(path, constants.X_OK);
+        return path;
+      } catch { /* continue searching PATH */ }
     }
   }
   return undefined;
 }
 
 export function resolveClaudeBinary(configured?: string): string | undefined {
-  if (configured && existsSync(configured)) return configured;
+  if (configured) return existsSync(configured) ? configured : undefined;
   const home = homedir();
   const candidates =
     process.platform === "win32"
@@ -192,7 +182,7 @@ export function resolveClaudeBinary(configured?: string): string | undefined {
 }
 
 export function resolveCodexBinary(configured?: string): string | undefined {
-  if (configured && existsSync(configured)) return configured;
+  if (configured) return existsSync(configured) ? configured : undefined;
   const home = homedir();
   const candidates =
     process.platform === "win32"
@@ -211,7 +201,7 @@ export function resolveCodexBinary(configured?: string): string | undefined {
 }
 
 export function resolveAgyBinary(configured?: string): string | undefined {
-  if (configured && existsSync(configured)) return configured;
+  if (configured) return existsSync(configured) ? configured : undefined;
   const home = homedir();
   const candidates =
     process.platform === "win32"
@@ -243,7 +233,7 @@ export function resolveAgyBinary(configured?: string): string | undefined {
 }
 
 export function resolvePythonBinary(configured?: string): string | undefined {
-  if (configured && existsSync(configured)) return configured;
+  if (configured) return existsSync(configured) ? configured : undefined;
   const foundInPath = whichBinary(
     process.platform === "win32" ? ["python.exe", "python"] : ["python3", "python"]
   );

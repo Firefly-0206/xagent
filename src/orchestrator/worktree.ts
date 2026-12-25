@@ -1,8 +1,8 @@
-import type { IntegrationResult } from "./team-checks.js";
+import { modulesIdentity, type IntegrationResult } from "./team-checks.js";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { AgentId } from "../types.js";
 
 export interface WorktreeLease {
@@ -44,7 +44,7 @@ const FALLBACK_IDENTITY = ["-c", "user.name=xagent", "-c", "user.email=xagent@lo
 
 function runGit(cwd: string, args: string[]): { ok: boolean; stdout: string; stderr: string } {
   try {
-    const res = spawnSync("git", args, {
+    const res = spawnSync("git", ["-c", "core.hooksPath=/dev/null", ...args], {
       cwd,
       encoding: "utf8",
       timeout: 30000,
@@ -125,7 +125,20 @@ export class WorktreeManager {
         !runGit(this.rootCwd, ["merge-base", "--is-ancestor", tip, "refs/heads/" + branchName]).ok) throw fail();
     mkdirSync(this.baseDir, { recursive: true });
     if (realpathSync(this.baseDir) !== join(realpathSync(this.rootCwd), ".xagent", "worktrees")) throw fail();
-    if (!existsSync(path) && !runGit(this.rootCwd, ["worktree", "add", path, branchName]).ok) throw fail();
+    if (!existsSync(path)) {
+      const list = runGit(this.rootCwd, ["worktree", "list", "--porcelain", "-z"]);
+      if (!list.ok) throw fail();
+      const registrations = list.stdout.split("\0\0").map(row => row.split("\0"))
+        .filter(fields => fields.includes("branch refs/heads/" + branchName));
+      const stale = registrations[0];
+      // Git may record Windows short names or macOS /private paths. Only the parent still exists.
+      const registered = stale && resolve(stale[0].slice(9));
+      if (stale && (registrations.length !== 1 || !stale[0].startsWith("worktree ") ||
+          basename(registered) !== id || realpathSync.native(dirname(registered)) !== realpathSync.native(this.baseDir) ||
+          !stale.some(field => field.startsWith("prunable")) ||
+          stale.some(field => field.startsWith("locked")))) throw fail();
+      if (!runGit(this.rootCwd, ["worktree", "add", ...(stale ? ["--force"] : []), path, branchName]).ok) throw fail();
+    }
     const common = (dir: string) => runGit(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).stdout;
     const gitDir = common(this.rootCwd);
     if (!gitDir || realpathSync(path) !== join(realpathSync(this.baseDir), id) ||
@@ -158,14 +171,14 @@ export class WorktreeManager {
         }
       }
       const result = await check(temp.path);
-      return { ok: result.ok, message: `试合并成功（基线 ${first.baseSha.slice(0, 8)}，${branches.length} 个分支）。${result.message}` };
+      return { ...result, message: `试合并成功（基线 ${first.baseSha.slice(0, 8)}，${branches.length} 个分支）。${result.message}` };
     };
     let result: IntegrationResult;
     try { result = await rehearse(); }
     catch (err) { result = { ok: false, message: String(err) }; }
     this.removeLease(temp, true, true, reason => {
       result.message += "\n保留集成目录 " + temp.path + "：" + reason;
-    });
+    }, result.installedModules);
     return result;
   }
 
@@ -178,6 +191,7 @@ export class WorktreeManager {
     }
 
     mkdirSync(this.baseDir, { recursive: true });
+    if (realpathSync(this.baseDir) !== join(realpathSync(this.rootCwd), ".xagent", "worktrees")) return undefined;
     this.excludeFromMainRepo();
 
     const safeId = `${sanitizeRefSegment(taskId)}-${agent}-${randomBytes(6).toString("hex")}`;
@@ -281,18 +295,26 @@ export class WorktreeManager {
     }
   }
 
-  public removeLease(lease: WorktreeLease, deleteBranch = false, disposable = false, note?: (reason: string) => void): boolean {
+  public removeLease(lease: WorktreeLease, deleteBranch = false, disposable = false, note?: (reason: string) => void, installedModules?: string): boolean {
     // Only the temporary integration tree may contain intentional merge conflicts.
     // Respect Git locks and late edits. Never prune unrelated worktrees or delete a path behind Git's back.
     if (!/^[A-Za-z0-9_-]+$/.test(lease.id) || lease.path !== join(this.baseDir, lease.id) ||
         lease.branchName !== "xagent/" + lease.id) return false;
     // Even non-forced Git removal silently deletes ignored outputs.
     const ignored = runGit(lease.path, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]);
-    if (!ignored.ok || ignored.stdout) {
-      const files = ignored.stdout.split("\0").filter(Boolean);
+    const generated = disposable && installedModules && modulesIdentity(lease.path) === installedModules;
+    const files = ignored.stdout.split("\0").filter(file => file && !(generated && file === "node_modules/"));
+    if (!ignored.ok || files.length) {
       note?.(ignored.ok ? "含 Git 忽略的文件或目录：" + files.slice(0, 12).map(f => JSON.stringify(f)).join("、") +
         (files.length > 12 ? " 等 " + files.length + " 项" : "") : "无法检查忽略文件");
       return false;
+    }
+    if (disposable) {
+      const others = runGit(lease.path, ["ls-files", "--others", "--exclude-standard", "--directory", "-z"]);
+      if (!others.ok || others.stdout.split("\0").some(file => file && !(generated && file === "node_modules/"))) {
+        note?.("存在未跟踪文件或无法检查 Git 状态");
+        return false;
+      }
     }
     const args = ["worktree", "remove", ...(disposable ? ["--force"] : []), lease.path];
     if (!runGit(this.rootCwd, args).ok) return false;

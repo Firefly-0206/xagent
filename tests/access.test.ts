@@ -266,3 +266,30 @@ it("invalidates persistent trust when a project config changes or disappears", (
   unlinkSync(path(".xagent.json"));
   expect(access.trusted).toBe(false);
 });
+
+it("inherits trust only for managed worktrees with matching configuration", () => {
+  const lease = path(".xagent/worktrees/lease");
+  mkdirSync(lease, { recursive: true });
+  access.change("allow");
+  expect(access.trustsLease(lease)).toBe(true);
+  expect(access.trustsLease(root)).toBe(false);
+  write(".mcp.json", "{}");
+  expect(access.trusted).toBe(false);
+  access.change("allow");
+  expect(access.trustsLease(lease)).toBe(false);
+  writeFileSync(join(lease, ".mcp.json"), "{}");
+  expect(access.trustsLease(lease)).toBe(true);
+  mkdirSync(path(".claude"));
+  write(".claude/settings.json", "{}");
+  expect(access.trusted).toBe(false);
+});
+
+it("checks isolation before planning or consuming a one-time grant", async () => {
+  const calls = vi.fn();
+  const engine = makeEngine(calls);
+  access.change("once");
+  engine.setMode("write");
+  expect(await engine.runTeamWorkflow("test")).toBe(false);
+  expect(calls).not.toHaveBeenCalled();
+  expect(access.singleUse).toBe(true);
+});

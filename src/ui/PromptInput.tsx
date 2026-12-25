@@ -31,6 +31,7 @@ export const PromptInput: React.FC<PromptInputProps> = ({
   const [history, setHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
 
+  const rawKey = useRef("");
   const draft = useRef({ chars: [] as string[], cursor: 0 });
   const { stdin } = useStdin();
   // Ink 5 removes Home and End sequences before passing keys to useInput.
@@ -38,6 +39,7 @@ export const PromptInput: React.FC<PromptInputProps> = ({
     if (hidden || isBusy || teamActive) return;
     const move = (chunk: Buffer | string) => {
       const raw = chunk.toString();
+      rawKey.current = raw;
       if (/^\x1b(?:\[H|OH|\[[17]~)$/.test(raw)) setCursor(0);
       if (/^\x1b(?:\[F|OF|\[[48]~)$/.test(raw)) setCursor(chars.length);
     };
@@ -85,8 +87,13 @@ export const PromptInput: React.FC<PromptInputProps> = ({
       return;
     }
 
-    if (key.return) {
-      const trimmed = value.trim();
+    // A single trailing CR may arrive in the same read as typed characters.
+    // Embedded newlines and CRLF belong to a multiline paste.
+    const combined = /^[^\r\n]+\r$/.test(input);
+    if (key.return || combined) {
+      const trimmed = combined
+        ? [...chars.slice(0, cursor), input.slice(0, -1), ...chars.slice(cursor)].join("").trim()
+        : value.trim();
       if (trimmed.length === 0) return;
       setHistory((prev) => [...prev.slice(-49), trimmed]);
       setHistoryIdx(-1);
@@ -150,12 +157,13 @@ export const PromptInput: React.FC<PromptInputProps> = ({
       return;
     }
 
-    if (key.delete) {
+    const backward = key.backspace || (key.delete && rawKey.current === "\x7f");
+    if (key.delete && !backward) {
       setChars([...chars.slice(0, cursor), ...chars.slice(cursor + 1)]);
       return;
     }
 
-    if (key.backspace) {
+    if (backward) {
       if (cursor > 0) {
         setChars((prev) => [
           ...prev.slice(0, cursor - 1),

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { stopChildren } from "./providers/subprocess.js";
 import { terminalText } from "./terminal-text.js";
 import React from "react";
 import { version, checkUpdate } from "./version.js";
@@ -181,6 +182,7 @@ async function main(): Promise<void> {
     const cancel = () => controller.abort();
     process.once("SIGINT", cancel);
     process.once("SIGTERM", cancel);
+    process.once("SIGHUP", cancel);
     try {
       let passed: boolean;
       if (ask) {
@@ -207,6 +209,7 @@ async function main(): Promise<void> {
     } finally {
       process.off("SIGINT", cancel);
       process.off("SIGTERM", cancel);
+      process.off("SIGHUP", cancel);
       if (controller.signal.aborted) process.exitCode = 130;
       await engine.resetAllSessions();
     }
@@ -214,7 +217,7 @@ async function main(): Promise<void> {
   }
 
   const { waitUntilExit } = render(<App cwd={cwd} engine={engine} access={access} />, { exitOnCtrlC: false });
-  await waitUntilExit();
+  try { await waitUntilExit(); } finally { stopChildren(); }
 }
 
 await main().catch((error: unknown) => {

@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,7 +17,7 @@ import type {
   TurnUsage,
 } from "../types.js";
 import { addUsage, codexUsage } from "./usage.js";
-import { directCommand, runJsonlSubprocess } from "./subprocess.js";
+import { probe, directCommand, runJsonlSubprocess } from "./subprocess.js";
 import { parseJsonLoose } from "./structured.js";
 import { firstLine, markToolCallFailed } from "./tool-summary.js";
 
@@ -379,7 +378,7 @@ export class CodexAdapter implements ProviderAdapter {
     }
 
     try {
-      const res = spawnSync(...directCommand(bin, ["--version"]), {
+      const res = await probe(...directCommand(bin, ["--version"]), {
         encoding: "utf8",
         timeout: 5000,
         windowsHide: true,
