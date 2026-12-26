@@ -4,7 +4,7 @@ import type { AgentId, EffortLevel, PermissionMode } from "./types.js";
 export class UsageError extends Error {}
 
 const commands = ["trust", "diff", "undo", "doctor", "ask", "review", "council", "team", "tasks", "resume", "retry",
-  "update", "scheduler", "memory", "mcp-install", "mcp-server"];
+  "update", "scheduler", "memory", "migrate", "mcp-install", "mcp-server"];
 
 function parseAsk(args: string[], piped: boolean) {
   let agent: AgentId | undefined;
@@ -62,7 +62,9 @@ function parseAsk(args: string[], piped: boolean) {
   const stdin = seen.has("--stdin") || (!prompt && piped);
   if (!prompt && !stdin) throw new UsageError("用法：xagent ask [选项] <问题>");
   const resolved = model ? resolveModelInput(model, agent) : undefined;
-  return { prompt, stdin, json: seen.has("--json"), mode, agent: agent ?? resolved?.agent, modelOverride: resolved?.modelId, effortOverride };
+  return { prompt, stdin, json: seen.has("--json"), mode, agent: agent ?? resolved?.agent,
+    resetModel: seen.has("--model") && !resolved?.modelId, resetEffort: seen.has("--effort") && !effortOverride,
+    modelOverride: resolved?.modelId, effortOverride };
 }
 
 export function parseCli(argv: string[], piped = false) {
@@ -89,7 +91,12 @@ function parseCommand(argv: string[], piped: boolean) {
     }
     return { sub: "team-clean", args };
   }
-  if (sub === "trust") {
+  if (sub === "migrate") {
+    if (!["memory", "tasks"].includes(args[0]) ||
+        !(args.length === 1 || (args.length === 3 && args[1] === "--confirm" && /^[a-f0-9]{12}$/.test(args[2])))) {
+      throw new UsageError("用法：xagent migrate <memory|tasks> [--confirm 迁移码]");
+    }
+  } else if (sub === "trust") {
     if (args.length > 1 || (args.length && !["allow", "revoke", "status"].includes(args[0]))) {
       throw new UsageError("用法：xagent trust [status|allow|revoke]");
     }

@@ -46,7 +46,7 @@ import {
   type TeamVerdict,
 } from "./team-verify.js";
 import {
-  detectGitBranch,
+  detectGitBranch, runGit,
   WorktreeManager,
   type FinalizedLease,
   type WorktreeLease,
@@ -644,6 +644,9 @@ export class OrchestratorEngine {
             onEvent: withoutAnswerText(callbacks?.onStreamEvent),
           })
           .then((raw) => {
+            if (raw.permissionDenials?.some(d => !/^(WebFetch|WebSearch)$/i.test(d.toolName))) {
+              raw = { ...raw, ok: false, text: "", error: "审查操作被拒绝，无法确认审查范围。" };
+            }
             const report = raw.ok
               ? parseReviewReport(raw.structured ?? parseJsonLoose(raw.text))
               : undefined;
@@ -770,11 +773,19 @@ export class OrchestratorEngine {
       return false;
     }
 
-    if (this.useWorktree && !this.worktrees.canUseWorktrees()) {
-      callbacks?.onSystemNote?.("无法隔离，已停止。请从已有提交的 Git 仓库根目录启动并授权，或用 /worktree off 在当前目录执行。", "team");
-      return false;
+    const once = this.access?.singleUse;
+    try {
+      if (this.useWorktree && !this.worktrees.canUseWorktrees()) {
+        callbacks?.onSystemNote?.("无法隔离，已停止。请从已有提交的 Git 仓库根目录启动并授权，或用 /worktree off 在当前目录执行。", "team");
+        return false;
+      }
+      return await this.writeTurn(() => this.runWritableTeam(task, callbacks, signal, restore), this.useWorktree, callbacks);
+    } finally {
+      if (once && this.access?.singleUse) {
+        this.setMode("readonly");
+        callbacks?.onSystemNote?.("本次团队授权已结束，已恢复只读。", "permission");
+      }
     }
-    return this.writeTurn(() => this.runWritableTeam(task, callbacks, signal, restore), this.useWorktree, callbacks);
   }
 
   private async runWritableTeam(
@@ -792,6 +803,13 @@ export class OrchestratorEngine {
       if (!state.isolated) {
         const branch = detectGitBranch(this.cwd);
         if (restore && branch !== state.workspaceBranch) throw new Error("当前分支与原任务不符，请先切回原工作分支。");
+        if (branch === "HEAD") {
+          const head = runGit(this.cwd, ["rev-parse", "--verify", "HEAD"]);
+          if (!head.ok || (restore && head.stdout !== state.detachedHead)) {
+            throw new Error("游离 HEAD 与任务原提交不符或原提交未知，已停止恢复。");
+          }
+          state.detachedHead = head.stdout;
+        }
         state.workspaceBranch = branch;
       }
       const ok = await store.run(state, async () => {
@@ -1107,7 +1125,7 @@ export class OrchestratorEngine {
   ): Promise<RunTurnResult> {
     const { state, store, scheduler } = run;
     const key = kind === "exec" ? "exec:" + sub.id : "fix:" + state.round + ":" + sub.id;
-    if (Object.hasOwn(state.replies, key)) {
+    if (Object.hasOwn(state.replies, key) && state.replies[key].trim()) {
       callbacks?.onTeamEvent?.({ type: "step", id: sub.id, agent: sub.assignee, state: "复用" });
       callbacks?.onSystemNote?.("复用已完成步骤 " + key, "team");
       return { agent: sub.assignee, ok: true, text: state.replies[key], thinking: "", toolCalls: [], durationMs: 0 };
@@ -1141,6 +1159,9 @@ export class OrchestratorEngine {
       let result: RunTurnResult;
       try {
         result = await observeTeamTurn(emit, options, opts => provider.runTurn(opts), sub.id);
+        if (result.ok && !result.text.trim() && !result.permissionDenials?.length) {
+          result = { ...result, ok: false, error: "执行助手未返回有效说明，无法确认完成。" };
+        }
       } catch (error) {
         emit?.({ type: "step", id: sub.id, agent, state: options.signal?.aborted ? "中断" : "失败" });
         throw error;

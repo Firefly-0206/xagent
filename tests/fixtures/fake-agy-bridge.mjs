@@ -21,6 +21,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   if (req.cmd === "chat") {
     turn += 1;
     emit({ type: "init", sessionId });
+    if (req.prompt === "wait-for-cancel") return;
     const text = `session=${sessionId} turn=${turn} system=[${system}] prompt=[${req.prompt}]`;
     emit({ type: "text", text });
     emit({ type: "done", fullText: text, sessionId, durationMs: 1 });

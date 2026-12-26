@@ -49,13 +49,21 @@ interface DaemonHandle {
   sessionId?: string;
 }
 
-function shutdownDaemon(handle: DaemonHandle): void {
+async function stopDaemon(child: ChildProcessWithoutNullStreams): Promise<void> {
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+  const exited = new Promise<void>(resolve => child.once("exit", () => resolve()));
+  killProcessSafely(child);
+  await exited;
+}
+
+async function shutdownDaemon(handle: DaemonHandle): Promise<void> {
+  if (handle.child.exitCode !== null || handle.child.signalCode !== null) return;
   try {
     handle.child.stdin.write(JSON.stringify({ cmd: "shutdown" }) + "\n");
   } catch {
     // ignore
   }
-  killProcessSafely(handle.child);
+  await stopDaemon(handle.child);
 }
 
 function hasGeminiApiKey(): boolean {
@@ -185,8 +193,9 @@ export class AntigravityAdapter implements ProviderAdapter {
     if (first.ok || !isQuotaError(first.error) || !group || options.signal?.aborted) {
       return first;
     }
+    if (options.mode === "write" && (first.toolCalls.length || first.permissionDenials?.length)) return first;
     const windows = await this.readAgyUsage(agyBin, 0);
-    if (!windows) return first;
+    if (!windows || options.signal?.aborted) return first;
     const other: AgyQuotaGroup = group === "gemini" ? "claude-gpt" : "gemini";
     const mine = agyGroupStatus(windows, group);
     const theirs = agyGroupStatus(windows, other);
@@ -202,6 +211,9 @@ export class AntigravityAdapter implements ProviderAdapter {
     const second = await this.runSwitched(agyBin, options, this.quotaSwitch);
     return {
       ...second,
+      toolCalls: [...first.toolCalls, ...second.toolCalls],
+      permissionDenials: [...(first.permissionDenials ?? []), ...(second.permissionDenials ?? [])],
+      priorPermissionDenials: [...(first.permissionDenials ?? []), ...(second.priorPermissionDenials ?? [])],
       durationMs: first.durationMs + second.durationMs,
       usage: addUsage(first.usage, second.usage),
     };
@@ -258,8 +270,9 @@ export class AntigravityAdapter implements ProviderAdapter {
   public async resetSession(): Promise<void> {
     this.sessionId = undefined;
     if (this.daemon) {
-      shutdownDaemon(this.daemon);
+      const handle = this.daemon;
       this.daemon = undefined;
+      await shutdownDaemon(handle);
     }
   }
 
@@ -305,14 +318,12 @@ export class AntigravityAdapter implements ProviderAdapter {
             readyMessage: `就绪 (${version || "agy CLI"} · 复用订阅登录态)`,
           };
         }
-      } catch {
-        // fall through
-      }
+      } catch { /* Report the CLI failure rather than advertising an unused SDK. */ }
     }
 
-    if (this.configuredAgyBinary) {
+    if (agyBin || this.configuredAgyBinary) {
       return { agent: "agy", available: false, backend: "agy CLI",
-        readyMessage: "指定的 agy CLI 不可用，请检查配置路径和执行权限。" };
+        readyMessage: "agy CLI 不可用，请检查配置路径和执行权限。未切换到 API Key 计费。" };
     }
     // 2. PRIORITY 2: Official `google-antigravity` Python SDK (requires GEMINI_API_KEY)
     const pythonBin = resolvePythonBinary(this.configuredPythonBinary);
@@ -722,8 +733,7 @@ export class AntigravityAdapter implements ProviderAdapter {
 
       const onError = (err: Error) => {
         cleanup();
-        killProcessSafely(child);
-        rejectReady(err);
+        void stopDaemon(child).then(() => rejectReady(err), rejectReady);
       };
 
       signal?.addEventListener("abort", onAbort, { once: true });
@@ -804,7 +814,7 @@ export class AntigravityAdapter implements ProviderAdapter {
     try {
       return await this.chatOnDaemon(handle, composedPrompt, options, model, startTime);
     } finally {
-      if (ephemeral) shutdownDaemon(handle);
+      if (ephemeral) await shutdownDaemon(handle);
     }
   }
 
@@ -832,13 +842,13 @@ export class AntigravityAdapter implements ProviderAdapter {
         }
       };
 
-      const onAbort = () => {
+      const onAbort = async () => {
         cleanup();
         // The SDK cannot cancel mid-turn, so the daemon (and its conversation) must go.
         if (isPersistent()) {
-          void this.resetSession();
+          await this.resetSession();
         } else {
-          shutdownDaemon(handle);
+          await shutdownDaemon(handle);
         }
         resolveTurn({
           agent: "agy",
@@ -929,6 +939,7 @@ export class AntigravityAdapter implements ProviderAdapter {
           const line = buf.slice(0, idx).replace(/\r$/, "").trim();
           buf = buf.slice(idx + 1);
           if (line.length > 0) {
+            if (options.signal?.aborted) return;
             handleLine(line);
           }
           idx = buf.indexOf("\n");

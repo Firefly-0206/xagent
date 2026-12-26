@@ -219,9 +219,10 @@ export function parseClaudeJsonLine(
       emit?.({ type: "error", agent: "claude", message: errText });
       return;
     }
-    if (typeof obj.result === "string" && state.fullText.trim().length === 0) {
+    if (typeof obj.result === "string" && obj.result.trim() && obj.result !== state.fullText) {
+      const delta = obj.result.startsWith(state.fullText) ? obj.result.slice(state.fullText.length) : "\n\n" + obj.result;
       state.fullText = obj.result;
-      emit?.({ type: "text", agent: "claude", text: obj.result });
+      if (delta) emit?.({ type: "text", agent: "claude", text: delta });
     }
   }
 }

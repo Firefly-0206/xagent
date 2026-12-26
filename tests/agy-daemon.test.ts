@@ -30,6 +30,16 @@ afterEach(async () => {
 });
 
 describe("Antigravity SDK daemon sessions", () => {
+  it("does not resolve cancellation before the daemon exits", async () => {
+    const adapter = new AntigravityAdapter();
+    adapters.push(adapter);
+    const controller = new AbortController();
+    const reply = await sdk(adapter)({ prompt: "wait-for-cancel", signal: controller.signal,
+      onEvent: ev => { if (ev.type === "init") controller.abort(); } });
+    expect(reply.ok).toBe(false);
+    expect(reply.sessionId).toMatch(/^fake-\d+$/);
+    expect(() => process.kill(Number(reply.sessionId!.slice(5)), 0)).toThrow();
+  });
   it("skips non-JSON startup banners and can cancel a stalled startup", async () => {
     const adapter = new AntigravityAdapter();
     adapters.push(adapter);

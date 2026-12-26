@@ -260,6 +260,16 @@ export function parseAgyJsonLine(
     }
     state.usage = agyUsage(resObj.usage) ?? state.usage;
 
+    const denied = Array.isArray(resObj.denied_actions) ? resObj.denied_actions : [];
+    for (const item of denied) {
+      const rec = item && typeof item === "object" ? (item as Record<string, unknown>) : {};
+      const label = typeof rec.display_name === "string" ? rec.display_name :
+        typeof rec.action === "string" ? rec.action : "action";
+      const summary = `已被权限拦截: ${label}`;
+      state.permissionDenials.push({ toolName: label, detail: typeof rec.action === "string" ? rec.action : label });
+      state.toolCalls.push({ toolName: "permission_denied", summary, isError: true });
+      emit?.({ type: "tool_result", agent: "agy", toolName: "permission_denied", summary, isError: true });
+    }
     if (
       resObj.is_error === true ||
       typeof resObj.error === "string" ||
@@ -286,25 +296,6 @@ export function parseAgyJsonLine(
       }
     }
 
-    // Actions agy refused for lack of permission (e.g. commands in READONLY): make them visible.
-    const denied = Array.isArray(resObj.denied_actions) ? resObj.denied_actions : [];
-    for (const item of denied) {
-      const rec = item && typeof item === "object" ? (item as Record<string, unknown>) : {};
-      const label =
-        typeof rec.display_name === "string"
-          ? rec.display_name
-          : typeof rec.action === "string"
-          ? rec.action
-          : "action";
-      const summary = `已被权限拦截: ${label}`;
-      state.permissionDenials.push({
-        toolName: label,
-        detail: typeof rec.action === "string" ? rec.action : label,
-      });
-      state.toolCalls.push({ toolName: "permission_denied", summary, isError: true });
-      emit?.({ type: "tool_result", agent: "agy", toolName: "permission_denied", summary, isError: true });
-    }
-
     const fallbackText =
       typeof resObj.response === "string"
         ? resObj.response
@@ -316,9 +307,10 @@ export function parseAgyJsonLine(
         ? obj.result
         : undefined;
 
-    if (fallbackText && state.fullText.trim().length === 0) {
+    if (fallbackText?.trim() && fallbackText !== state.fullText) {
+      const delta = fallbackText.startsWith(state.fullText) ? fallbackText.slice(state.fullText.length) : "\n\n" + fallbackText;
       state.fullText = fallbackText;
-      emit?.({ type: "text", agent: "agy", text: fallbackText });
+      if (delta) emit?.({ type: "text", agent: "agy", text: delta });
     }
     return;
   }

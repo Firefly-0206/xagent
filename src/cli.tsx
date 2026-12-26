@@ -17,6 +17,7 @@ import { createHeadlessPrinter } from "./headless.js";
 import { AGENT_META, type AgentId } from "./types.js";
 import { App } from "./ui/App.js";
 import { ProjectAccess } from "./project-access.js";
+import { migrateLegacy } from "./project-state.js";
 import { WorkspaceHistory } from "./orchestrator/workspace-history.js";
 
 function printCliHelp(): void {
@@ -40,6 +41,7 @@ ${chalk.bold("用法:")}
   xagent team "<task>"             执行 拆解 -> 协作编码 -> 异构验收 全流程
   xagent scheduler                 查看 /team 调度偏好与同类任务执行记录
   xagent memory [操作]             管理当前项目的长期记忆，查看候选和注入预览
+  xagent migrate <memory|tasks>    预览旧版记录的迁移范围，确认后再导入
   xagent tasks [ID]                查看当前项目的团队任务或指定任务详情
   xagent resume [ID]               继续中断或未通过的任务（默认最近一次）
   xagent retry [ID]                重试未通过的任务（默认最近一次）
@@ -120,6 +122,10 @@ async function main(): Promise<void> {
 
   const cwd = process.cwd();
   const access = new ProjectAccess(cwd);
+  if (sub === "migrate") {
+    console.log(terminalText(migrateLegacy(access, args[0] as "memory" | "tasks", args[2])));
+    return;
+  }
   if (sub === "trust") {
     console.log(access.change(args[0] ?? ""));
     return;
@@ -205,9 +211,12 @@ async function main(): Promise<void> {
       let passed: boolean;
       if (ask) {
         if (ask.mode) engine.setMode(ask.mode);
+        const target = ask.agent ?? engine.getLeadAgent();
+        if (ask.resetModel) engine.setAgentModel(target, undefined);
+        if (ask.resetEffort) engine.setAgentEffort(target, undefined);
         const notes: string[] = [];
         const output = ask.json ? { onSystemNote: (note: string) => { notes.push(note); } } : printer;
-        const result = await engine.runSingleTurn(ask.agent ?? engine.getLeadAgent(), ask.prompt, output,
+        const result = await engine.runSingleTurn(target, ask.prompt, output,
           controller.signal, { modelOverride: ask.modelOverride, effortOverride: ask.effortOverride });
         if (ask.json) response = answerJson(result, controller.signal.aborted, notes);
         passed = result.ok;

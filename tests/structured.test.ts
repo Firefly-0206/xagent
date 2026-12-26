@@ -221,6 +221,27 @@ const finding = (o: Partial<ReviewReport["findings"][number]>): ReviewReport["fi
 });
 
 describe("review merging in code", () => {
+  it("does not conflate case-sensitive file paths", () => {
+    const result = mergeReviewFindings([
+      { agent: "codex", report: { summary: "", findings: [finding({ file: "src/config.ts" })] } },
+      { agent: "claude", report: { summary: "", findings: [finding({ file: "src/Config.ts" })] } },
+    ]);
+    expect(result).toHaveLength(process.platform === "win32" ? 1 : 2);
+  });
+
+  it("rejects multiple competing JSON verdicts, even when the first says pass", () => {
+    const fence = (body: string) => "```json\n" + body + "\n```";
+    expect(parseJsonLoose(fence('{"issues":[]}') + "\n" + fence('{"issues":[{"title":"bad"}]}'))).toBeUndefined();
+  });
+
+  it("rejects unparseable successful CLI exits", async () => {
+    scriptedLines = ["not-json"];
+    const provider = new ClaudeCodeAdapter();
+    guardTurns(provider);
+    const result = await provider.runTurn({ cwd: ".", mode: "readonly", prompt: "test" });
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("有效回答");
+  });
   it("merges similar findings across reviewers at the most severe rating, keeping all wording", () => {
     const merged = mergeReviewFindings([
       {
@@ -238,7 +259,7 @@ describe("review merging in code", () => {
         report: {
           summary: "x",
           findings: [
-            finding({ file: "./SRC\\a.ts", line: 12, title: "Null check missing for user", severity: "HIGH" }),
+            finding({ file: "./src\\a.ts", line: 12, title: "Null check missing for user", severity: "HIGH" }),
             finding({ file: "src/a.ts", line: 11, title: "Unbounded cache growth" }),
           ],
         },

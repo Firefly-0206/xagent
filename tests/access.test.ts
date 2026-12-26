@@ -1,4 +1,9 @@
 import "./task-env.js";
+import { createHash } from "node:crypto";
+import { renameSync, readdirSync } from "node:fs";
+import { migrateLegacy } from "../src/project-state.js";
+import { ProjectMemory } from "../src/orchestrator/project-memory.js";
+import { WorktreeManager } from "../src/orchestrator/worktree.js";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -370,12 +375,92 @@ it("inherits trust only for managed worktrees with matching configuration", () =
   expect(access.trusted).toBe(false);
 });
 
-it("checks isolation before planning or consuming a one-time grant", async () => {
+it("expires the team grant on preflight failure without calling a model", async () => {
   const calls = vi.fn();
   const engine = makeEngine(calls);
   access.change("once");
   engine.setMode("write");
   expect(await engine.runTeamWorkflow("test")).toBe(false);
   expect(calls).not.toHaveBeenCalled();
-  expect(access.singleUse).toBe(true);
+  expect(access.singleUse).toBe(false);
+  expect(engine.getMode()).toBe("readonly");
+});
+
+it("captures new files even when ordinary git status hides them, and guards late files", () => {
+  init();
+  git("config", "status.showUntrackedFiles", "no");
+  const mgr = new WorktreeManager(root);
+  const lease = mgr.createLease("demo", "claude")!;
+  writeFileSync(join(lease.path, "new.txt"), "keep");
+  expect(mgr.finalizeLease(lease, "new").hasChanges).toBe(true);
+  expect(git("show", lease.branchName + ":new.txt")).toBe("keep");
+  writeFileSync(join(lease.path, "late"), "late");
+  expect(mgr.removeLease(lease)).toBe(false);
+  expect(existsSync(join(lease.path, "late"))).toBe(true);
+}, 20000);
+
+it.each([".gitignore", ".git/info/exclude"])("does not treat visibility via %s as creation or deletion", async rules => {
+  init();
+  await record(() => write("a", "checkpoint"));
+  const original = id();
+  mkdirSync(path("secret"));
+  write("secret/original", "user data");
+  await record(() => write(rules, "secret/\n"));
+  expect(id()).toBe(original);
+  await record(() => write(rules, ""));
+  expect(id()).toBe(original);
+  history.undo(original);
+  expect(read("secret/original")).toBe("user data");
+}, 30000);
+
+it.runIf(process.platform === "win32")("undoes case-only renames with content changes", async () => {
+  init();
+  write("demo.txt", "before");
+  await record(() => { renameSync(path("demo.txt"), path("Demo.txt")); write("Demo.txt", "after"); });
+  history.undo(id());
+  expect(readdirSync(root)).toContain("demo.txt");
+  expect(read("demo.txt")).toBe("before");
+}, 15000);
+
+it("does not restore an unrelated detached checkout", async () => {
+  init();
+  git("checkout", "-q", "--detach");
+  const store = new TeamStore(root);
+  const task = store.create("old", false);
+  task.workspaceBranch = "HEAD";
+  task.detachedHead = git("rev-parse", "HEAD");
+  await store.run(task, async () => false);
+  git("commit", "-qm", "new", "--allow-empty");
+  const engine = makeEngine(() => { throw Error("unexpected"); });
+  engine.setUseWorktree(false);
+  const notes: string[] = [];
+  expect(await engine.resumeTeamWorkflow("retry", task.id, { onSystemNote: note => notes.push(note) })).toBe(false);
+  expect(notes.join("")).toContain("游离 HEAD");
+}, 15000);
+
+it("isolates memory and tasks on same-path replacement", async () => {
+  init();
+  const mem = new ProjectMemory(root);
+  expect(mem.command("add preference legacyunique").ok).toBe(true);
+  const store = new TeamStore(root);
+  const task = store.create("private", false);
+  await store.run(task, async () => false);
+  renameSync(root, join(dir, "old"));
+  mkdirSync(root);
+  expect(new ProjectMemory(root).context("legacyunique")).not.toContain("legacyunique");
+  expect(() => new TeamStore(root).getTask(task.id)).toThrow();
+  expect(() => store.getTask(task.id)).toThrow();
+  expect(mem.withContext({ prompt: "legacyunique", mode: "readonly", cwd: root }).systemContext).toBeUndefined();
+});
+
+it("requires explicit approval before importing legacy path-only records", () => {
+  init();
+  const old = join(process.env.XAGENT_MEMORY_DIR!, createHash("sha256").update(access.root).digest("hex"));
+  mkdirSync(old, { recursive: true });
+  writeFileSync(join(old, "disabled"), "");
+  const code = migrateLegacy(access, "memory").match(/--confirm (\w+)/)![1];
+  expect(() => migrateLegacy(access, "memory", "invalid")).toThrow();
+  expect(existsSync(old)).toBe(true);
+  expect(migrateLegacy(access, "memory", code)).toContain("已迁移");
+  expect(new ProjectMemory(root).context("anything")).toBe("");
 });

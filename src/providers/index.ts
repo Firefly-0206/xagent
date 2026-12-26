@@ -65,6 +65,9 @@ export function guardTurns(provider: ProviderAdapter, idleMs = 0): void {
         await provider.resetSession();
         opts.onEvent?.({ type: "error", agent: provider.id, message: "原会话已失效，下次将创建新会话。未重试本轮操作。" });
       }
+      if (result.ok && !result.text.trim() && result.structured == null && !result.permissionDenials?.length) {
+        return { ...result, ok: false, error: "客户端没有返回有效回答，请检查客户端输出格式。" };
+      }
       return result;
     } finally {
       clearTimeout(timer);

@@ -127,10 +127,10 @@ async def run_daemon(
 
     try:
         config = LocalAgentConfig(**kwargs)
-    except TypeError:
-        # Fallback if an older google-antigravity SDK build doesn't accept `model` kwarg
-        kwargs.pop("model", None)
-        config = LocalAgentConfig(**kwargs)
+    except TypeError as exc:
+        if resolved_model and "model" in str(exc):
+            raise RuntimeError("SDK does not support the requested model. Upgrade the SDK or choose default.") from exc
+        raise
 
     session_id = f"agy-{int(time.time())}"
     active_model_label = resolved_model or "antigravity"

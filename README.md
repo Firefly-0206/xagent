@@ -36,12 +36,12 @@ xagent doctor
 - 卸载请运行 `npm uninstall -g @firefly26/xagent-cli`。
 - `xagent update --check` 查询 [GitHub 正式版](https://github.com/Firefly-0206/xagent/releases)，不会自动安装。
 
-### 从 GitHub 附件安装 v1.2.0（可选）
+### 从 GitHub 附件安装 v1.2.1（可选）
 
-从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.2.0) 下载 `firefly26-xagent-cli-1.2.0.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
+从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.2.1) 下载 `firefly26-xagent-cli-1.2.1.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
 
 ```bash
-npm install -g ./firefly26-xagent-cli-1.2.0.tgz
+npm install -g ./firefly26-xagent-cli-1.2.1.tgz
 xagent --version
 xagent --help
 xagent doctor
@@ -110,6 +110,21 @@ xagent team --allow-once "为配置加载模块补充参数校验和单元测试
 可在配置中设置 `idleTimeoutMs`。默认值为 0，表示不限制助手空闲时间。正数按毫秒计，每次收到助手事件时重新计时，超时会发出取消信号。已失效的会话在下一轮重新建立，失败的写入不会自动重放。
 
 AGY 的全局 MCP 注册不再写入当前目录。子代理依赖运行时传入的 `XAGENT_AGY_PROJECT`，未传入时会拒绝启动，避免在其他项目中执行。
+
+## 从 v1.2.0 及更早版本升级
+
+记忆和任务记录现在同时核对真实路径、设备、目录文件 ID 和创建时间。原路径被新项目占用时，旧版仅按路径保存的记录不会自动加载。请先关闭旧版本，在已信任的原项目中、创建新记录之前分别预览。
+
+```sh
+xagent migrate memory
+xagent migrate tasks
+```
+
+记忆在原 Git 根目录迁移，团队任务在当初运行任务的目录迁移。先核对命令列出的旧目录和文件，确认属于当前项目后再执行输出中的 `--confirm` 命令。迁移会移动旧记录目录。已有新记录、存在锁或来源异常时不会覆盖。请勿在复用了旧路径的新项目中导入其他项目的数据。
+
+旧版回退点若包含无法核实来源的新增文件，自动撤销会停止。请用 `/diff` 核对并手动处理。新快照若发现原有文件在忽略与可见之间切换，会保留上一条回退点并提示本轮未记录。非隔离团队任务在游离 HEAD 下只能从原提交恢复，旧记录没有提交信息时会停止。
+
+团队任务预检失败也会结束 `/trust once`。同一 MCP 服务收到的写入会排队，另一个服务同时写入同一项目时会收到锁冲突提示。AGY CLI 已安装但不可用时，健康检查会报告错误，不会自动切换到使用 API Key 的 SDK。
 
 ## 管道输入与脚本调用
 
@@ -293,7 +308,7 @@ Remove-Item Env:XAGENT_TEAM_CHECKS
 两个文件都必须是有效的 JSON 对象。未知字段、错误类型及不支持的枚举值会阻止运行，请按提示修正。已信任项目的本地配置优先，同一组中的模型、推理强度、程序路径和团队偏好按键合并。已信任且未配置 `defaultMode` 时默认使用 `write`，未信任时默认只读。配置出错时仍可用 `xagent --help` 和 `xagent --version`。
 
 - `persistOneOffSessions`（默认 `false`）：`/council`、`/review`、`/team` 和子代理这类一次性运行不会留在各家 CLI 的会话历史里（Claude 用 `--no-session-persistence`，Codex 用 `--ephemeral`，agy 没有对应参数，运行结束后用 `agy conversations clean` 删除这次新建的会话）。需要事后排查时设为 `true`。
-- `autoSwitchModelOnQuota`（默认 `true`）：agy 的额度按模型分组计算（Gemini 一组，Claude/GPT 一组）。某组用完时，XAgent 会查 `agy usage` 确认，然后改用另一组的模型重跑，并在重置前一直沿用，每次都会提示。设为 `false` 则保持报错。
+- `autoSwitchModelOnQuota`（默认 `true`）：agy 的额度按模型分组计算（Gemini 一组，Claude/GPT 一组）。某组用完时，XAgent 会查 `agy usage` 确认，再改用另一组。写入已报告工具调用或权限拒绝时会停止，避免重复执行。设为 `false` 可关闭自动切换。
 - `teamFixRounds`（默认 `1`，最多 `3`）：`/team` 验收发现需要修复的问题时，自动"修复 → 复验"的轮数。设为 `0` 只报告不修复。可选改进不会触发修复。
 - 任一 Agent 报额度用完后，`/council`、`/review`、`/team` 会在重置前跳过它并提示；直接和它对话不受影响，成功一次即解除。`/status` 和 `/doctor` 会显示 agy 的剩余额度。
 - `/usage`：查看本次启动以来各端的调用轮数与 token 用量（含 `/council`、`/review`、`/team` 内部的每次调用）。每条回答的标题行也会显示该轮用量。Claude Code 的 ≈$ 是按官方标价折算的估算值，订阅用户并不按此扣费。

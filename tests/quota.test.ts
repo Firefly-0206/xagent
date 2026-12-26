@@ -124,6 +124,23 @@ const OK = [JSON.stringify({ event: "result", result: { conversation_id: "c1", s
 const modelOf = (args: string[]) => (args.includes("--model") ? args[args.indexOf("--model") + 1] : undefined);
 
 describe("agy: out of Gemini quota, Claude/GPT still available", () => {
+  it("never retries a write after a tool has run", async () => {
+    scripts = [[JSON.stringify({ event: "step_update", step_update: {
+      step_type: "tool", tool_name: "write", state: "DONE", step_index: 1,
+    }}), ...QUOTA_FAIL], OK];
+    const result = await new AntigravityAdapter().runTurn({ prompt: "x", cwd: ".", mode: "write" });
+    expect(result.ok).toBe(false);
+    expect(result.toolCalls).toHaveLength(1);
+    expect(launches).toHaveLength(1);
+  });
+  it.each(["write", "readonly"] as const)("preserves earlier denials and avoids replaying writes in %s", async mode => {
+    scripts = [[JSON.stringify({ event: "result", result: { status: "ERROR", error: AGY_QUOTA,
+      denied_actions: [{ action: "Edit" }] } })], OK];
+    const result = await new AntigravityAdapter().runTurn({ prompt: "x", cwd: ".", mode });
+    expect(launches).toHaveLength(mode === "write" ? 1 : 2);
+    expect(result.permissionDenials?.[0].toolName).toBe("Edit");
+    expect(result.toolCalls[0].isError).toBe(true);
+  });
   it("reports the tightest enabled window and respects the model switch setting", async () => {
     usageOutput = USAGE_GEMINI_OUT;
     expect(await new AntigravityAdapter().getRemainingQuotaPct()).toBe(100);

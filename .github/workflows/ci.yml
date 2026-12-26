@@ -23,10 +23,15 @@ jobs:
           - { os: ubuntu-latest, node: 22 }
           - { os: ubuntu-latest, node: 26 }
     steps:
-      - name: Check out the exact SHA-256 commit
+      - name: Check out the exact commit
         shell: bash
         run: |
-          git init --object-format=sha256
+          case ${#GITHUB_SHA} in
+            40) format=sha1 ;;
+            64) format=sha256 ;;
+            *) echo "Unsupported Git object ID" >&2; exit 1 ;;
+          esac
+          git init --object-format="$format"
           git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
           git fetch --no-tags --depth=1 origin "$GITHUB_REF"
           git checkout --detach "$GITHUB_SHA"
@@ -53,10 +58,15 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      - name: Check out the exact SHA-256 commit
+      - name: Check out the exact commit
         shell: bash
         run: |
-          git init --object-format=sha256
+          case ${#GITHUB_SHA} in
+            40) format=sha1 ;;
+            64) format=sha256 ;;
+            *) echo "Unsupported Git object ID" >&2; exit 1 ;;
+          esac
+          git init --object-format="$format"
           git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
           git fetch --no-tags --depth=1 origin "$GITHUB_REF"
           git checkout --detach "$GITHUB_SHA"

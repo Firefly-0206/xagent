@@ -66,11 +66,11 @@ export interface MergedFinding extends ReviewFinding {
 const severityRank = (s: Severity) => SEVERITIES.indexOf(s);
 
 function normalizeFile(file: string): string {
-  return file
+  const normalized = file
     .trim()
     .replace(/\\/g, "/")
-    .replace(/^\.\//, "")
-    .toLowerCase();
+    .replace(/^\.\//, "");
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
 function titleGrams(title: string): string[] {

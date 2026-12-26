@@ -1,3 +1,4 @@
+import { acquireProjectLock } from "../project-lock.js";
 import { randomBytes, createHash } from "node:crypto";
 import { execFile, spawnSync } from "node:child_process";
 import { setImmediate } from "node:timers/promises";
@@ -18,11 +19,12 @@ const journal = z.object({
   created: z.number().optional(),
   skipped: z.number().optional(),
   id: z.string().regex(/^[a-f0-9]{12}$/), root: z.string(), base: z.string(),
-  changes: z.array(z.object({ path: z.string(), before: file, after: file })),
+  changes: z.array(z.object({ path: z.string(), original: z.string().optional(), before: file, after: file })),
+  checkedVisibility: z.boolean().optional(),
 });
 type Entry = z.infer<typeof journal>;
 const historySchema = journal.extend({ previous: z.array(journal).max(9).default([]) });
-type Snapshot = { base: string; files: Map<string, FileState>; skipped: Set<string> };
+type Snapshot = { base: string; files: Map<string, FileState>; skipped: Set<string>; ignored: Set<string> };
 
 function git(cwd: string, args: string[], diff = false): string {
   const result = spawnSync("git", ["--no-pager", "-c", "core.fsmonitor=false", ...args], {
@@ -78,8 +80,9 @@ async function snapshot(root: string): Promise<Snapshot> {
     run("rev-parse", "--abbrev-ref", "HEAD"), run("rev-parse", "--verify", "HEAD"),
     run("ls-files", "--stage", "-z", "--", "."),
     run("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."),
+    run("ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--", "."),
   ]);
-  const [branch, head, index, paths] = results.map(result => {
+  const [branch, head, index, paths, ignored] = results.map(result => {
     if (result.status === "rejected") throw new Error("Git 无法读取工作区或文件清单过大。");
     return result.value;
   });
@@ -105,17 +108,31 @@ async function snapshot(root: string): Promise<Snapshot> {
     if (files.size >= 10000 || total > 64 * 1024 * 1024) throw new Error("工作区超出快照上限。");
     files.set(path, state);
   }
-  return { base, files, skipped };
+  return { base, files, skipped, ignored: new Set(ignored.split("\0").map(key)) };
+}
+
+const key = (path: string) => process.platform === "linux" ? path : path.toLowerCase();
+function hidden(snapshot: Snapshot, path: string) {
+  const name = key(path);
+  if (snapshot.ignored.has(name) || snapshot.skipped.has(path)) return true;
+  for (let i = name.indexOf("/"); i !== -1; i = name.indexOf("/", i + 1)) {
+    if (snapshot.ignored.has(name.slice(0, i + 1))) return true;
+  }
+  return false;
 }
 
 function same(a: FileState, b: FileState): boolean {
   return a?.bytes === b?.bytes && a?.mode === b?.mode;
 }
 
-function restoreFile(root: string, path: string, expected: FileState, target: FileState): void {
+function restoreFile(root: string, path: string, expected: FileState, target: FileState, dest = path): void {
   const full = safePath(root, path);
+  const destination = safePath(root, dest);
   const verify = () => {
     if (!same(readFile(root, path), expected)) throw new Error(`${path} 已再次修改，停止撤销。`);
+    if (path !== dest && (key(path) !== key(dest) || realpathSync.native(full) !== realpathSync.native(destination))) {
+      throw new Error("文件名大小写映射已变化，停止撤销。");
+    }
   };
   verify();
   if (!target) {
@@ -128,7 +145,7 @@ function restoreFile(root: string, path: string, expected: FileState, target: Fi
   try {
     chmodSync(tmp, target.mode);
     verify();
-    renameSync(tmp, full);
+    renameSync(tmp, destination);
   } finally { rmSync(tmp, { force: true }); }
 }
 
@@ -136,41 +153,15 @@ const diffOptions = ["--no-ext-diff", "--no-textconv", "--no-color"];
 const display = (s: string) => stripVTControlCharacters(s).slice(0, 24000) +
   (s.length > 24000 ? "\n… 差异已截断。" : "");
 
-/** A bounded stack saved in one atomic rename. The top remains readable by older versions. */
+/** A bounded stack saved in one atomic rename. */
 export class WorkspaceHistory {
   private readonly path: string;
   constructor(private readonly access: ProjectAccess) {
     this.path = join(access.dir, "last.json");
   }
 
-  private lock(): () => void {
-    mkdirSync(this.access.dir, { recursive: true, mode: 0o700 });
-    const lock = join(this.access.dir, "write.lock");
-    try {
-      // Serialize stale-lock recovery. Re-read the owner under the recovery lock
-      // so concurrent contenders cannot remove a newly acquired write lock.
-      if (existsSync(lock)) {
-        const recovery = lock + ".recovery";
-        writeFileSync(recovery, String(process.pid), { flag: "wx", mode: 0o600 });
-        try {
-          const pid = Number(readFileSync(lock, "utf8"));
-          if (Number.isSafeInteger(pid) && pid > 0) {
-            try { process.kill(pid, 0); }
-            catch (error) {
-              if ((error as NodeJS.ErrnoException).code === "ESRCH") unlinkSync(lock);
-            }
-          }
-        } finally { unlinkSync(recovery); }
-      }
-      writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });
-    } catch {
-      throw new Error(`无法锁定项目，请确认没有其他任务运行。异常退出后可检查 ${lock}`);
-    }
-    return () => unlinkSync(lock);
-  }
-
   async record<T>(run: () => Promise<T>, note: (text: string) => void): Promise<T> {
-    const release = this.lock();
+    const release = acquireProjectLock(this.access.dir, "write.lock");
     const { root } = this.access;
     try {
       let before: Snapshot | undefined;
@@ -185,12 +176,28 @@ export class WorkspaceHistory {
             if (before.base !== after.base) throw new Error("分支、HEAD 或暂存区已变更。");
             const skipped = new Set([...before.skipped, ...after.skipped]);
             if (skipped.size) note(`/undo 跳过 ${skipped.size} 个链接、子模块或大文件：${display([...skipped].slice(0, 5).join("、"))}`);
-            const changes = [];
+            const changes: Entry["changes"] = [];
+            const renamed = new Map<string, string>();
+            const oldNames = new Map([...before.files.keys()].map(name => [key(name), name]));
+            for (const name of after.files.keys()) {
+              const old = oldNames.get(key(name));
+              if (old && old !== name && !before.files.has(name) && !after.files.has(old) &&
+                  before.files.get(old) && after.files.get(name) && dirname(old) === dirname(name) &&
+                  existsSync(safePath(root, old)) &&
+                  realpathSync.native(safePath(root, old)) === realpathSync.native(safePath(root, name))) {
+                renamed.set(old, name);
+              }
+            }
+            const destinations = new Set(renamed.values());
             for (const path of new Set([...before.files.keys(), ...after.files.keys()])) {
-              if (skipped.has(path)) continue;
+              if (skipped.has(path) || destinations.has(path)) continue;
+              if (hidden(before, path) || hidden(after, path)) {
+                throw new Error("文件的忽略状态发生变化，已保留原回退点。");
+              }
               const a = before.files.get(path) ?? null;
-              const b = after.files.get(path) ?? null;
-              if (!same(a, b)) changes.push({ path, before: a, after: b });
+              const dest = renamed.get(path);
+              const b = after.files.get(dest ?? path) ?? null;
+              if (dest || !same(a, b)) changes.push({ path: dest ?? path, original: dest ? path : undefined, before: a, after: b });
             }
             if (changes.length) {
               // A newly visible file may have existed before a change to ignore rules.
@@ -199,7 +206,7 @@ export class WorkspaceHistory {
                 throw new Error("忽略规则和文件集合同时变化，无法识别新增文件。");
               }
               const id = randomBytes(6).toString("hex");
-              const entry = { id, root, base: before.base, changes, created: Date.now(), skipped: skipped.size };
+              const entry = { id, root, base: before.base, changes, created: Date.now(), skipped: skipped.size, checkedVisibility: true };
               const previous: Entry[] = [];
               if (existsSync(this.path)) {
                 const { previous: older, ...last } = this.read();
@@ -261,7 +268,7 @@ export class WorkspaceHistory {
     try {
       const lines = [`工作区记录 ${id} · ${changes.length} 个文件`];
       for (const c of changes) {
-        lines.push(`${!c.before ? "新增" : !c.after ? "删除" : "修改"}  ${c.path}`);
+        lines.push(c.original ? `重命名 ${c.original} → ${c.path}` : `${!c.before ? "新增" : !c.after ? "删除" : "修改"}  ${c.path}`);
         if (c.before?.mode !== c.after?.mode && c.before && c.after) {
           lines.push(`权限 ${c.before.mode.toString(8)} → ${c.after.mode.toString(8)}`);
         }
@@ -278,16 +285,19 @@ export class WorkspaceHistory {
 
   undo(confirm = ""): string {
     const { root } = this.access;
-    const { id, base, changes, previous, skipped } = this.read();
+    const { id, base, changes, previous, skipped, checkedVisibility } = this.read();
+    if (!checkedVisibility && changes.some(c => !c.before)) {
+      throw new Error("旧版回退点无法确认新增文件的来源，已禁止自动删除。请通过 /diff 核对后手动处理。");
+    }
     if (!confirm) {
       return display([`将恢复以下 ${changes.length} 个文件到本轮开始时的内容。执行期间的手动编辑也会被撤销。`,
         ...(skipped ? [`此回退点未包含 ${skipped} 个链接、子模块或大文件。`] : []),
-        ...changes.map(c => (c.before ? "恢复 " : "移除新增 ") + c.path)].join("\n")) +
+        ...changes.map(c => c.original ? `恢复 ${c.path} → ${c.original}` : (c.before ? "恢复 " : "移除新增 ") + c.path)].join("\n")) +
         `\n确认请执行 /undo --confirm ${id} 或 xagent undo --confirm ${id}`;
     }
     if (confirm !== id) throw new Error("确认 ID 不匹配，请重新预览。");
     if (!this.access.canWrite) throw new Error("撤销需要临时授权或信任项目。");
-    const release = this.lock();
+    const release = acquireProjectLock(this.access.dir, "write.lock");
     try {
       if (this.read().id !== id || baseState(root) !== base) throw new Error("回退点、分支或暂存区已变化，停止撤销。");
       for (const c of changes) {
@@ -297,7 +307,7 @@ export class WorkspaceHistory {
       const restored: typeof changes = [];
       try {
         for (const c of changes) {
-          restoreFile(root, c.path, c.after, c.before);
+          restoreFile(root, c.path, c.after, c.before, c.original);
           restored.push(c);
         }
         if (previous.length) savePrivate(this.path, { ...previous[0], previous: previous.slice(1) });
@@ -305,7 +315,7 @@ export class WorkspaceHistory {
       } catch (err) {
         const failed = [];
         for (const c of restored.reverse()) {
-          try { restoreFile(root, c.path, c.before, c.after); }
+          try { restoreFile(root, c.original ?? c.path, c.before, c.after, c.path); }
           catch { failed.push(c.path); }
         }
         if (failed.length) throw new Error(`回退未完成，请检查 ${failed.join(", ")}，备份位于 ${this.path}`);

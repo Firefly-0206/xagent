@@ -1,6 +1,7 @@
+import { savePrivate } from "../project-access.js";
 import { directCommand } from "../providers/subprocess.js";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -139,29 +140,20 @@ export function registerMcpInAntigravityGlobalConfig(cwd: string): {
   const configPath = join(homedir(), ".gemini", "config", "mcp_config.json");
   const launch = resolveSubagentServerLaunch();
 
-  // 1. Register in `agy` CLI (`agy mcp add`) if installed
-  const agyBin = resolveAgyBinary();
-  let agyCliRegistered = false;
-  if (agyBin) {
-    agyCliRegistered = ensureAgyCliMcpRegistered(agyBin, cwd);
-  }
-
-  // 2. Also register in `~/.gemini/config/mcp_config.json` for Antigravity Desktop App / IDE
+  // Validate the complete object before either CLI or desktop registration.
   let root: Record<string, unknown> = {};
   if (existsSync(configPath)) {
     try {
-      root = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
+      const obj = JSON.parse(readFileSync(configPath, "utf8"));
+      const record = (v: unknown) => v !== null && typeof v === "object" && !Array.isArray(v);
+      if (!record(obj) || ("mcpServers" in obj && !record(obj.mcpServers))) throw new Error();
+      root = obj;
     } catch {
-      return {
-        ok: agyCliRegistered,
-        configPath,
-        message: agyCliRegistered
-          ? `已成功在 agy CLI 中注册 xagent_subagents；但 ${configPath} JSON 格式异常未修改。`
-          : `现有的 ${configPath} JSON 格式损坏，为安全起见未自动覆盖，请手动检查。`,
-      };
+      return { ok: false, configPath, message: "配置根节点和 mcpServers 必须是 JSON 对象，未修改 " + configPath };
     }
   }
-
+  const agyBin = resolveAgyBinary();
+  const agyCliRegistered = !!agyBin && ensureAgyCliMcpRegistered(agyBin, cwd);
   const servers =
     root.mcpServers && typeof root.mcpServers === "object"
       ? { ...(root.mcpServers as Record<string, unknown>) }
@@ -179,7 +171,7 @@ export function registerMcpInAntigravityGlobalConfig(cwd: string): {
 
   try {
     mkdirSync(dirname(configPath), { recursive: true });
-    writeFileSync(configPath, JSON.stringify(root, null, 2) + "\n", "utf8");
+    savePrivate(configPath, root, true);
     return {
       ok: true,
       configPath,

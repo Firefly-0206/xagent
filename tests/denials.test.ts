@@ -111,6 +111,22 @@ describe("engine handling of refused work", () => {
   };
   const planText = "```json\n" + JSON.stringify(plan) + "\n```";
 
+  it("does not certify a review after refused reads", async () => {
+    const p = (id: AgentId) => provider(id, () => ({ text: '{"summary":"ok","findings":[]}',
+      permissionDenials: [{ toolName: "Read", detail: "file" }] }));
+    const result = await engineWith({ claude: p("claude"), agy: p("agy"), codex: p("codex") }).runCrossReview("all");
+    expect(result.length).toBeGreaterThan(0);
+    expect(result.every(r => !r.ok)).toBe(true);
+  });
+
+  it("does not accept blank development replies", async () => {
+    const engine = engineWith({
+      claude: provider("claude", o => ({ text: o.prompt.startsWith("原始需求") ? '{"summary":"ok","issues":[]}' : planText })),
+      agy: provider("agy", () => ({ text: "" })), codex: provider("codex", () => ({ text: "   " })),
+    }, { smartScheduling: false });
+    expect(await engine.runTeamWorkflow("ship")).toBe(false);
+  });
+
   it("flags a refused subtask to later subtasks, the verifier and the user", async () => {
     const claudeCalls: RunTurnOptions[] = [];
     const agyCalls: RunTurnOptions[] = [];

@@ -82,7 +82,10 @@ export function parseTeamVerdict(value: unknown, subtasks: TeamSubtask[]): TeamV
   const parsed = VerdictSchema.safeParse(value);
   if (!parsed.success || subtasks.length === 0) return undefined;
   const ids = new Set(subtasks.map((s) => s.id));
-  const norm = (p: string) => p.trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+  const norm = (p: string) => {
+    const path = p.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+    return process.platform === "win32" ? path.toLowerCase() : path;
+  };
   return {
     ...parsed.data,
     issues: parsed.data.issues.map((issue) => {

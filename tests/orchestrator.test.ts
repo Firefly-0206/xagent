@@ -574,6 +574,53 @@ it("ignores null records in all three JSONL parsers", () => {
   parseAgyJsonLine("null", createAgyCliParserState());
 });
 
+it("uses the full final response even after progress was streamed", () => {
+  const claude = createClaudeParserState();
+  const agy = createAgyCliParserState();
+  claude.fullText = agy.fullText = "working...";
+  parseClaudeJsonLine(JSON.stringify({ type: "result", result: "answer" }), claude);
+  parseAgyJsonLine(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "answer" } }), agy);
+  expect([claude.fullText, agy.fullText]).toEqual(["answer", "answer"]);
+});
+
+it("marks both declined shell commands and file edits as refused", () => {
+  const state = createCodexParserState();
+  for (const type of ["command_execution", "file_change"]) {
+    parseCodexJsonLine(JSON.stringify({ type: "item.completed", item: { id: type, type, status: "declined" } }), state);
+  }
+  expect(state.permissionDenials).toHaveLength(2);
+  expect(state.toolCalls.every(tool => tool.isError)).toBe(true);
+});
+
+it("serializes independent MCP requests and normalizes dot before memory lookup", async () => {
+  const provider = createMockProvider("claude", () => "unused");
+  let active = 0, peak = 0;
+  const contexts: (string | undefined)[] = [];
+  provider.runTurn = async o => {
+    contexts.push(o.systemContext);
+    peak = Math.max(peak, ++active);
+    await new Promise(resolve => setTimeout(resolve, 35));
+    active--;
+    return { agent: "claude", ok: true, text: "done", thinking: "", toolCalls: [], durationMs: 1 };
+  };
+  const server = createSubagentMcpServer({ cwd: process.cwd(), parentMode: "write", depth: 0,
+    providers: { claude: provider, codex: provider, agy: provider } });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test", version: "1" });
+  await Promise.all([server.connect(b), client.connect(a)]);
+  try {
+    const task = { agent: "claude", task: "test", mode: "write" };
+    await Promise.all([
+      client.callTool({ name: "delegate_to_subagent", arguments: task }),
+      client.callTool({ name: "parallel_subagents", arguments: { subtasks: [{ ...task, cwd: "." }] } }),
+    ]);
+    expect(peak).toBe(1);
+    expect(contexts).toHaveLength(2);
+    expect(contexts[0]).toBeTruthy();
+    expect(contexts[1]).toBe(contexts[0]);
+  } finally { await client.close(); await server.close(); }
+});
+
 it("reports permission denials as failed MCP writes", async () => {
   const provider = createMockProvider("claude", () => "unused");
   provider.runTurn = async () => ({

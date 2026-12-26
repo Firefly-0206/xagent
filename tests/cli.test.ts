@@ -6,7 +6,7 @@ import { Readable } from "node:stream";
 const engine = vi.hoisted(() => ({
   checkAllHealth: vi.fn(), resetAllSessions: vi.fn(), runCouncil: vi.fn(),
   runCrossReview: vi.fn(), runSingleTurn: vi.fn(), setMode: vi.fn(),
-  getLeadAgent: () => "claude",
+  setAgentModel: vi.fn(), setAgentEffort: vi.fn(), getLeadAgent: () => "claude",
 }));
 vi.mock("../src/orchestrator/engine.js", () => ({ OrchestratorEngine: class {
   constructor() { return engine; }
@@ -97,6 +97,13 @@ it("prints one JSON answer without internal reasoning or session IDs", async () 
   const output = vi.mocked(console.log).mock.calls[0][0];
   expect(output).not.toContain("secret");
   expect(JSON.parse(output)).toMatchObject({ ok: true, text: "hi", notes: ["note"] });
+});
+
+it("clears configured overrides only for explicit default flags", async () => {
+  engine.runSingleTurn.mockResolvedValue({ ok: true, text: "ok" });
+  expect(await run("ask", "-a", "agy", "--effort", "default", "--model", "default", "test")).toBe(0);
+  expect(engine.setAgentModel).toHaveBeenCalledWith("agy", undefined);
+  expect(engine.setAgentEffort).toHaveBeenCalledWith("agy", undefined);
 });
 
 it.each([true, false])("returns JSON errors for usage and runtime failures (%s)", async usage => {

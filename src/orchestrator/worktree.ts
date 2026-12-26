@@ -224,7 +224,7 @@ export class WorktreeManager {
     if (!committed.ok || /^:\d+ 160000 /m.test(committed.stdout)) {
       return { lease, hasChanges: false, diff: "", error: "无法安全保存嵌套仓库，保留工作区" };
     }
-    const status = runGit(lease.path, ["status", "--porcelain"]);
+    const status = runGit(lease.path, ["status", "--porcelain", "--untracked-files=all"]);
     if (!status.ok) {
       return { lease, hasChanges: false, diff: "", error: status.stderr || "git status 失败" };
     }
@@ -309,14 +309,12 @@ export class WorktreeManager {
         (files.length > 12 ? " 等 " + files.length + " 项" : "") : "无法检查忽略文件");
       return false;
     }
-    if (disposable) {
-      const others = runGit(lease.path, ["ls-files", "--others", "--exclude-standard", "--directory", "-z"]);
-      if (!others.ok || others.stdout.split("\0").some(file => file && !(generated && file === "node_modules/"))) {
-        note?.("存在未跟踪文件或无法检查 Git 状态");
-        return false;
-      }
+    const others = runGit(lease.path, ["ls-files", "--others", "--exclude-standard", "--directory", "-z"]);
+    if (!others.ok || others.stdout.split("\0").some(file => file && !(generated && file === "node_modules/"))) {
+      note?.("存在未跟踪文件或无法检查 Git 状态");
+      return false;
     }
-    const args = ["worktree", "remove", ...(disposable ? ["--force"] : []), lease.path];
+    const args = ["-c", "status.showUntrackedFiles=all", "worktree", "remove", ...(disposable ? ["--force"] : []), lease.path];
     if (!runGit(this.rootCwd, args).ok) return false;
     if (deleteBranch) return runGit(this.rootCwd, ["branch", disposable ? "-D" : "-d", lease.branchName]).ok;
     return true;

@@ -14,6 +14,7 @@ import type {
   RunTurnResult,
   StreamEvent,
   ToolCallRecord,
+  PermissionDenial,
   TurnUsage,
 } from "../types.js";
 import { addUsage, codexUsage } from "./usage.js";
@@ -27,6 +28,7 @@ export interface CodexParserState {
   fullText: string;
   fullThinking: string;
   toolCalls: ToolCallRecord[];
+  permissionDenials: PermissionDenial[];
   errorMessage?: string;
   turnFailed?: boolean;
   /** item id -> position in toolCalls, to attach results to their call. */
@@ -55,6 +57,7 @@ export function createCodexParserState(): CodexParserState {
     fullText: "",
     fullThinking: "",
     toolCalls: [],
+    permissionDenials: [],
   };
 }
 
@@ -122,6 +125,9 @@ export function parseCodexJsonLine(
     }
 
     if (itemType === "command_execution" && (type === "item.started" || type === "item.completed")) {
+      if (type === "item.completed" && item.status === "declined") {
+        state.permissionDenials.push({ toolName: "shell", detail: String(item.command ?? "command") });
+      }
       let pos = state.toolItemIndex.get(itemId);
       if (pos === undefined) {
         const cmd = unwrapCodexShellCommand(typeof item.command === "string" ? item.command : "");
@@ -156,7 +162,8 @@ export function parseCodexJsonLine(
         .map((c) => (c && typeof c === "object" ? (c as Record<string, unknown>).path : undefined))
         .filter((p): p is string => typeof p === "string");
       const summary = paths.join(", ") || "modified files";
-      const failed = item.status === "failed";
+      const failed = item.status === "failed" || item.status === "declined";
+      if (item.status === "declined") state.permissionDenials.push({ toolName: "file_change", detail: summary });
       state.toolCalls.push({ toolName: "file_change", summary, isError: failed || undefined });
       emit?.({ type: "tool_call", agent: "codex", toolName: "file_change", summary });
       emit?.({
@@ -503,6 +510,7 @@ export class CodexAdapter implements ProviderAdapter {
           text: state.fullText,
           thinking: state.fullThinking,
           toolCalls: state.toolCalls,
+          permissionDenials: state.permissionDenials,
           usage: state.usage,
           sessionId: state.threadId ?? this.threadId,
           durationMs,
@@ -525,6 +533,7 @@ export class CodexAdapter implements ProviderAdapter {
           text: state.fullText,
           thinking: state.fullThinking,
           toolCalls: state.toolCalls,
+          permissionDenials: state.permissionDenials,
           usage: state.usage,
           sessionId: state.threadId ?? this.threadId,
           durationMs,
@@ -548,6 +557,7 @@ export class CodexAdapter implements ProviderAdapter {
         text: state.fullText,
         thinking: state.fullThinking,
         toolCalls: state.toolCalls,
+        permissionDenials: state.permissionDenials,
         usage: state.usage,
         sessionId: state.threadId ?? this.threadId,
         durationMs,
@@ -562,6 +572,7 @@ export class CodexAdapter implements ProviderAdapter {
         text: state.fullText,
         thinking: state.fullThinking,
         toolCalls: state.toolCalls,
+        permissionDenials: state.permissionDenials,
         usage: state.usage,
         durationMs,
         error: errMsg,

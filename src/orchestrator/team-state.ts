@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
+import { stateDirectory } from "../project-state.js";
 import { existsSync, mkdirSync, readFileSync, statSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { z } from "zod";
@@ -32,6 +32,7 @@ const checkpoint = z.object({
   pid: z.number().int().positive(),
   isolated: z.boolean(),
   workspaceBranch: z.string().optional(),
+  detachedHead: commit.optional(),
   planner: agent.optional(),
   plan: TeamPlanSchema.optional(),
   branches: z.array(z.object({
@@ -74,8 +75,7 @@ export class TeamStore {
 
   constructor(cwd: string) {
     this.root = realpathSync(cwd);
-    const project = createHash("sha256").update(this.root).digest("hex");
-    this.dir = join(process.env.XAGENT_TASKS_DIR || join(homedir(), ".xagent", "tasks"), project);
+    this.dir = stateDirectory(this.root, "tasks");
   }
 
   create(task: string, isolated: boolean): TeamState {
@@ -95,6 +95,7 @@ export class TeamStore {
   }
 
   private read(id: string): TeamState {
+    if (stateDirectory(this.root, "tasks") !== this.dir) throw new Error("项目目录已更换，请重启。");
     const state = checkpoint.parse(JSON.parse(readFileSync(join(this.dir, id + ".json"), "utf8")));
     if (state.cwd !== this.root || state.id !== id) throw new Error("任务与当前项目不匹配");
     if (state.status === "running" && !alive(state.pid, state.updated)) state.status = "paused";

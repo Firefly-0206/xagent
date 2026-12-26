@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { acquireProjectLock } from "../project-lock.js";
 import { realpathSync } from "node:fs";
 import { version } from "../version.js";
 import { fileURLToPath } from "node:url";
@@ -56,8 +57,30 @@ function formatSubagentReport(
   return `${header.join("\n")}\n\n${body}`;
 }
 
+// A single MCP client can send requests concurrently, including mixed batch/single calls.
+const writeQueues = new Map<string, Promise<void>>();
+
 export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
   const memory = new ProjectMemory(ctx.cwd);
+  const root = realpathSync(ctx.cwd);
+  const dispatch = async (mode: PermissionMode, signal: AbortSignal, run: () => Promise<RunTurnResult>) => {
+    if (mode !== "write") return run();
+    const prior = writeQueues.get(root) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    writeQueues.set(root, gate);
+    try {
+      await prior;
+      signal.throwIfAborted();
+      cap(mode);
+      const unlock = ctx.access && acquireProjectLock(ctx.access.dir, "subagent.lock");
+      try { return await run(); }
+      finally { unlock?.(); }
+    } finally {
+      release();
+      if (writeQueues.get(root) === gate) writeQueues.delete(root);
+    }
+  };
   const scope = (item: { cwd?: string; addDirs?: string[] }) => ({
     cwd: scopedDirectory(ctx.cwd, item.cwd),
     addDirs: item.addDirs?.map(dir => scopedDirectory(ctx.cwd, dir)),
@@ -68,7 +91,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
   };
   // A tool caller may supply an arbitrary working directory. Never look up another project's notes.
   const contextFor = (task: string, cwd?: string) => {
-    if (cwd?.trim() && cwd.trim() !== ctx.cwd) return undefined;
+    if (scopedDirectory(root, cwd) !== root) return undefined;
     try { return memory.context(task) || undefined; }
     catch { return undefined; }
   };
@@ -185,7 +208,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
       const rolePrefix = args.role ? `你的角色定位: ${args.role}\n\n` : "";
 
       signal.throwIfAborted();
-      const res = checkResult(effectiveMode, await ctx.providers[args.agent].runTurn({
+      const res = checkResult(effectiveMode, await dispatch(effectiveMode, signal, () => ctx.providers[args.agent].runTurn({
         signal,
         systemContext: contextFor(args.task, args.cwd),
         prompt: `${rolePrefix}${args.task}`,
@@ -195,7 +218,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
         allowSubagents: false,
         modelOverride,
         effortOverride,
-      }));
+      })));
 
       return {
         isError: !res.ok,
@@ -262,7 +285,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
         const rolePrefix = item.role ? `你的角色定位: ${item.role}\n\n` : "";
 
         signal.throwIfAborted();
-        const res = checkResult(effectiveMode, await ctx.providers[item.agent].runTurn({
+        const res = checkResult(effectiveMode, await dispatch(effectiveMode, signal, () => ctx.providers[item.agent].runTurn({
           signal,
           systemContext: contextFor(item.task, item.cwd),
           prompt: `${rolePrefix}${item.task}`,
@@ -272,7 +295,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
           allowSubagents: false,
           modelOverride,
           effortOverride,
-        }));
+        })));
         if (!res.ok) failed = true;
 
         return formatSubagentReport(item.role, res);

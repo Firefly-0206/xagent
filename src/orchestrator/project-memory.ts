@@ -1,9 +1,9 @@
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
+import { stateDirectory } from "../project-state.js";
 import {
   existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync,
   renameSync, unlinkSync, writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { z } from "zod";
@@ -79,12 +79,12 @@ export class ProjectMemory {
 
   constructor(cwd: string) {
     this.root = projectRoot(cwd);
-    const key = createHash("sha256").update(this.root).digest("hex");
-    this.dir = join(process.env.XAGENT_MEMORY_DIR || join(homedir(), ".xagent", "memory"), key);
+    this.dir = stateDirectory(this.root, "memory");
     this.off = join(this.dir, "disabled");
   }
 
   private read() {
+    if (stateDirectory(this.root, "memory") !== this.dir) throw new Error("项目目录已更换，请重启。");
     const items: Entry[] = [];
     const invalid: string[] = [];
     for (const name of existsSync(this.dir) ? readdirSync(this.dir) : []) {

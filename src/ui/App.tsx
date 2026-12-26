@@ -19,7 +19,9 @@ import {
 import { formatResetTime } from "../providers/quota.js";
 import { addUsage, formatUsage } from "../providers/usage.js";
 import { padDisplay } from "./text-width.js";
-import { detectGitBranch } from "../orchestrator/worktree.js";
+import { watch } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { detectGitBranch, runGit } from "../orchestrator/worktree.js";
 import {
   AGENT_META,
   type AgentId,
@@ -69,9 +71,23 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
     engine.getAllEfforts()
   );
   const [showModelPicker, setShowModelPicker] = useState(false);
-  const [gitBranch] = useState<string | undefined>(() => detectGitBranch(cwd));
+  const [gitBranch, setGitBranch] = useState<string | undefined>(() => detectGitBranch(cwd));
   const [health, setHealth] = useState<Record<AgentId, ProviderHealth> | undefined>();
   const [isBusy, setIsBusy] = useState(false);
+  useEffect(() => {
+    if (!isBusy) setGitBranch(detectGitBranch(cwd));
+  }, [cwd, isBusy]);
+  useEffect(() => {
+    const head = runGit(cwd, ["rev-parse", "--git-path", "HEAD"]);
+    if (!head.ok || !head.stdout) return;
+    try {
+      const watcher = watch(dirname(resolve(cwd, head.stdout)), { persistent: false }, (_, file) => {
+        if (file === "HEAD") setGitBranch(detectGitBranch(cwd));
+      });
+      watcher.on("error", () => watcher.close());
+      return () => watcher.close();
+    } catch { /* Fall back to refreshing after a turn. */ }
+  }, [cwd]);
   const [team, setTeam] = useState<TeamProgress>();
   const [stopping, setStopping] = useState(false);
   const lastTeamSummary = useRef<string>();
