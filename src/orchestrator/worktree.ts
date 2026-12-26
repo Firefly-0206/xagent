@@ -42,7 +42,7 @@ export function sanitizeRefSegment(raw: string, fallback = "task", maxLen = 40):
 
 const FALLBACK_IDENTITY = ["-c", "user.name=xagent", "-c", "user.email=xagent@localhost"];
 
-function runGit(cwd: string, args: string[]): { ok: boolean; stdout: string; stderr: string } {
+export function runGit(cwd: string, args: string[]): { ok: boolean; stdout: string; stderr: string } {
   try {
     const res = spawnSync("git", ["-c", "core.hooksPath=/dev/null", ...args], {
       cwd,

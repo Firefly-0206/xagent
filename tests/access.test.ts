@@ -8,6 +8,7 @@ import { ProjectAccess, scopedDirectory } from "../src/project-access.js";
 import { WorkspaceHistory } from "../src/orchestrator/workspace-history.js";
 import { OrchestratorEngine } from "../src/orchestrator/engine.js";
 import { TeamStore } from "../src/orchestrator/team-state.js";
+import { cleanTeam } from "../src/orchestrator/team-clean.js";
 import { inferExtraWritableDirs, type XAgentConfig } from "../src/config.js";
 import type { AgentId, ProviderAdapter, RunTurnOptions } from "../src/types.js";
 
@@ -221,6 +222,91 @@ it("shows isolated task commits without touching the workspace", async () => {
   expect(() => history.diff("../bad")).toThrow();
   expect(() => history.undo()).toThrow();
 }, 15000);
+
+it("pops checkpoints in order after restart, preserving skipped files and manual edits", async () => {
+  init();
+  write("large", "x".repeat(4 * 1024 * 1024 + 1));
+  await record(() => write("a", "one"));
+  const first = id();
+  await record(() => { write("a", "two"); write("large", "small now"); });
+  const second = id();
+  history = new WorkspaceHistory(access);
+  expect(history.list()).toContain(first);
+  expect(history.list()).toContain(second);
+  expect(history.undo()).toContain("未包含");
+  expect(() => history.undo(first)).toThrow("ID");
+  history.undo(second);
+  expect(read("large")).toBe("small now");
+  expect(read("a")).toBe("one");
+  write("a", "manual");
+  expect(() => history.undo(first)).toThrow("再次修改");
+  write("a", "one");
+  history.undo(first);
+  expect(read("a")).toBe("original\n");
+  expect(history.list()).toContain("没有可用");
+}, 20000);
+
+it("cleans only recorded merged branches after rechecking the preview and permission", async () => {
+  init();
+  const store = new TeamStore(root);
+  const baseSha = git("rev-parse", "HEAD");
+  const done = store.create("completed", true);
+  const saved = { id: "demo-codex-123456789abc", sub: "demo", baseSha, tip: baseSha };
+  done.branches.push(saved);
+  const ref = "xagent/" + saved.id;
+  git("branch", ref);
+  git("branch", "xagent/unrelated");
+  await store.run(done, async () => true);
+  const failed = store.create("failed", false);
+  await store.run(failed, async () => false);
+  const preview = cleanTeam(access, false);
+  const token = preview.match(/--confirm ([a-f0-9]{12})/)![1];
+  expect(preview).toContain(ref);
+  expect(() => cleanTeam(access, false, token)).toThrow("WRITE");
+  git("switch", "-q", ref);
+  expect(() => cleanTeam(access, true, token)).toThrow("变化");
+  git("switch", "-q", "-");
+  const next = store.create("new", false);
+  await store.run(next, async () => true);
+  expect(() => cleanTeam(access, true, token)).toThrow("变化");
+  const current = cleanTeam(access, true).match(/--confirm ([a-f0-9]{12})/)![1];
+  expect(cleanTeam(access, true, current)).toContain("2 条任务记录");
+  expect(git("branch", "--list", ref)).toBe("");
+  expect(git("branch", "--list", "xagent/unrelated")).toContain("unrelated");
+  expect(store.getTask(failed.id).status).toBe("failed");
+}, 30000);
+
+it("keeps unmerged work and its record even when no checkout remains", async () => {
+  init();
+  const store = new TeamStore(root);
+  const baseSha = git("rev-parse", "HEAD");
+  const task = store.create("pending merge", true);
+  const name = "demo-agy-0123456789ab";
+  git("switch", "-q", "-c", "xagent/" + name);
+  write("a", "unmerged");
+  git("commit", "-qam", "pending");
+  task.branches.push({ id: name, baseSha, tip: git("rev-parse", "HEAD"), sub: "demo" });
+  git("switch", "-q", "-");
+  await store.run(task, async () => true);
+  expect(cleanTeam(access, true)).toContain("没有可安全清理");
+  expect(store.getTask(task.id).status).toBe("done");
+  expect(git("show", "xagent/" + name + ":a")).toBe("unmerged");
+}, 15000);
+
+it("imports a legacy checkpoint and bounds the undo stack at ten", async () => {
+  init();
+  await record(() => write("a", "legacy"));
+  const file = join(access.dir, "last.json");
+  const old = JSON.parse(readFileSync(file, "utf8"));
+  delete old.previous;
+  delete old.created;
+  delete old.skipped;
+  writeFileSync(file, JSON.stringify(old));
+  expect(history.list()).toContain("旧版记录");
+  for (let i = 0; i < 10; i++) await record(() => write("a", String(i)));
+  expect(history.list()).not.toContain(old.id);
+  expect(history.list().match(/^[0-9]+\. /gm)).toHaveLength(10);
+}, 30000);
 
 it("retains the last checkpoint after an empty write and a failed empty turn", async () => {
   init();

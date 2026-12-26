@@ -36,12 +36,12 @@ xagent doctor
 - 卸载请运行 `npm uninstall -g @firefly26/xagent-cli`。
 - `xagent update --check` 查询 [GitHub 正式版](https://github.com/Firefly-0206/xagent/releases)，不会自动安装。
 
-### 从 GitHub 附件安装 v1.1.2（可选）
+### 从 GitHub 附件安装 v1.2.0（可选）
 
-从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.1.2) 下载 `firefly26-xagent-cli-1.1.2.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
+从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.2.0) 下载 `firefly26-xagent-cli-1.2.0.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
 
 ```bash
-npm install -g ./firefly26-xagent-cli-1.1.2.tgz
+npm install -g ./firefly26-xagent-cli-1.2.0.tgz
 xagent --version
 xagent --help
 xagent doctor
@@ -111,11 +111,23 @@ xagent team --allow-once "为配置加载模块补充参数校验和单元测试
 
 AGY 的全局 MCP 注册不再写入当前目录。子代理依赖运行时传入的 `XAGENT_AGY_PROJECT`，未传入时会拒绝启动，避免在其他项目中执行。
 
+## 管道输入与脚本调用
+
+```sh
+git diff | xagent ask --mode readonly --stdin --json "总结这份差异"
+echo "解释项目结构" | xagent ask --mode readonly --json
+```
+
+省略问题时，`ask` 从非交互标准输入读取问题。有问题正文时，只有显式添加 `--stdin` 或 `-` 才会在正文后附加管道内容。输入需要非空 UTF-8 文本，最多 1 MiB。管道内容作为正文发送给模型，不解析其中的命令行参数。请检查是否含有敏感信息。写入权限沿用当前项目设置，脚本只做分析时建议指定 `--mode readonly`。
+
+`--json` 关闭流式打印，标准输出只写一个 JSON 对象。读取 `ok`、`text` 和 `error` 判断结果。助手返回时还提供 `agent`、`model`、`usage`、`durationMs`、`permissionDenials` 和 `notes`。自动化写入还应检查拒绝记录并验证文件。退出码 0 表示调用成功，1 表示运行失败，2 表示参数或配置错误，130 表示运行中取消。
+
 ## 查看与撤销改动
 
 | 交互终端 | 命令行 | 作用 |
 | --- | --- | --- |
 | `/diff` | `xagent diff` | 最近一次直接写入的前后差异。无记录时，已信任项目显示当前 Git 变化。 |
+| `/undo list` | `xagent undo list` | 按时间倒序列出回退点，无需写入授权。 |
 | `/diff current` | `xagent diff current` | 查看已信任项目相对 HEAD 的全部变更及未跟踪文件名，包含手动改动。 |
 | `/diff 任务ID` | `xagent diff 任务ID` | 查看隔离团队任务保存的分支提交差异。用 `/tasks` 查 ID。 |
 | `/undo` | `xagent undo` | 仅预览受影响文件，显示确认 ID。 |
@@ -123,9 +135,9 @@ AGY 的全局 MCP 注册不再写入当前目录。子代理依赖运行时传�
 
 无需为了撤销而永久信任项目。预览后可先执行 `/trust once` 再确认，或使用 `xagent undo --confirm 回退点ID --allow-once`。
 
-只保留最近一轮直接写入的回退点，包括单助手写入和关闭 Worktree 隔离的团队任务。只有生成新的回退点才会替换旧记录，未改文件的对话会保留上次记录。隔离任务不会自动合并，`/undo` 不会删除其分支。撤销会恢复原有未提交内容、恢复本轮删除的文件、移除本轮新增的文件，不重置 HEAD 或暂存区。若分支、提交、暂存区或相关文件再次变化，撤销会停止。
+最多保留最近十轮直接写入的回退点，包括单助手写入和关闭 Worktree 隔离的团队任务。旧记录按约 128 MiB 总预算从最早开始淘汰，保留最新一轮。未改文件的对话不占用回退点。每次只能确认最新一轮，撤销成功后再次运行 `/undo` 可预览上一轮。隔离任务不会自动合并，`/undo` 不会删除其分支。撤销会恢复原有未提交内容、恢复本轮删除的文件、移除本轮新增的文件，不重置 HEAD 或暂存区。若分支、提交、暂存区或相关文件再次变化，撤销会停止。
 
-**请避免在任务运行期间同时手动编辑文件。** 快照比较的是一段时间内的文件变化，无法辨别是谁写入的。任务前请备份重要文件。快照要求 Git 仓库已有提交，仅覆盖当前目录下已跟踪及未被忽略的普通文件，不包括空目录、`.env`、`.npmrc`、`.xagent.json`、`.xagent/`、`.pem` 和 `.key` 文件。若包含链接、子模块、超过 4 MiB 的单文件、超过 1 万个文件或编码后超过 64 MiB，可能无法生成回退点，任务仍会继续并提示。差异预览最多显示 24000 字符。变更文件的前后内容保存在本机项目记录的 `last.json` 中，未加密。
+**请避免在任务运行期间同时手动编辑文件。** 快照比较的是一段时间内的文件变化，无法辨别是谁写入的。任务前请备份重要文件。快照要求 Git 仓库已有提交，仅覆盖当前目录下已跟踪及未被忽略的普通文件，不包括空目录、`.env`、`.npmrc`、`.xagent.json`、`.xagent/`、`.pem` 和 `.key` 文件。链接、子模块和超过 4 MiB 的文件会跳过并提示，跳过的文件不会被恢复。超过 1 万个普通文件或编码后超过 64 MiB 时可能无法生成回退点，任务仍会继续并提示。差异预览最多显示 24000 字符。变更文件的前后内容保存在本机项目记录的 `last.json` 中，未加密。
 
 ### 命令行错误处理（从 v1.0.1 起）
 
@@ -230,6 +242,8 @@ AGY 的全局 MCP 注册不再写入当前目录。子代理依赖运行时传�
 **存储与隐私**：每个 Git 根目录独立保存，子目录共享。非 Git 项目按启动目录区分。条目以明文 JSON 保存于 `~/.xagent/memory/`，可用 `XAGENT_MEMORY_DIR` 指定其他受信任的本地目录。检索出的内容会随请求交给所选模型，常见凭据过滤无法覆盖所有秘密，请勿保存敏感信息。删除或停用只影响后续注入。用 `/clear` 可重置当前原生会话和共享黑板，长期记忆仍保留。
 
 ## 保存与恢复团队任务
+
+用 `/team clean` 或 `xagent team clean` 预览清理范围。核对后执行 `/team clean --confirm 清理码` 或 `xagent team clean --confirm 清理码`，需要写入授权。清理会永久移除列出的已完成任务记录（含调度历史）和已合入当前 HEAD 的对应分支。仍有工作树、分支已变化或尚未合并时，整项保留。不会清理失败、暂停、运行中的任务或未登记的分支。若要把 clean 用作任务开头，命令行可用 `xagent team -- clean files`。
 
 `/team` 自动保存进度。重启终端后，在**原项目目录**中执行下列命令。省略 ID 时，恢复或重试最近更新且状态符合条件的任务。
 

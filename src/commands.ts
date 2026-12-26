@@ -8,7 +8,7 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
   { command: "/trust", usage: "/trust [once|allow|revoke]", description: "查看项目授权、临时写入一次、信任或撤销" },
   { command: "/permissions", usage: "/permissions", description: "查看读写、子代理和隔离设置" },
   { command: "/diff", usage: "/diff [current|任务ID]", description: "最近记录、当前工作区改动或隔离任务差异" },
-  { command: "/undo", usage: "/undo [--confirm 回退点ID]", description: "先预览再撤销，保留任务前的工作区内容" },
+  { command: "/undo", usage: "/undo [list|--confirm 回退点ID]", description: "查看历史、预览或逐次撤销最近的改动" },
   {
     command: "/help",
     usage: "/help",
@@ -56,7 +56,7 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
   },
   {
     command: "/team",
-    usage: "/team <复杂开发任务>",
+    usage: "/team <复杂开发任务> 或 /team clean [--confirm 清理码]",
     description: "多 Agent 流水线：架构拆解 → Worktree/分步编码 → 异构模型交叉验收 → 按验收意见修复并复验",
   },
   {

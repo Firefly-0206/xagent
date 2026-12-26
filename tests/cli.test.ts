@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { parseCli, UsageError } from "../src/cli-args.js";
+import { readPrompt } from "../src/ask-io.js";
+import { Readable } from "node:stream";
 
 const engine = vi.hoisted(() => ({
   checkAllHealth: vi.fn(), resetAllSessions: vi.fn(), runCouncil: vi.fn(),
@@ -69,6 +71,48 @@ it("stops before invoking an agent on invalid mode", async () => {
   expect(await run("ask", "--mode", "readoly", "change")).toBe(2);
   expect(engine.runSingleTurn).not.toHaveBeenCalled();
   expect(console.error).toHaveBeenCalledWith(expect.stringContaining("--mode"));
+});
+
+it("reads split UTF-8 safely, preserving newlines and keeping input flags literal", async () => {
+  const bytes = Buffer.from("中文\n--allow-once\n");
+  expect(await readPrompt("解释", Readable.from([bytes.subarray(0, 1), bytes.subarray(1)])))
+    .toBe("解释\n\n中文\n--allow-once\n");
+  for (const chunk of ["  ", Buffer.from([255]), Buffer.alloc(1024 * 1024 + 1)]) {
+    await expect(readPrompt("", Readable.from([chunk]))).rejects.toThrow(UsageError);
+  }
+  expect(parseCli(["ask", "--json"], true).ask?.stdin).toBe(true);
+  expect(parseCli(["ask", "hello"], true).ask?.stdin).toBe(false);
+  expect(parseCli(["ask", "hello", "-"]).ask?.stdin).toBe(true);
+  expect(parseCli(["ask", "--", "--json", "-"]).ask).toMatchObject({ json: false, stdin: false, prompt: "--json -" });
+  expect(() => parseCli(["ask", "--json", "--json", "hi"])).toThrow(UsageError);
+});
+
+it("prints one JSON answer without internal reasoning or session IDs", async () => {
+  engine.runSingleTurn.mockImplementation(async (agent, prompt, callbacks) => {
+    callbacks.onSystemNote("note");
+    return { agent, ok: true, text: prompt, thinking: "secret", sessionId: "secret", durationMs: 7 };
+  });
+  expect(await run("ask", "--json", "hi")).toBe(0);
+  expect(console.log).toHaveBeenCalledOnce();
+  const output = vi.mocked(console.log).mock.calls[0][0];
+  expect(output).not.toContain("secret");
+  expect(JSON.parse(output)).toMatchObject({ ok: true, text: "hi", notes: ["note"] });
+});
+
+it.each([true, false])("returns JSON errors for usage and runtime failures (%s)", async usage => {
+  engine.runSingleTurn.mockRejectedValue(new Error("offline"));
+  expect(await run("ask", "--json", usage ? "--typo" : "hi")).toBe(usage ? 2 : 1);
+  expect(console.log).toHaveBeenCalledOnce();
+  expect(JSON.parse(vi.mocked(console.log).mock.calls[0][0])).toMatchObject({ ok: false, error: expect.any(String) });
+});
+
+it("distinguishes cleanup, literal team prompts and history listing", () => {
+  expect(parseCli(["team", "clean"]).sub).toBe("team-clean");
+  expect(parseCli(["team", "--", "clean"]).sub).toBe("team");
+  expect(parseCli(["team", "clean", "up", "tests"]).sub).toBe("team");
+  expect(() => parseCli(["team", "clean", "--confirm", "bad"])).toThrow();
+  expect(parseCli(["undo", "list"]).args).toEqual(["list"]);
+  expect(() => parseCli(["undo", "list", "--allow-once"])).toThrow();
 });
 
 it("sends an escaped flag as text in readonly mode", async () => {

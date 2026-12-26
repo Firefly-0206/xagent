@@ -106,7 +106,7 @@ export class TeamStore {
     return this.read(id);
   }
 
-  private list() {
+  list() {
     const tasks: TeamState[] = [];
     const invalid: string[] = [];
     for (const name of existsSync(this.dir) ? readdirSync(this.dir) : []) {
@@ -115,6 +115,19 @@ export class TeamStore {
       catch { invalid.push(name); }
     }
     return { tasks: tasks.sort((a, b) => b.updated - a.updated), invalid };
+  }
+
+  removeCompleted(task: TeamState, removeBranches: () => void): void {
+    const lock = join(this.dir, task.id + ".lock");
+    writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });
+    try {
+      const current = this.getTask(task.id);
+      if (current.status !== "done" || JSON.stringify(current) !== JSON.stringify(task)) {
+        throw new Error("任务已变化，请重新预览。");
+      }
+      removeBranches();
+      unlinkSync(join(this.dir, task.id + ".json"));
+    } finally { unlinkSync(lock); }
   }
 
   recentAttempts(): Attempt[] {

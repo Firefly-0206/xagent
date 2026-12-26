@@ -9,6 +9,8 @@ import { ConfigError, loadConfig } from "./config.js";
 import { registerMcpInAntigravityGlobalConfig } from "./mcp/subagent-config.js";
 import { startStdioSubagentServer } from "./mcp/subagent-server.js";
 import { parseCli, UsageError } from "./cli-args.js";
+import { answerJson, readPrompt } from "./ask-io.js";
+import { cleanTeam } from "./orchestrator/team-clean.js";
 import { OrchestratorEngine } from "./orchestrator/engine.js";
 import { createProviders } from "./providers/index.js";
 import { createHeadlessPrinter } from "./headless.js";
@@ -26,10 +28,13 @@ ${chalk.bold("用法:")}
   xagent doctor                    检查本机 CLI / SDK 是否可用
   xagent trust [status|allow|revoke] 查看、信任或撤销当前目录授权
   xagent diff [current|任务ID]      查看最近记录、当前改动或隔离任务分支
-  xagent undo [--confirm 回退点ID]  预览或确认撤销最近工作区改动
+  xagent undo [list|--confirm ID]   查看历史、预览或确认撤销最近一轮
+  xagent team clean [--confirm ID]  预览或清理已完成任务及已合并分支
   --allow-once                     仅本次允许写入（ask/team/resume/retry/undo）
   xagent update --check            查询 GitHub 正式版，不自动安装
-  xagent ask [options] "<prompt>"  单次非交互调用指定 Agent
+  xagent ask [options] [prompt]    省略问题时读取管道输入
+    --stdin 或 -                   在问题后附加标准输入（UTF-8，最多 1 MiB）
+    --json                         输出单个 JSON 对象
   xagent council "<prompt>"        三端并行会诊并输出首席架构师汇总共识
   xagent review [scope]            启动多模型异构交叉 Code Review
   xagent team "<task>"             执行 拆解 -> 协作编码 -> 异构验收 全流程
@@ -82,6 +87,8 @@ async function runHeadlessDoctor(engine: OrchestratorEngine): Promise<number> {
   return readyCount > 0 ? 0 : 1;
 }
 
+let jsonOutput = false;
+let response: string | undefined;
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
 
@@ -94,7 +101,13 @@ async function main(): Promise<void> {
     console.log(version);
     return;
   }
-  const { sub, args, ask, once } = parseCli(argv);
+  const end = argv.indexOf("--");
+  jsonOutput = argv[0] === "ask" && argv.slice(1, end < 0 ? argv.length : end).includes("--json");
+  const { sub, args, ask, once } = parseCli(argv, !process.stdin.isTTY);
+  if (ask?.stdin) {
+    if (process.stdin.isTTY) throw new UsageError("请通过管道或文件重定向提供标准输入。");
+    ask.prompt = await readPrompt(ask.prompt, process.stdin);
+  }
   if (sub === "update") {
     try {
       console.log(await checkUpdate());
@@ -114,10 +127,10 @@ async function main(): Promise<void> {
   if (sub === "diff" || sub === "undo") {
     const history = new WorkspaceHistory(access);
     if (once) access.change("once");
-    if (sub === "undo" && args.length && !once && loadConfig(cwd, access.trusted).defaultMode !== "write") {
+    if (sub === "undo" && args[0] === "--confirm" && !once && loadConfig(cwd, access.trusted).defaultMode !== "write") {
       throw new Error("只读模式不可撤销。请确认 ID 后加 --allow-once 单独授权撤销。");
     }
-    console.log(terminalText(sub === "diff" ? history.diff(args[0]) : history.undo(args[1])));
+    console.log(terminalText(sub === "diff" ? history.diff(args[0]) : args[0] === "list" ? history.list() : history.undo(args[1])));
     return;
   }
 
@@ -136,6 +149,11 @@ async function main(): Promise<void> {
   }
 
   const config = loadConfig(cwd, access.trusted);
+  if (sub === "team-clean") {
+    if (once) access.change("once");
+    console.log(terminalText(cleanTeam(access, once || config.defaultMode === "write", args[2])));
+    return;
+  }
   if (once) {
     access.change("once");
     config.defaultMode = "write";
@@ -187,8 +205,11 @@ async function main(): Promise<void> {
       let passed: boolean;
       if (ask) {
         if (ask.mode) engine.setMode(ask.mode);
-        const result = await engine.runSingleTurn(ask.agent ?? engine.getLeadAgent(), ask.prompt, printer,
+        const notes: string[] = [];
+        const output = ask.json ? { onSystemNote: (note: string) => { notes.push(note); } } : printer;
+        const result = await engine.runSingleTurn(ask.agent ?? engine.getLeadAgent(), ask.prompt, output,
           controller.signal, { modelOverride: ask.modelOverride, effortOverride: ask.effortOverride });
+        if (ask.json) response = answerJson(result, controller.signal.aborted, notes);
         passed = result.ok;
       } else if (sub === "review" || sub === "council") {
         const results = sub === "review"
@@ -221,8 +242,11 @@ async function main(): Promise<void> {
 }
 
 await main().catch((error: unknown) => {
-  console.error(chalk.red(terminalText(error instanceof Error ? error.message : String(error))));
+  const message = terminalText(error instanceof Error ? error.message : String(error));
+  if (jsonOutput) response = JSON.stringify({ ok: false, text: "", error: message });
+  else console.error(chalk.red(message));
   if (process.exitCode !== 130) {
     process.exitCode = error instanceof UsageError || error instanceof ConfigError ? 2 : 1;
   }
 });
+if (response) console.log(response);

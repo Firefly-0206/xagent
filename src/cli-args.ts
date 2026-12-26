@@ -6,7 +6,7 @@ export class UsageError extends Error {}
 const commands = ["trust", "diff", "undo", "doctor", "ask", "review", "council", "team", "tasks", "resume", "retry",
   "update", "scheduler", "memory", "mcp-install", "mcp-server"];
 
-function parseAsk(args: string[]) {
+function parseAsk(args: string[], piped: boolean) {
   let agent: AgentId | undefined;
   let mode: PermissionMode | undefined;
   let effortOverride: EffortLevel | undefined;
@@ -15,6 +15,12 @@ function parseAsk(args: string[]) {
   const parts: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
+    if (arg === "--json" || arg === "--stdin" || arg === "-") {
+      const key = arg === "-" ? "--stdin" : arg;
+      if (seen.has(key)) throw new UsageError(`请勿重复指定 ${key}。`);
+      seen.add(key);
+      continue;
+    }
     if (arg === "--") {
       parts.push(...args.slice(i + 1));
       break;
@@ -53,34 +59,42 @@ function parseAsk(args: string[]) {
     }
   }
   const prompt = parts.join(" ").trim();
-  if (!prompt) throw new UsageError("用法：xagent ask [选项] <问题>");
+  const stdin = seen.has("--stdin") || (!prompt && piped);
+  if (!prompt && !stdin) throw new UsageError("用法：xagent ask [选项] <问题>");
   const resolved = model ? resolveModelInput(model, agent) : undefined;
-  return { prompt, mode, agent: agent ?? resolved?.agent, modelOverride: resolved?.modelId, effortOverride };
+  return { prompt, stdin, json: seen.has("--json"), mode, agent: agent ?? resolved?.agent, modelOverride: resolved?.modelId, effortOverride };
 }
 
-export function parseCli(argv: string[]) {
+export function parseCli(argv: string[], piped = false) {
   const end = argv.indexOf("--");
   const once = ["ask", "team", "resume", "retry", "undo"].includes(argv[0]) &&
     argv.slice(0, end < 0 ? argv.length : end).includes("--allow-once");
   const input = [...argv];
   if (once) input.splice(input.indexOf("--allow-once"), 1);
-  const parsed = parseCommand(input);
-  if (once && parsed.sub === "undo" && parsed.args.length === 0) {
+  const parsed = parseCommand(input, piped);
+  if (once && parsed.sub === "undo" && parsed.args[0] !== "--confirm") {
     throw new UsageError("请先执行 xagent undo，查看确认 ID。");
   }
   if (once && parsed.ask?.mode === "readonly") throw new UsageError("只读模式不能与 --allow-once 同时使用。");
   return { ...parsed, once };
 }
 
-function parseCommand(argv: string[]) {
+function parseCommand(argv: string[], piped: boolean) {
   const [sub, ...args] = argv;
   if (sub !== undefined && !commands.includes(sub)) throw new UsageError(`未知命令 ${sub}，请运行 xagent --help。`);
-  if (sub === "ask") return { sub, args, ask: parseAsk(args) };
+  if (sub === "ask") return { sub, args, ask: parseAsk(args, piped) };
+  if (sub === "team" && args[0] === "clean" && (args.length === 1 || args[1].startsWith("-"))) {
+    if (args.length !== 1 && (args.length !== 3 || args[1] !== "--confirm" || !/^[a-f0-9]{12}$/.test(args[2]))) {
+      throw new UsageError("用法：xagent team clean [--confirm 清理码]");
+    }
+    return { sub: "team-clean", args };
+  }
   if (sub === "trust") {
     if (args.length > 1 || (args.length && !["allow", "revoke", "status"].includes(args[0]))) {
       throw new UsageError("用法：xagent trust [status|allow|revoke]");
     }
   } else if (sub === "undo") {
+    if (args.length === 1 && args[0] === "list") return { sub, args };
     if (args.length && (args.length !== 2 || args[0] !== "--confirm" || !/^[a-f0-9]{12}$/.test(args[1]))) {
       throw new UsageError("用法：xagent undo [--confirm 回退点ID]");
     }

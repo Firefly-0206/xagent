@@ -1,12 +1,13 @@
 import { randomBytes, createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { setImmediate } from "node:timers/promises";
 import {
   chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
   renameSync, rmSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { stripVTControlCharacters } from "node:util";
+import { promisify, stripVTControlCharacters } from "node:util";
 import { z } from "zod";
 import { ProjectAccess, savePrivate, within } from "../project-access.js";
 import { TeamStore } from "./team-state.js";
@@ -14,10 +15,14 @@ import { TeamStore } from "./team-state.js";
 const file = z.object({ bytes: z.string(), mode: z.number().int().min(0).max(0o777) }).nullable();
 type FileState = z.infer<typeof file>;
 const journal = z.object({
+  created: z.number().optional(),
+  skipped: z.number().optional(),
   id: z.string().regex(/^[a-f0-9]{12}$/), root: z.string(), base: z.string(),
   changes: z.array(z.object({ path: z.string(), before: file, after: file })),
 });
-type Snapshot = { base: string; files: Map<string, FileState> };
+type Entry = z.infer<typeof journal>;
+const historySchema = journal.extend({ previous: z.array(journal).max(9).default([]) });
+type Snapshot = { base: string; files: Map<string, FileState>; skipped: Set<string> };
 
 function git(cwd: string, args: string[], diff = false): string {
   const result = spawnSync("git", ["--no-pager", "-c", "core.fsmonitor=false", ...args], {
@@ -52,28 +57,55 @@ function safePath(root: string, path: string): string {
   return full;
 }
 
+class UnsupportedFile extends Error {}
+
 function readFile(root: string, path: string): FileState {
   const full = safePath(root, path);
   const info = lstatSync(full, { throwIfNoEntry: false });
   if (!info) return null;
   if (!info.isFile() || info.nlink !== 1 || info.size > 4 * 1024 * 1024) {
-    throw new Error(`不支持链接、子模块或大于 4 MiB 的文件：${path}`);
+    throw new UnsupportedFile(`不支持链接、子模块或大于 4 MiB 的文件：${path}`);
   }
   return { bytes: readFileSync(full).toString("base64"), mode: info.mode & 0o777 };
 }
 
-function snapshot(root: string): Snapshot {
-  const base = baseState(root);
+async function snapshot(root: string): Promise<Snapshot> {
+  const run = async (...args: string[]) => (await promisify(execFile)("git",
+    ["--no-pager", "-c", "core.fsmonitor=false", ...args],
+    { cwd: root, encoding: "utf8", windowsHide: true, timeout: 15000, maxBuffer: 16 * 1024 * 1024 })).stdout;
+  // Even on a non-repository, wait for every process to release its working directory.
+  const results = await Promise.allSettled([
+    run("rev-parse", "--abbrev-ref", "HEAD"), run("rev-parse", "--verify", "HEAD"),
+    run("ls-files", "--stage", "-z", "--", "."),
+    run("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."),
+  ]);
+  const [branch, head, index, paths] = results.map(result => {
+    if (result.status === "rejected") throw new Error("Git 无法读取工作区或文件清单过大。");
+    return result.value;
+  });
+  const base = createHash("sha256").update(branch).update(head).update(index).digest("hex");
   const files = new Map<string, FileState>();
+  const skipped = new Set<string>();
   let total = 0;
-  for (const path of git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."]).split("\0")) {
+  let nextYield = Date.now() + 8;
+  for (const path of paths.split("\0")) {
+    if (Date.now() >= nextYield) {
+      await setImmediate();
+      nextYield = Date.now() + 8;
+    }
     if (!path || /(^|\/)(\.xagent|\.env(?:\..*)?|\.npmrc|\.xagent\.json|[^/]+\.(pem|key))(\/|$)/i.test(path)) continue;
-    const state = readFile(root, path);
+    let state: FileState;
+    try { state = readFile(root, path); }
+    catch (error) {
+      if (!(error instanceof UnsupportedFile)) throw error;
+      skipped.add(path);
+      continue;
+    }
     total += state?.bytes.length ?? 0;
     if (files.size >= 10000 || total > 64 * 1024 * 1024) throw new Error("工作区超出快照上限。");
     files.set(path, state);
   }
-  return { base, files };
+  return { base, files, skipped };
 }
 
 function same(a: FileState, b: FileState): boolean {
@@ -104,7 +136,7 @@ const diffOptions = ["--no-ext-diff", "--no-textconv", "--no-color"];
 const display = (s: string) => stripVTControlCharacters(s).slice(0, 24000) +
   (s.length > 24000 ? "\n… 差异已截断。" : "");
 
-/** One private, project-scoped checkpoint. Never modify Git HEAD, branches or index. */
+/** A bounded stack saved in one atomic rename. The top remains readable by older versions. */
 export class WorkspaceHistory {
   private readonly path: string;
   constructor(private readonly access: ProjectAccess) {
@@ -142,17 +174,20 @@ export class WorkspaceHistory {
     const { root } = this.access;
     try {
       let before: Snapshot | undefined;
-      try { before = snapshot(root); }
+      try { before = await snapshot(root); }
       catch (err) { note(`本轮无法使用 /undo（需要已有提交的 Git 工作区）。${String(err)}`); }
       try {
         return await run();
       } finally {
         if (before) {
           try {
-            const after = snapshot(root);
+            const after = await snapshot(root);
             if (before.base !== after.base) throw new Error("分支、HEAD 或暂存区已变更。");
+            const skipped = new Set([...before.skipped, ...after.skipped]);
+            if (skipped.size) note(`/undo 跳过 ${skipped.size} 个链接、子模块或大文件：${display([...skipped].slice(0, 5).join("、"))}`);
             const changes = [];
             for (const path of new Set([...before.files.keys(), ...after.files.keys()])) {
+              if (skipped.has(path)) continue;
               const a = before.files.get(path) ?? null;
               const b = after.files.get(path) ?? null;
               if (!same(a, b)) changes.push({ path, before: a, after: b });
@@ -164,7 +199,18 @@ export class WorkspaceHistory {
                 throw new Error("忽略规则和文件集合同时变化，无法识别新增文件。");
               }
               const id = randomBytes(6).toString("hex");
-              savePrivate(this.path, { id, root, base: before.base, changes });
+              const entry = { id, root, base: before.base, changes, created: Date.now(), skipped: skipped.size };
+              const previous: Entry[] = [];
+              if (existsSync(this.path)) {
+                const { previous: older, ...last } = this.read();
+                let remaining = 128 * 1024 * 1024 - Buffer.byteLength(JSON.stringify(entry));
+                for (const item of [last, ...older]) {
+                  remaining -= Buffer.byteLength(JSON.stringify(item));
+                  if (previous.length >= 9 || remaining < 0) break;
+                  previous.push(item);
+                }
+              }
+              savePrivate(this.path, { ...entry, previous });
               note(`已记录 ${changes.length} 个文件的改动，可用 /diff 查看，/undo 预览回退。`);
             }
           } catch (err) { note(`本轮未生成回退点。${String(err)}`); }
@@ -175,9 +221,19 @@ export class WorkspaceHistory {
 
   private read() {
     if (!existsSync(this.path)) throw new Error("没有可用的工作区回退点。隔离任务请使用 /diff 任务ID。");
-    const result = journal.safeParse(JSON.parse(readFileSync(this.path, "utf8")));
-    if (!result.success || result.data.root !== this.access.root) throw new Error("回退点损坏或不属于当前项目。");
+    const result = historySchema.safeParse(JSON.parse(readFileSync(this.path, "utf8")));
+    if (!result.success || [result.data, ...result.data.previous].some(e => e.root !== this.access.root)) {
+      throw new Error("回退点损坏或不属于当前项目。");
+    }
     return result.data;
+  }
+
+  list(): string {
+    if (!existsSync(this.path)) return "没有可用的工作区回退点。";
+    const top = this.read();
+    return ["从新到旧逐次撤销，请用 /undo 预览最新记录。", ...[top, ...top.previous].map((entry, i) =>
+      `${i + 1}. ${entry.id} · ${entry.changes.length} 个文件 · ${entry.created ? new Date(entry.created).toLocaleString() : "旧版记录"}` +
+      (entry.skipped ? ` · 跳过 ${entry.skipped} 项` : ""))].join("\n");
   }
 
   diff(task = ""): string {
@@ -222,9 +278,10 @@ export class WorkspaceHistory {
 
   undo(confirm = ""): string {
     const { root } = this.access;
-    const { id, base, changes } = this.read();
+    const { id, base, changes, previous, skipped } = this.read();
     if (!confirm) {
       return display([`将恢复以下 ${changes.length} 个文件到本轮开始时的内容。执行期间的手动编辑也会被撤销。`,
+        ...(skipped ? [`此回退点未包含 ${skipped} 个链接、子模块或大文件。`] : []),
         ...changes.map(c => (c.before ? "恢复 " : "移除新增 ") + c.path)].join("\n")) +
         `\n确认请执行 /undo --confirm ${id} 或 xagent undo --confirm ${id}`;
     }
@@ -232,18 +289,19 @@ export class WorkspaceHistory {
     if (!this.access.canWrite) throw new Error("撤销需要临时授权或信任项目。");
     const release = this.lock();
     try {
-      this.access.consumeWrite();
       if (this.read().id !== id || baseState(root) !== base) throw new Error("回退点、分支或暂存区已变化，停止撤销。");
       for (const c of changes) {
         if (!same(readFile(root, c.path), c.after)) throw new Error(`${c.path} 已再次修改，停止撤销。`);
       }
+      this.access.consumeWrite();
       const restored: typeof changes = [];
       try {
         for (const c of changes) {
           restoreFile(root, c.path, c.after, c.before);
           restored.push(c);
         }
-        unlinkSync(this.path);
+        if (previous.length) savePrivate(this.path, { ...previous[0], previous: previous.slice(1) });
+        else unlinkSync(this.path);
       } catch (err) {
         const failed = [];
         for (const c of restored.reverse()) {

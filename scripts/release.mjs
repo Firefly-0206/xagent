@@ -45,17 +45,40 @@ try {
   assert.equal(run("-v"), version);
   assert.ok(run("--help").includes("XAgent CLI v" + version));
   // Exercise the installed entry point without reading user settings or calling an agent.
-  const local = (...args) => spawnSync(process.execPath,
+  const withInput = (input, ...args) => spawnSync(process.execPath,
     [join(cwd, "node_modules", name, "bin", "xagent.js"), ...args], {
-      cwd, encoding: "utf8", timeout: 20000, windowsHide: true,
+      cwd, input, encoding: "utf8", timeout: 20000, windowsHide: true,
       env: { ...process.env, HOME: temp, USERPROFILE: temp },
     });
+  const local = (...args) => withInput("", ...args);
   const invalid = (args, expected) => {
     const result = local(...args);
     assert.equal(result.status, 2, result.error?.message || result.stderr);
     assert.match(result.stderr, expected);
   };
   invalid(["ask", "--mode", "readoly"], /--mode/);
+  assert.equal(JSON.parse(local("ask", "--json").stdout).ok, false);
+  assert.match(local("undo", "list").stdout, /没有可用/);
+  assert.match(local("team", "clean").stdout, /没有可安全清理/);
+  // The executable only echoes stdin as a Claude result. Never use a real provider here.
+  const fixture = join(temp, "echo.cjs");
+  writeFileSync(fixture, `#!/usr/bin/env node
+const result = require("node:fs").readFileSync(0, "utf8");
+console.log(JSON.stringify({ type: "result", result }));
+`, { mode: 0o755 });
+  const shim = join(temp, "echo.cmd");
+  if (windows) writeFileSync(shim, '"%~dp0echo.cjs" %*');
+  mkdirSync(join(temp, ".xagent"), { recursive: true });
+  writeFileSync(join(temp, ".xagent", "config.json"), JSON.stringify({
+    binaries: { claude: windows ? shim : fixture }, defaultMode: "readonly",
+  }));
+  const piped = withInput("中文\n--allow-once", "ask", "-a", "claude", "--json", "--stdin", "解释");
+  assert.equal(piped.status, 0, piped.stderr || piped.stdout);
+  // Project memory may prepend a context block to the actual question.
+  assert.ok(JSON.parse(piped.stdout).text.trimEnd().endsWith("解释\n\n中文\n--allow-once"));
+  const implicit = withInput("多行\n问题", "ask", "--json", "-a", "claude");
+  assert.equal(implicit.status, 0, implicit.stderr || implicit.stdout);
+  assert.ok(JSON.parse(implicit.stdout).text.trimEnd().endsWith("多行\n问题"));
   assert.match(local("trust").stdout, /未信任/);
   assert.equal(local("trust", "allow").status, 0);
   assert.match(local("trust").stdout, /已信任/);

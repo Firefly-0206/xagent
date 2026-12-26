@@ -3,6 +3,7 @@ import { Box, useApp } from "ink";
 import { SLASH_COMMANDS } from "../commands.js";
 import type { ProjectAccess } from "../project-access.js";
 import { WorkspaceHistory } from "../orchestrator/workspace-history.js";
+import { cleanTeam } from "../orchestrator/team-clean.js";
 import { saveUserPreferences as persistPreferences } from "../config.js";
 import { registerMcpInAntigravityGlobalConfig } from "../mcp/subagent-config.js";
 import {
@@ -310,15 +311,30 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
           (argText === "allow" ? "\n当前模式不变，可执行 /mode write。重启后加载项目配置。" : "") });
         return;
       }
+      if (cmd === "/team" && restTokens[0] === "clean" && (restTokens.length === 1 || restTokens[1].startsWith("-"))) {
+        if (argText !== "clean" && !/^clean --confirm [a-f0-9]{12}$/.test(argText)) {
+          throw new Error("用法：/team clean [--confirm 清理码]");
+        }
+        const once = access.singleUse;
+        try {
+          appendTimeline({ role: "system", content: cleanTeam(access, mode === "write", restTokens[2]) });
+        } finally {
+          if (once && !access.singleUse) {
+            engine.setMode("readonly");
+            setMode("readonly");
+          }
+        }
+        return;
+      }
       if (cmd === "/diff" || cmd === "/undo") {
         const history = new WorkspaceHistory(access);
-        if (cmd === "/undo" && argText) {
+        if (cmd === "/undo" && argText && argText !== "list") {
           if (!/^--confirm [a-f0-9]{12}$/.test(argText)) throw new Error("请先运行 /undo 获取确认 ID。");
           if (mode !== "write") throw new Error("只读模式不可撤销，请先使用 /trust once 或在已信任项目中切换到 WRITE。");
         }
         const once = access.singleUse;
         try {
-          const content = cmd === "/diff" ? history.diff(argText) : history.undo(restTokens[1]);
+          const content = cmd === "/diff" ? history.diff(argText) : argText === "list" ? history.list() : history.undo(restTokens[1]);
           appendTimeline({ role: "system", content });
         } finally {
           if (once && !access.singleUse) {
