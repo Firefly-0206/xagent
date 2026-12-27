@@ -315,3 +315,72 @@ it("parses planner JSON containing a fenced example", () => {
   const raw = JSON.stringify({ subtasks: [{ id: "api", title: "A", prompt, assignee: "codex" }] });
   expect(extractTeamPlanJson(raw, ["codex"])?.[0].prompt).toBe(prompt);
 });
+
+describe("dependency execution", () => {
+  it.each(["pass", "conflict", "resume", "repair"])("transfers parent commits and handles %s", async scenario => {
+    const cwd = mkdtempSync(join(tmpdir(), "xagent-deps-"));
+    tempDirs.push(cwd);
+    git(cwd, "init", "-q");
+    git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", "init");
+    const subtasks = ["child", "a", "b"].map(id => ({
+      id, title: id, prompt: id, assignee: "codex", filesHint: ["src"], dependsOn: id === "child" ? ["a", "b"] : [],
+    }));
+    let reviews = 0;
+    const calls: string[] = [];
+    const codex = mockProvider("codex", () => "");
+    codex.runTurn = async o => {
+      const fixing = scenario === "repair" && reviews > 0;
+      const id = fixing ? "a" : o.prompt.split("\n")[0];
+      calls.push(id);
+      if (id === "child") {
+        expect(readFileSync(join(o.cwd, "a.txt"), "utf8")).toBe("a");
+        expect(readFileSync(join(o.cwd, "b.txt"), "utf8")).toBe("b");
+        expect(o.systemContext).toContain("a：done");
+      }
+      const fail = scenario === "resume" && id === "a" && calls.filter(c => c === id).length === 1;
+      if (!fail) writeFileSync(join(o.cwd, scenario === "conflict" ? "same.txt" : id + ".txt"), fixing ? "fixed" : id);
+      return { agent: "codex", ok: !fail, text: "done", thinking: "", toolCalls: [], durationMs: 1,
+        usage: { inputTokens: 10, outputTokens: 5, cachedInputTokens: 0, reasoningTokens: 0 } };
+    };
+    const engine = new OrchestratorEngine({ cwd, config: config(), providers: {
+      codex, agy: mockProvider("agy", () => "unused"),
+      claude: mockProvider("claude", o => JSON.stringify(o.prompt.startsWith("原始需求")
+        ? { summary: "verified", issues: scenario === "repair" && ++reviews === 1 ? [
+          { subtask: "a", severity: "must_fix", file: "a.txt", title: "fix", detail: "wrong", fix: "correct" },
+        ] : [], notes: "" } : { subtasks })),
+    } });
+    let progress = initialProgress();
+    const passed = await engine.runTeamWorkflow("build", {
+      onTeamEvent: event => { progress = updateProgress(progress, event); },
+    });
+    expect(passed).toBe(scenario === "pass" || scenario === "repair");
+    expect(progress.overlaps).toBe(1);
+    if (!passed) {
+      expect(progress.rows.find(r => r.id === "child")?.state).toBe("阻塞");
+      expect(calls).not.toContain("child");
+    }
+    if (scenario === "resume") expect(await engine.resumeTeamWorkflow("resume", progress.id)).toBe(true);
+    if (scenario !== "conflict") expect(calls.filter(c => c === "child")).toHaveLength(1);
+    if (scenario === "repair") {
+      const child = git(cwd, "branch", "--format=%(refname:short)", "--list", "xagent/child-*");
+      expect(git(cwd, "show", child + ":a.txt")).toBe("fixed");
+      expect(reviews).toBe(2);
+    }
+    expect(calls.filter(c => c === "b")).toHaveLength(1);
+    expect(engine.listTeamTasks(progress.id)).toContain(calls.length * 15 + " tokens");
+    expect(git(cwd, "status", "--porcelain")).toBe("");
+  }, 60000);
+});
+
+it("keeps auto consultations read-only even in a writable session", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "xagent-auto-"));
+  tempDirs.push(cwd);
+  const calls: RunTurnOptions[] = [];
+  const engine = new OrchestratorEngine({ cwd, config: config({ enableSubagents: true }), providers: {
+    claude: mockProvider("claude", o => { calls.push(o); return "ok"; }),
+    codex: mockProvider("codex", () => "unused"), agy: mockProvider("agy", () => "unused"),
+  } });
+  await engine.runSingleTurn("claude", "解释", undefined, undefined, { readonly: true });
+  expect(calls[0]).toMatchObject({ mode: "readonly", allowSubagents: false });
+  expect(engine.getMode()).toBe("write");
+});

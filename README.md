@@ -36,12 +36,12 @@ xagent doctor
 - 卸载请运行 `npm uninstall -g @firefly26/xagent-cli`。
 - `xagent update --check` 查询 [GitHub 正式版](https://github.com/Firefly-0206/xagent/releases)，不会自动安装。
 
-### 从 GitHub 附件安装 v1.2.1（可选）
+### 从 GitHub 附件安装 v1.3.0（可选）
 
-从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.2.1) 下载 `firefly26-xagent-cli-1.2.1.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
+从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.3.0) 下载 `firefly26-xagent-cli-1.3.0.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
 
 ```bash
-npm install -g ./firefly26-xagent-cli-1.2.1.tgz
+npm install -g ./firefly26-xagent-cli-1.3.0.tgz
 xagent --version
 xagent --help
 xagent doctor
@@ -199,6 +199,21 @@ echo "解释项目结构" | xagent ask --mode readonly --json
 - 按 Esc 暂停，等待保存进度后再输入新命令。结束后会自动显示本次摘要，输入 `/panel` 可再次查看本次启动以来最近一次运行的摘要。重启后用 `/tasks` 查询任务记录。
 
 非交互式 `xagent team` 继续输出逐条日志，便于重定向和自动化处理。
+
+## 自动选择工作流
+
+`/auto --preview 实现前后端登录并补测试` 在本地展示选择和原因，不调用模型。去掉 `--preview` 才执行。命令行也支持 `xagent auto --preview "审查当前改动"`。
+
+- 根据中英文关键词选择只读问答、交叉审查、方案会诊、单助手修改或团队开发。意图不明默认只读，复杂表述可能误判，可显式指定工作流。
+- 写入需要原有项目授权和 write 模式。命令行可显式加 `--allow-once` 临时授权一次。预览不改变授权。
+
+## 团队任务依赖与用量
+
+规划器可为最多五个步骤提供 `dependsOn`，例如前端任务依赖 `["api"]`。没有依赖的步骤在独立分支并行执行。下游等待上游成功后合入对应提交，修复时也同步更新。关闭隔离后按依赖顺序在当前目录串行执行。旧计划默认无依赖。
+
+面板用 ← 标出前置任务。并行步骤的预计文件范围重叠时提前提醒，提示取决于规划器给出的路径，不保证发现全部冲突。依赖合并失败会阻塞下游并保留分支。隔离任务的分支差异包含上游改动，最终仍需自行确认合并。
+
+`/tasks 任务ID` 或 `xagent tasks 任务ID` 可查跨恢复累计执行时间、调用次数及已上报的输入和输出 tokens。时间按实际运行时段计算，排除暂停间隔。未上报次数单独列出。
 
 ## /team 智能调度
 

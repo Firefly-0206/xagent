@@ -7,6 +7,7 @@ type Step = Extract<TeamEvent, { type: "step" }>["state"];
 interface Row {
   id: string;
   title: string;
+  dependsOn?: string[];
   agent: AgentId;
   state: Step | "等待";
   activity?: string;
@@ -30,6 +31,7 @@ export interface TeamProgress {
   review: string;
   usage?: TurnUsage;
   missing: number;
+  overlaps?: number;
 }
 
 export function initialProgress(now = Date.now()): TeamProgress {
@@ -49,7 +51,7 @@ export function updateProgress(p: TeamProgress, event: TeamEvent, now = Date.now
         integration: event.isolated ? "等待" : "跳过" };
     case "plan":
       return { ...p, phase: "开发", agent: undefined, activity: undefined,
-        rows: event.tasks.map(t => ({ id: t.id, title: clean(t.title), agent: t.assignee, state: "等待", elapsed: 0 })) };
+        rows: event.tasks.map(t => ({ id: t.id, title: clean(t.title), dependsOn: t.dependsOn?.map(clean), agent: t.assignee, state: "等待", elapsed: 0 })) };
     case "phase": {
       const next = { ...p, phase: event.phase, agent: event.agent, round: event.round ?? p.round, activity: undefined };
       if (event.phase === "集成") next.integration = "试合并";
@@ -74,6 +76,7 @@ export function updateProgress(p: TeamProgress, event: TeamEvent, now = Date.now
     case "usage":
       return { ...p, usage: addUsage(p.usage, event.usage), missing: p.missing + (event.usage ? 0 : 1),
         rows: update(event.id, r => ({ ...r, usage: addUsage(r.usage, event.usage) })) };
+    case "overlap": return { ...p, overlaps: event.count };
     case "check":
       return { ...p, integration: event.command.replace(/^npm run /, "").split(" --")[0] };
     case "integration":
@@ -95,9 +98,10 @@ export const tokens = (usage?: TurnUsage) => usage ? formatTokens(usage.inputTok
 export function teamSummary(p: TeamProgress, outcome: string, now = Date.now()): string {
   const lines = [
     [`${p.id} · ${outcome}`, clock(now - p.started), `本次 ${tokens(p.usage)} tokens${p.missing ? "（仅已上报）" : ""}`].join("  ·  "),
+    ...(p.overlaps ? ["预计修改范围重叠 " + p.overlaps + " 处"] : []),
     ...p.rows.map(r => {
       const owner = r.previous ? r.previous + " → " + r.agent : r.agent;
-      return `  [${owner}] ${r.title} · ${r.state} · ${clock(r.elapsed)} · ${tokens(r.usage)} tokens`;
+      return `  [${owner}] ${r.title}${r.dependsOn?.length ? " ← " + r.dependsOn.join(", ") : ""} · ${r.state} · ${clock(r.elapsed)} · ${tokens(r.usage)} tokens`;
     }),
   ];
   if (p.rows.length) lines.push(`子任务 ${completed(p)}/${p.rows.length} · 集成 ${p.integration} · 验收 ${p.review} · 修复 ${p.round} 轮`);

@@ -2,12 +2,13 @@ import type { AgentId, RunTurnOptions, RunTurnResult, TurnUsage } from "../types
 
 export type TeamEvent =
   | { type: "start"; id: string; isolated: boolean; resumed: boolean; round: number }
-  | { type: "plan"; tasks: { id: string; title: string; assignee: AgentId }[] }
+  | { type: "plan"; tasks: { id: string; title: string; assignee: AgentId; dependsOn?: string[] }[] }
   | { type: "phase"; phase: "规划" | "验收" | "修复" | "集成" | "收尾"; agent?: AgentId; round?: number }
+  | { type: "overlap"; count: number }
   | { type: "check"; command: string }
   | { type: "integration"; state: "试合并通过" | "检查通过" | "失败" | "无改动" | "中断" }
   | { type: "verdict"; issues?: number }
-  | { type: "step"; id: string; agent: AgentId; state: "开发" | "修复" | "复用" | "完成" | "失败" | "中断" }
+  | { type: "step"; id: string; agent: AgentId; state: "阻塞" | "开发" | "修复" | "复用" | "完成" | "失败" | "中断" }
   | { type: "activity"; id?: string; label: string }
   | { type: "usage"; id?: string; usage?: TurnUsage };
 

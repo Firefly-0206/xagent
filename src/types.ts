@@ -226,4 +226,5 @@ export interface TeamSubtask {
   assignee: AgentId;
   prompt: string;
   filesHint?: string[];
+  dependsOn?: string[];
 }

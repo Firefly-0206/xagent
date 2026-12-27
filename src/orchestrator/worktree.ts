@@ -216,8 +216,26 @@ export class WorktreeManager {
    * Commit whatever the agent left in the worktree onto its branch and collect the diff
    * against the base commit, so the work survives removal of the worktree directory.
    */
+  public inherit(lease: WorktreeLease, parents: FinalizedLease[]): void {
+    const git = (...args: string[]) => runGit(lease.path, args);
+    for (const parent of parents) {
+      if (parent.error) throw new Error(parent.error);
+      if (!parent.tip || git("merge-base", "--is-ancestor", parent.tip, "HEAD").ok) continue;
+      const status = git("status", "--porcelain", "--untracked-files=all");
+      if (!status.ok || status.stdout || detectGitBranch(lease.path) !== lease.branchName ||
+          git("rev-parse", "--verify", "MERGE_HEAD").ok) throw new Error("下游工作区状态异常：" + lease.path);
+      const merged = git(...FALLBACK_IDENTITY, "merge", "--no-edit", "--no-gpg-sign", "--no-autostash",
+        "--no-overwrite-ignore", parent.tip);
+      if (!merged.ok) {
+        const files = git("diff", "--name-only", "--diff-filter=U").stdout;
+        if (git("rev-parse", "--verify", "MERGE_HEAD").ok) git("merge", "--abort");
+        throw new Error("依赖合并失败 " + parent.lease.branchName + " → " + lease.branchName + "：" + (files || merged.stderr));
+      }
+    }
+  }
+
   public finalizeLease(lease: WorktreeLease, commitMessage: string, maxDiffChars = 48000): FinalizedLease {
-    if (detectGitBranch(lease.path) !== lease.branchName) {
+    if (detectGitBranch(lease.path) !== lease.branchName || runGit(lease.path, ["rev-parse", "--verify", "MERGE_HEAD"]).ok) {
       return { lease, hasChanges: false, diff: "", error: "工作区分支已变化，保留现场供核查" };
     }
     const committed = runGit(lease.path, ["diff", "--raw", "--no-renames", lease.baseSha, "HEAD", "--"]);

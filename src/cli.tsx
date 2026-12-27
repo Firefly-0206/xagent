@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { routeAuto, describeRoute } from "./orchestrator/auto.js";
 import { stopChildren } from "./providers/subprocess.js";
 import { terminalText } from "./terminal-text.js";
 import React from "react";
@@ -33,6 +34,7 @@ ${chalk.bold("用法:")}
   xagent team clean [--confirm ID]  预览或清理已完成任务及已合并分支
   --allow-once                     仅本次允许写入（ask/team/resume/retry/undo）
   xagent update --check            查询 GitHub 正式版，不自动安装
+  xagent auto [--preview] [--allow-once] <任务>  自动选择工作流
   xagent ask [options] [prompt]    省略问题时读取管道输入
     --stdin 或 -                   在问题后附加标准输入（UTF-8，最多 1 MiB）
     --json                         输出单个 JSON 对象
@@ -105,7 +107,15 @@ async function main(): Promise<void> {
   }
   const end = argv.indexOf("--");
   jsonOutput = argv[0] === "ask" && argv.slice(1, end < 0 ? argv.length : end).includes("--json");
-  const { sub, args, ask, once } = parseCli(argv, !process.stdin.isTTY);
+  const parsed = parseCli(argv, !process.stdin.isTTY);
+  const { args, once } = parsed;
+  const auto = parsed.sub === "auto" ? routeAuto(args.join(" ")) : undefined;
+  if (auto) {
+    console.log(describeRoute(auto));
+    if (parsed.preview) return;
+  }
+  const sub = auto?.kind ?? parsed.sub;
+  const ask = auto?.kind === "ask" ? parseCli(["ask", "--mode", auto.mode, "--", ...args]).ask : parsed.ask;
   if (ask?.stdin) {
     if (process.stdin.isTTY) throw new UsageError("请通过管道或文件重定向提供标准输入。");
     ask.prompt = await readPrompt(ask.prompt, process.stdin);
@@ -165,6 +175,7 @@ async function main(): Promise<void> {
     config.defaultMode = "write";
     config.enableSubagents = false;
   }
+  if (auto?.mode === "write" && config.defaultMode !== "write") throw new Error("当前只读，确认后可使用 --allow-once。");
   if (!access.canWrite && (ask?.mode === "write" || ["team", "resume", "retry"].includes(sub))) {
     throw new Error("项目未授权写入，请使用 --allow-once，或确认可信后运行 xagent trust allow。");
   }

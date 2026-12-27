@@ -72,6 +72,12 @@ console.log(JSON.stringify({ type: "result", result }));
   writeFileSync(join(temp, ".xagent", "config.json"), JSON.stringify({
     binaries: { claude: windows ? shim : fixture }, defaultMode: "readonly",
   }));
+  const preview = local("auto", "--preview", "实现前后端登录");
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.match(preview.stdout, /auto → team/);
+  const denied = local("auto", "修复登录");
+  assert.notEqual(denied.status, 0);
+  assert.match(denied.stderr, /只读/);
   const piped = withInput("中文\n--allow-once", "ask", "-a", "claude", "--json", "--stdin", "解释");
   assert.equal(piped.status, 0, piped.stderr || piped.stdout);
   // Project memory may prepend a context block to the actual question.

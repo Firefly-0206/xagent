@@ -17,6 +17,7 @@ export const TeamPlanSchema = z.object({
     title: z.string(),
     assignee: agent,
     prompt: z.string(),
+    dependsOn: z.array(z.string()).max(5).optional(),
     filesHint: z.array(z.string()).optional(),
   })).min(1).max(5),
 });
@@ -47,6 +48,9 @@ const checkpoint = z.object({
   issues: z.array(IssueSchema),
   earlierIssues: z.array(IssueSchema).optional(),
   reason: z.string().optional(),
+  stats: z.object({
+    elapsed: z.number(), calls: z.number(), missing: z.number(), input: z.number(), output: z.number(),
+  }).optional(),
   attempts: z.array(attemptSchema).optional(),
 });
 export type TeamState = z.infer<typeof checkpoint>;
@@ -146,10 +150,11 @@ export class TeamStore {
       const details = (s.plan?.subtasks ?? []).map(t => {
         const branch = s.branches.find(b => b.sub === t.id);
         const done = Object.hasOwn(s.replies, "exec:" + t.id);
-        return `  ${done ? "✓" : "○"} [${t.assignee}] ${t.title}` + (branch ? " · xagent/" + branch.id : "");
+        return `  ${done ? "✓" : "○"} [${t.assignee}] ${t.title}` + (t.dependsOn?.length ? " ← " + t.dependsOn.join(", ") : "") + (branch ? " · xagent/" + branch.id : "");
       });
       return stripVTControlCharacters([
         header, (s.isolated ? "Worktree 隔离" : "当前目录") + " · 修复轮次 " + s.round,
+        ...(s.stats ? [describeStats(s.stats)] : []),
         ...details, ...(s.reason ? ["上次停止原因：" + s.reason] : []),
       ].join("\n"));
     });
@@ -200,4 +205,10 @@ export class TeamStore {
       unlinkSync(lock);
     }
   }
+}
+
+export function describeStats(s: NonNullable<TeamState["stats"]>): string {
+  const tokens = s.calls > s.missing ? (s.input + s.output) + " tokens（输入 " + s.input + "，输出 " + s.output + "）" : "用量未知";
+  return "累计执行 " + (s.elapsed / 1000).toFixed(1) + " 秒 · " + s.calls + " 次调用 · " + tokens +
+    (s.missing ? " · " + s.missing + " 次未上报" : "");
 }

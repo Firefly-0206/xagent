@@ -3,7 +3,7 @@ import type { AgentId, EffortLevel, PermissionMode } from "./types.js";
 
 export class UsageError extends Error {}
 
-const commands = ["trust", "diff", "undo", "doctor", "ask", "review", "council", "team", "tasks", "resume", "retry",
+const commands = ["trust", "diff", "undo", "doctor", "auto", "ask", "review", "council", "team", "tasks", "resume", "retry",
   "update", "scheduler", "memory", "migrate", "mcp-install", "mcp-server"];
 
 function parseAsk(args: string[], piped: boolean) {
@@ -69,16 +69,18 @@ function parseAsk(args: string[], piped: boolean) {
 
 export function parseCli(argv: string[], piped = false) {
   const end = argv.indexOf("--");
-  const once = ["ask", "team", "resume", "retry", "undo"].includes(argv[0]) &&
+  const once = ["ask", "auto", "team", "resume", "retry", "undo"].includes(argv[0]) &&
     argv.slice(0, end < 0 ? argv.length : end).includes("--allow-once");
   const input = [...argv];
   if (once) input.splice(input.indexOf("--allow-once"), 1);
+  const preview = input[0] === "auto" && input.slice(1, input.includes("--") ? input.indexOf("--") : undefined).includes("--preview");
+  if (preview) input.splice(input.indexOf("--preview"), 1);
   const parsed = parseCommand(input, piped);
   if (once && parsed.sub === "undo" && parsed.args[0] !== "--confirm") {
     throw new UsageError("请先执行 xagent undo，查看确认 ID。");
   }
   if (once && parsed.ask?.mode === "readonly") throw new UsageError("只读模式不能与 --allow-once 同时使用。");
-  return { ...parsed, once };
+  return { ...parsed, once, preview };
 }
 
 function parseCommand(argv: string[], piped: boolean) {
@@ -118,7 +120,7 @@ function parseCommand(argv: string[], piped: boolean) {
     if (["diff", "tasks", "resume", "retry"].includes(sub) && (args.length > 1 || args[0]?.trim() === "")) {
       throw new UsageError(`用法：xagent ${sub} [ID]`);
     }
-    if ((sub === "team" || sub === "council") && !args.join(" ").trim()) {
+    if ((sub === "auto" || sub === "team" || sub === "council") && !args.join(" ").trim()) {
       throw new UsageError(`用法：xagent ${sub} <任务内容>`);
     }
   }

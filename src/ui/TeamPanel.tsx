@@ -5,7 +5,7 @@ import { AGENT_META } from "../types.js";
 import { clock, completed, tokens, type TeamProgress } from "./team-progress.js";
 
 const badge = {
-  等待: ["○", "gray"], 开发: ["●", "cyan"], 修复: ["●", "yellow"],
+  阻塞: ["!", "red"], 等待: ["○", "gray"], 开发: ["●", "cyan"], 修复: ["●", "yellow"],
   完成: ["✓", "green"], 复用: ["↻", "green"], 失败: ["×", "red"], 中断: ["Ⅱ", "yellow"],
 };
 const statusColor = (value: string) => value.endsWith("通过") ? "green"
@@ -47,7 +47,7 @@ export function TeamPanel({ progress: p, stopping }: { progress: TeamProgress; s
         {!stopping && p.activity && <Text dimColor> · {p.activity}</Text>}
         {!stopping && count > 0 && <>
           {"  "}<Text color="green">{"━".repeat(filled)}</Text><Text color="gray">{"─".repeat(slots - filled)}</Text>
-          {`  ${done}/${count}`}{!narrow && " 子任务"}
+          {`  ${done}/${count}`}{!narrow && " 子任务"}{count > 0 && !narrow && " " + Math.floor(done * 100 / count) + "%"}{p.overlaps ? " ⚠" + p.overlaps : ""}
         </>}
       </Text>
       {count > 0 && <Box flexDirection="column" marginY={1}>
@@ -61,7 +61,7 @@ export function TeamPanel({ progress: p, stopping }: { progress: TeamProgress; s
                 <Text color={AGENT_META[row.agent].badgeColor} bold>{row.agent}</Text>
               </Box>
               <Box flexGrow={1} flexBasis={0} marginRight={1}>
-                <Text wrap="truncate-end">{terminalText(row.title || row.id)}</Text>
+                <Text wrap="truncate-end">{terminalText((row.dependsOn?.length ? row.id + " ← " + row.dependsOn.join(",") + " " : p.rows.some(r => r.dependsOn?.length) ? row.id + " " : "") + (row.title || row.id))}</Text>
               </Box>
               <Box width={wide ? 22 : 6} flexShrink={0}>
                 <Text wrap="truncate-end" color={color}>{row.state}{wide && row.activity ? " · " + terminalText(row.activity) : ""}</Text>

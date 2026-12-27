@@ -1,0 +1,29 @@
+import { expect, it } from "vitest";
+import { routeAuto } from "../src/orchestrator/auto.js";
+import { parseCli } from "../src/cli-args.js";
+import { normalizeTeamPlan } from "../src/orchestrator/team-plan.js";
+
+it("chooses local workflows conservatively", () => {
+  expect(routeAuto("不要修改，解释如何修复")).toMatchObject({ kind: "ask", mode: "readonly" });
+  expect(routeAuto("修复不能登录的问题").mode).toBe("write");
+  expect(routeAuto("修复退格键")).toMatchObject({ kind: "ask", mode: "write" });
+  expect(routeAuto("review this diff").kind).toBe("review");
+  expect(routeAuto("讨论架构").kind).toBe("council");
+  expect(routeAuto("实现前后端登录并补测试").kind).toBe("team");
+  for (const prompt of ["无需修改代码", "别修复，先看看", "review without making a fix", "只分析如何实现"]) {
+    expect(routeAuto(prompt).mode).toBe("readonly");
+  }
+  expect(routeAuto("看看").mode).toBe("readonly");
+  expect(parseCli(["auto", "--preview", "fix it"])).toMatchObject({ preview: true, args: ["fix it"] });
+  expect(parseCli(["auto", "--", "--preview", "--allow-once"])).toMatchObject({ preview: false, once: false });
+  expect(() => parseCli(["auto", "--preview"])).toThrow();
+});
+
+it("rejects ambiguous, missing or cyclic dependencies and normalizes references", () => {
+  const step = (id: string, ...dependsOn: string[]) => ({ id, dependsOn, title: id, prompt: id, assignee: "codex" });
+  const plan = (...subtasks: unknown[]) => normalizeTeamPlan({ subtasks }, ["codex"]);
+  expect(() => plan(step("a", "b"), step("b", "a"))).toThrow();
+  expect(() => plan(step("a", "c"))).toThrow();
+  expect(() => plan(step("a"), step("a"), step("b", "a"))).toThrow();
+  expect(plan(step("b", "a/c"), step("a/c"))?.[1].dependsOn).toEqual(["a-c"]);
+});

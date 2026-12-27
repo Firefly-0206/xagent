@@ -1,3 +1,4 @@
+import { routeAuto, describeRoute } from "../orchestrator/auto.js";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Box, useApp } from "ink";
 import { SLASH_COMMANDS } from "../commands.js";
@@ -303,8 +304,34 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
   const runSlashCommand = useCallback(
     async (raw: string) => {
       const [cmdName, ...restTokens] = raw.trim().split(/\s+/);
-      const argText = restTokens.join(" ").trim();
-      const cmd = cmdName.toLowerCase();
+      let argText = restTokens.join(" ").trim();
+      let cmd = cmdName.toLowerCase();
+      if (cmd === "/auto") {
+        const preview = restTokens[0] === "--preview";
+        argText = raw.trim().slice(cmdName.length).trim().replace(/^--preview(?:\s+|$)/, "");
+        if (!argText) throw new Error("用法：/auto [--preview] <任务>");
+        const route = routeAuto(argText);
+        appendTimeline({ role: "system", content: describeRoute(route) });
+        if (preview) return;
+        if (route.mode === "write" && mode !== "write") throw new Error("当前只读，请先确认 /permissions 和 /mode。");
+        if (route.kind === "ask") {
+          const controller = new AbortController();
+          abortRef.current = controller;
+          setIsBusy(true);
+          try {
+            await engine.runSingleTurn(engine.getLeadAgent(), argText, {
+              onStreamEvent: handleStreamEvent, onSystemNote: handleSystemNote, onAgentResult: handleAgentResult,
+            }, controller.signal, { readonly: route.mode === "readonly" });
+          } finally {
+            setMode(engine.getMode());
+            setLiveStatuses(createInitialLiveStatuses());
+            setIsBusy(false);
+            abortRef.current = null;
+          }
+          return;
+        }
+        cmd = "/" + route.kind;
+      }
 
       if (cmd === "/permissions" || cmd === "/trust") {
         const status = cmd === "/trust" ? access.change(argText) : access.status();
@@ -327,7 +354,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
           (argText === "allow" ? "\n当前模式不变，可执行 /mode write。重启后加载项目配置。" : "") });
         return;
       }
-      if (cmd === "/team" && restTokens[0] === "clean" && (restTokens.length === 1 || restTokens[1].startsWith("-"))) {
+      if (cmdName.toLowerCase() === "/team" && restTokens[0] === "clean" && (restTokens.length === 1 || restTokens[1].startsWith("-"))) {
         if (argText !== "clean" && !/^clean --confirm [a-f0-9]{12}$/.test(argText)) {
           throw new Error("用法：/team clean [--confirm 清理码]");
         }

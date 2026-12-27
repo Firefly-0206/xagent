@@ -5,6 +5,7 @@ export interface SlashCommandSpec {
 }
 
 export const SLASH_COMMANDS: SlashCommandSpec[] = [
+  { command: "/auto", usage: "/auto [--preview] <任务>", description: "本地选择问答、审查、会诊或团队开发，preview 仅预览" },
   { command: "/trust", usage: "/trust [once|allow|revoke]", description: "查看项目授权、临时写入一次、信任或撤销" },
   { command: "/permissions", usage: "/permissions", description: "查看读写、子代理和隔离设置" },
   { command: "/diff", usage: "/diff [current|任务ID]", description: "最近记录、当前工作区改动或隔离任务差异" },

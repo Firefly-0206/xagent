@@ -21,9 +21,10 @@ export function teamPlanJsonSchema(agents: AgentId[]): Record<string, unknown> {
             title: { type: "string" },
             assignee: { type: "string", enum: agents },
             prompt: { type: "string" },
+            dependsOn: { type: "array", items: { type: "string" } },
             filesHint: { type: "array", items: { type: "string" } },
           },
-          required: ["id", "title", "assignee", "prompt", "filesHint"],
+          required: ["id", "title", "assignee", "prompt", "filesHint", "dependsOn"],
           additionalProperties: false,
         },
       },
@@ -47,10 +48,13 @@ export function normalizeTeamPlan(value: unknown, fallbackAgents: AgentId[]): Te
         ? { ...sub, assignee: fallbackAgents[index % fallbackAgents.length] } : sub) };
   }
   const parsed = TeamPlanSchema.safeParse(value);
-  if (!parsed.success) return undefined;
+  if (!parsed.success) {
+    if (Array.isArray(tasks) && tasks.some(t => t?.dependsOn !== undefined)) throw new Error("依赖计划格式无效，请重新规划。");
+    return undefined;
+  }
 
   const usedIds = new Set<string>();
-  return parsed.data.subtasks.map((task, idx) => {
+  const normalized: TeamSubtask[] = parsed.data.subtasks.map((task, idx) => {
     const assigned = fallbackAgents.includes(task.assignee)
       ? task.assignee
       : fallbackAgents[idx % fallbackAgents.length];
@@ -68,6 +72,46 @@ export function normalizeTeamPlan(value: unknown, fallbackAgents: AgentId[]): Te
       filesHint: task.filesHint,
     };
   });
+  parsed.data.subtasks.forEach((task, index) => {
+    if (!task.dependsOn?.length) return;
+    normalized[index].dependsOn = [...new Set(task.dependsOn)].map(ref => {
+      const matches = parsed.data.subtasks.flatMap((t, i) => t.id === ref ? [normalized[i].id] : []);
+      if (matches.length !== 1) throw new Error("依赖不存在或名称重复：" + ref);
+      return matches[0];
+    });
+  });
+  return orderedTasks(normalized);
+}
+
+export function orderedTasks(tasks: TeamSubtask[]): TeamSubtask[] {
+  const done = new Set<string>();
+  const result: TeamSubtask[] = [];
+  while (result.length < tasks.length) {
+    const next = tasks.find(t => !done.has(t.id) && t.dependsOn?.every(id => done.has(id)) !== false);
+    if (!next) throw new Error("任务依赖成环、缺失或 ID 重复，已停止派发。");
+    done.add(next.id);
+    result.push(next);
+  }
+  return result;
+}
+
+export function overlaps(tasks: TeamSubtask[]): string[] {
+  const ancestors = new Map<string, Set<string>>();
+  const files = tasks.map(t => (t.filesHint ?? []).map(path => {
+    const key = path.replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "");
+    return process.platform === "win32" ? key.toLowerCase() : key;
+  }).filter(Boolean));
+  const warnings: string[] = [];
+  tasks.forEach((task, i) => {
+    const parents = new Set((task.dependsOn ?? []).flatMap(id => [id, ...(ancestors.get(id) ?? [])]));
+    ancestors.set(task.id, parents);
+    for (let j = 0; j < i; j++) {
+      if (parents.has(tasks[j].id)) continue;
+      const common = files[i].find(a => files[j].some(b => a === b || a.startsWith(b + "/") || b.startsWith(a + "/")));
+      if (common) warnings.push(tasks[j].id + " / " + task.id + " · " + common);
+    }
+  });
+  return warnings;
 }
 
 /** Readable version of a /team plan, shown instead of the planner's JSON. */
@@ -77,6 +121,7 @@ export function renderTeamPlan(subtasks: TeamSubtask[], summary?: string): strin
     `拆分为 ${subtasks.length} 个子任务：`,
     ...subtasks.flatMap((sub, i) => [
       `${i + 1}. [${sub.id}] ${sub.title} → ${AGENT_META[sub.assignee].name}`,
+      ...(sub.dependsOn?.length ? ["   依赖：" + sub.dependsOn.join("、")] : []),
       ...(sub.filesHint && sub.filesHint.length > 0 ? [`   涉及：${sub.filesHint.join("、")}`] : []),
     ]),
   ].join("\n");
