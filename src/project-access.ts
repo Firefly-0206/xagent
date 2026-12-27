@@ -11,8 +11,8 @@ export function within(root: string, path: string): boolean {
 /** Resolve symlinks before checking scope. Never create a requested directory. */
 export function scopedDirectory(root: string, requested?: string): string {
   if (!requested?.trim()) return root;
-  const base = realpathSync(root);
-  const dir = realpathSync(resolve(base, requested.trim()));
+  const base = realpathSync.native(root);
+  const dir = realpathSync.native(resolve(base, requested.trim()));
   if (!within(base, dir) || !statSync(dir).isDirectory()) throw new Error("子代理目录必须位于当前项目内。");
   return dir;
 }
@@ -30,13 +30,15 @@ export function savePrivate(path: string, data: unknown, pretty = false): void {
 
 export class ProjectAccess {
   readonly root: string;
+  readonly legacyRoot: string;
   readonly dir: string;
   private readonly file: string;
   private readonly identity: string;
   private once = false;
 
   constructor(cwd: string, stateDir = join(homedir(), ".xagent", "projects")) {
-    this.root = realpathSync(cwd);
+    this.legacyRoot = realpathSync(cwd);
+    this.root = realpathSync.native(cwd);
     const stat = statSync(this.root, { bigint: true });
     this.identity = JSON.stringify([this.root, String(stat.dev), String(stat.ino)]);
     this.dir = join(stateDir, createHash("sha256").update(this.identity).digest("hex"));
@@ -47,11 +49,11 @@ export class ProjectAccess {
     const fingerprint = (path: string) => {
       try {
         const file = join(root, path);
-        const canonical = realpathSync(file);
+        const canonical = realpathSync.native(file);
         if (canonical !== file) throw new Error("请先检查配置文件链接：" + file);
         return createHash("sha256").update(readFileSync(file)).digest("hex");
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
+        if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return "absent";
         throw error;
       }
     };
@@ -65,8 +67,8 @@ export class ProjectAccess {
   trustsLease(path: string): boolean {
     try {
       const parent = join(this.root, ".xagent", "worktrees");
-      const child = realpathSync(path);
-      return this.trusted && dirname(child) === parent && realpathSync(parent) === parent &&
+      const child = realpathSync.native(path);
+      return this.trusted && dirname(child) === parent && realpathSync.native(parent) === parent &&
         this.configFingerprint(child) === this.configFingerprint();
     } catch { return false; }
   }
@@ -74,7 +76,7 @@ export class ProjectAccess {
   get trusted(): boolean {
     try {
       const stat = statSync(this.root, { bigint: true });
-      const current = JSON.stringify([realpathSync(this.root), String(stat.dev), String(stat.ino)]);
+      const current = JSON.stringify([realpathSync.native(this.root), String(stat.dev), String(stat.ino)]);
       const grant = JSON.parse(readFileSync(this.file, "utf8"));
       return current === this.identity && grant.identity === current &&
         (grant.config ?? "absent") === this.configFingerprint();

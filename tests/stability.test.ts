@@ -1,5 +1,5 @@
 import "./task-env.js";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -219,3 +219,35 @@ it("recovers only its missing checkout and avoids project hooks on automatic com
     expect(git("config", "user.name").trim()).toBe("Test");
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 }, 20000);
+
+it("admits just one concurrent claimant after interrupted task lock recovery", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "xa-race-"));
+  try {
+    const id = "0123456789ab";
+    const dead = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+    for (const ext of [".lock", ".lock.recovery"]) writeFileSync(join(cwd, id + ext), String(dead.pid));
+    const children = Array.from({ length: 4 }, () => spawn(process.execPath,
+      ["--import", "tsx", "--input-type=module", "-e", `
+        import { acquireTaskLock } from "./src/project-lock.ts";
+        process.send("ready");
+        process.once("message", () => {
+          try {
+            const release = acquireTaskLock(process.argv[1], process.argv[2]);
+            process.once("message", () => { release(); process.disconnect(); });
+            process.send("owner");
+          } catch { process.send("busy"); process.disconnect(); }
+        });
+      `, cwd, id], { windowsHide: true, stdio: ["ignore", "ignore", "inherit", "ipc"] }));
+    const exits = children.map(p => new Promise(resolve => p.once("exit", resolve)));
+    const messages = () => Promise.all(children.map(p => new Promise(resolve => p.once("message", resolve))));
+    try {
+      await messages();
+      const states = messages();
+      children.forEach(p => p.send("go"));
+      expect((await states).filter(s => s === "owner")).toHaveLength(1);
+    } finally {
+      for (const p of children) if (p.connected) p.send("release", () => {});
+      await Promise.all(exits);
+    }
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+}, 30000);

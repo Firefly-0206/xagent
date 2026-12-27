@@ -630,3 +630,11 @@ it("records a single successful review for the next native turn", async () => {
   await engine.runCrossReview("mock");
   expect(engine.blackboard.buildDeltaHandoff("claude")).toContain("single finding");
 });
+
+it("ignores fences inside JSON strings while rejecting multiple answers", () => {
+  const fence = "```";
+  const body = { prompt: fence + "ts\nexample\n" + fence };
+  const answer = fence + "json\n" + JSON.stringify(body) + "\n" + fence;
+  expect(parseJsonLoose(answer)).toEqual(body);
+  expect(parseJsonLoose(answer + "\n" + answer)).toBeUndefined();
+});

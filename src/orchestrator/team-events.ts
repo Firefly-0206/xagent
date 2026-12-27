@@ -7,7 +7,7 @@ export type TeamEvent =
   | { type: "overlap"; count: number }
   | { type: "check"; command: string }
   | { type: "integration"; state: "试合并通过" | "检查通过" | "失败" | "无改动" | "中断" }
-  | { type: "verdict"; issues?: number }
+  | { type: "verdict"; blocked?: boolean; issues?: number }
   | { type: "step"; id: string; agent: AgentId; state: "阻塞" | "开发" | "修复" | "复用" | "完成" | "失败" | "中断" }
   | { type: "activity"; id?: string; label: string }
   | { type: "usage"; id?: string; usage?: TurnUsage };

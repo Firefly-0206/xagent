@@ -25,7 +25,7 @@ const clean = (text: string) => stripVTControlCharacters(text).replace(/[\x00-\x
 const sensitive = /-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}|\bBearer\s+\S+|(?:api[_-]?key|token|password|secret|密码|密钥)\s*["']?\s*[:=：]\s*\S+|:\/\/[^/\s]+:[^/\s]+@/i;
 
 function projectRoot(cwd: string): string {
-  const start = realpathSync(resolve(cwd));
+  const start = realpathSync.native(resolve(cwd));
   for (let dir = start; ; dir = dirname(dir)) {
     if (existsSync(join(dir, ".git"))) return dir;
     if (dirname(dir) === dir) return start;
@@ -167,6 +167,8 @@ export class ProjectMemory {
   private execute(input: string): string {
     const [action, ...args] = (input || "list").split(" ");
     const arg = args.join(" ");
+    if ((["forget", "accept"].includes(action) && args.length !== 1) ||
+        (["on", "off", "status", "list"].includes(action) && args.length)) throw Error("用法：" + usage);
     const disabled = existsSync(this.off);
     if (action === "off" || action === "on") {
       if (action === "off") {
@@ -211,7 +213,10 @@ export class ProjectMemory {
       unlinkSync(join(this.dir, item.id + ".json"));
       return "已删除 " + item.id;
     }
-    if (action === "edit") item.text = args.slice(1).join(" ");
+    if (action === "edit") {
+      item.text = args.slice(1).join(" ");
+      if (items.some(i => i !== item && i.text === item.text)) throw Error("已存在相同内容。");
+    }
     else item.pending = false;
     this.save(item);
     return "已更新 " + item.id + (item.pending ? "（仍待确认）" : "");

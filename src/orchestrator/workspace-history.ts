@@ -1,4 +1,4 @@
-import { acquireProjectLock } from "../project-lock.js";
+import { acquireProjectLock, writeOwner } from "../project-lock.js";
 import { randomBytes, createHash } from "node:crypto";
 import { execFile, spawnSync } from "node:child_process";
 import { setImmediate } from "node:timers/promises";
@@ -20,6 +20,7 @@ const journal = z.object({
   skipped: z.number().optional(),
   id: z.string().regex(/^[a-f0-9]{12}$/), root: z.string(), base: z.string(),
   changes: z.array(z.object({ path: z.string(), original: z.string().optional(), before: file, after: file })),
+  checkedShape: z.boolean().optional(),
   checkedVisibility: z.boolean().optional(),
 });
 type Entry = z.infer<typeof journal>;
@@ -42,7 +43,7 @@ function baseState(root: string): string {
 }
 
 function safePath(root: string, path: string): string {
-  if (!path || /[\\:\x00-\x1f]/.test(path) || path.includes("\uFFFD") ||
+  if (!path || (process.platform === "win32" && path.includes(":")) || /[\\\x00-\x1f]/.test(path) || path.includes("\uFFFD") ||
       path.split("/").some(p => !p || p === "." || p === ".." || /^\.git$/i.test(p) || /[. ]$/.test(p))) {
     throw new Error("不支持的快照路径。");
   }
@@ -51,7 +52,7 @@ function safePath(root: string, path: string): string {
   let dir = dirname(full);
   while (dir !== root) {
     const info = lstatSync(dir, { throwIfNoEntry: false });
-    if (info && (!info.isDirectory() || info.isSymbolicLink() || !within(root, realpathSync(dir)))) {
+    if (info && (!info.isDirectory() || info.isSymbolicLink() || !within(root, realpathSync.native(dir)))) {
       throw new Error("快照目录已变更，拒绝访问。");
     }
     dir = dirname(dir);
@@ -101,7 +102,7 @@ async function snapshot(root: string): Promise<Snapshot> {
     try { state = readFile(root, path); }
     catch (error) {
       if (!(error instanceof UnsupportedFile)) throw error;
-      skipped.add(path);
+      skipped.add(key(path));
       continue;
     }
     total += state?.bytes.length ?? 0;
@@ -114,7 +115,7 @@ async function snapshot(root: string): Promise<Snapshot> {
 const key = (path: string) => process.platform === "linux" ? path : path.toLowerCase();
 function hidden(snapshot: Snapshot, path: string) {
   const name = key(path);
-  if (snapshot.ignored.has(name) || snapshot.skipped.has(path)) return true;
+  if (snapshot.ignored.has(name) || snapshot.skipped.has(name)) return true;
   for (let i = name.indexOf("/"); i !== -1; i = name.indexOf("/", i + 1)) {
     if (snapshot.ignored.has(name.slice(0, i + 1))) return true;
   }
@@ -168,7 +169,7 @@ export class WorkspaceHistory {
       try { before = await snapshot(root); }
       catch (err) { note(`本轮无法使用 /undo（需要已有提交的 Git 工作区）。${String(err)}`); }
       try {
-        return await run();
+        return await writeOwner.run(release.token, run);
       } finally {
         if (before) {
           try {
@@ -176,6 +177,19 @@ export class WorkspaceHistory {
             if (before.base !== after.base) throw new Error("分支、HEAD 或暂存区已变更。");
             const skipped = new Set([...before.skipped, ...after.skipped]);
             if (skipped.size) note(`/undo 跳过 ${skipped.size} 个链接、子模块或大文件：${display([...skipped].slice(0, 5).join("、"))}`);
+            // A tracked file replaced by a directory appears both as a skipped
+            // index entry and as new children. Never record only half of that edit.
+            const all = new Set([...before.files.keys(), ...after.files.keys(), ...skipped].map(key));
+            for (const name of all) {
+              for (let i = name.indexOf("/"); i !== -1; i = name.indexOf("/", i + 1)) {
+                if (all.has(name.slice(0, i))) throw Error("文件与目录互换，已保留原回退点。");
+              }
+            }
+            for (const [name, old] of before.files) {
+              if (old && !after.files.has(name) && lstatSync(safePath(root, name), { throwIfNoEntry: false })?.isDirectory()) {
+                throw Error("文件已变为目录，已保留原回退点。");
+              }
+            }
             const changes: Entry["changes"] = [];
             const renamed = new Map<string, string>();
             const oldNames = new Map([...before.files.keys()].map(name => [key(name), name]));
@@ -190,7 +204,7 @@ export class WorkspaceHistory {
             }
             const destinations = new Set(renamed.values());
             for (const path of new Set([...before.files.keys(), ...after.files.keys()])) {
-              if (skipped.has(path) || destinations.has(path)) continue;
+              if (skipped.has(key(path)) || destinations.has(path)) continue;
               if (hidden(before, path) || hidden(after, path)) {
                 throw new Error("文件的忽略状态发生变化，已保留原回退点。");
               }
@@ -201,12 +215,12 @@ export class WorkspaceHistory {
             }
             if (changes.length) {
               // A newly visible file may have existed before a change to ignore rules.
-              if (changes.some(c => /(^|\/)\.gitignore$/.test(c.path)) &&
+              if (changes.some(c => /(^|\/)\.gitignore$/i.test(c.path)) &&
                   changes.some(c => !c.before && !before!.files.has(c.path))) {
                 throw new Error("忽略规则和文件集合同时变化，无法识别新增文件。");
               }
               const id = randomBytes(6).toString("hex");
-              const entry = { id, root, base: before.base, changes, created: Date.now(), skipped: skipped.size, checkedVisibility: true };
+              const entry = { id, root, base: before.base, changes, created: Date.now(), skipped: skipped.size, checkedShape: true, checkedVisibility: true };
               const previous: Entry[] = [];
               if (existsSync(this.path)) {
                 const { previous: older, ...last } = this.read();
@@ -276,7 +290,7 @@ export class WorkspaceHistory {
           writeFileSync(join(dir, key), Buffer.from(c[key]?.bytes ?? "", "base64"), { mode: 0o600 });
         }
         const diff = git(dir, ["diff", "--no-index", ...diffOptions, "--", "before", "after"], true);
-        lines.push(diff.includes("Binary files ") ? "二进制内容有变化" : diff.split("\n").slice(4).join("\n"));
+        lines.push(/^Binary files /m.test(diff.split("\n@@")[0]) ? "二进制内容有变化" : diff.split("\n").slice(4).join("\n"));
         if (lines.join("\n").length > 24000) break;
       }
       return display(lines.join("\n"));
@@ -285,7 +299,10 @@ export class WorkspaceHistory {
 
   undo(confirm = ""): string {
     const { root } = this.access;
-    const { id, base, changes, previous, skipped, checkedVisibility } = this.read();
+    const { id, base, changes, previous, skipped, checkedVisibility, checkedShape } = this.read();
+    if (skipped && !checkedShape && changes.some(c => !c.before && c.path.includes("/"))) {
+      throw Error("旧回退点含跳过的路径，无法排除文件与目录互换。请手动核对 /diff。");
+    }
     if (!checkedVisibility && changes.some(c => !c.before)) {
       throw new Error("旧版回退点无法确认新增文件的来源，已禁止自动删除。请通过 /diff 核对后手动处理。");
     }

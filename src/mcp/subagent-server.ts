@@ -62,7 +62,7 @@ const writeQueues = new Map<string, Promise<void>>();
 
 export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
   const memory = new ProjectMemory(ctx.cwd);
-  const root = realpathSync(ctx.cwd);
+  const root = realpathSync.native(ctx.cwd);
   const dispatch = async (mode: PermissionMode, signal: AbortSignal, run: () => Promise<RunTurnResult>) => {
     if (mode !== "write") return run();
     const prior = writeQueues.get(root) ?? Promise.resolve();
@@ -367,7 +367,7 @@ export async function startStdioSubagentServer(): Promise<void> {
 const isDirectEntry = (() => {
   try {
     if (!process.argv[1]) return false;
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+    return realpathSync.native(process.argv[1]) === realpathSync.native(fileURLToPath(import.meta.url));
   } catch {
     return process.argv[1]?.includes("subagent-server") ?? false;
   }

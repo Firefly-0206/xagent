@@ -1,3 +1,4 @@
+import { writeOwner } from "../project-lock.js";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -126,6 +127,9 @@ export async function runJsonlSubprocess(
     };
     // Allow spawning official `claude` even if user launches xagent from inside another Claude terminal
     delete childEnv.CLAUDECODE;
+    const owner = writeOwner.getStore();
+    if (owner) childEnv.XAGENT_WRITE_OWNER = owner;
+    else delete childEnv.XAGENT_WRITE_OWNER;
 
     const child = spawn(...directCommand(binary, args), {
       cwd,

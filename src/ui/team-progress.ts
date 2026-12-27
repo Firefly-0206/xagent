@@ -82,7 +82,7 @@ export function updateProgress(p: TeamProgress, event: TeamEvent, now = Date.now
     case "integration":
       return { ...p, integration: event.state };
     case "verdict":
-      return { ...p, review: event.issues === undefined ? "无有效结论" : event.issues ? `待修 ${event.issues} 项` : "通过" };
+      return { ...p, review: event.blocked && !event.issues ? "未通过" : event.issues === undefined ? "无有效结论" : event.issues ? `待修 ${event.issues} 项` : "通过" };
   }
 }
 

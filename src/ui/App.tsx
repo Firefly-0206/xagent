@@ -876,7 +876,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
 
       const remember = /^记住[：:]\s*(.+)$/s.exec(input.trim());
       if (remember) {
-        void runSlashCommand("/memory add " + remember[1]).catch(reportError);
+        void runSlashCommand("/memory add note " + remember[1]).catch(reportError);
         return;
       }
       const route = parsePromptRouting(input, leadAgent);

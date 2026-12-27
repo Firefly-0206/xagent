@@ -1,13 +1,15 @@
-import { execFileSync } from "node:child_process";
+import { acquireTaskLock, alive } from "../project-lock.js";
 import { randomBytes } from "node:crypto";
+import { savePrivate } from "../project-access.js";
 import { stateDirectory } from "../project-state.js";
-import { existsSync, mkdirSync, readFileSync, statSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { z } from "zod";
 import { IssueSchema } from "./team-verify.js";
 import { attemptSchema, type Attempt } from "./scheduler.js";
 
+const archive = z.array(z.object({ id: z.string(), updated: z.number(), attempts: z.array(attemptSchema).max(100) })).max(100);
 const agent = z.enum(["claude", "codex", "agy"]);
 const commit = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 export const TeamPlanSchema = z.object({
@@ -41,11 +43,14 @@ const checkpoint = z.object({
     id: z.string().regex(/^[A-Za-z0-9_-]+$/),
     baseSha: commit,
     tip: commit.optional(),
+    inherited: commit.optional(),
+    finalized: z.boolean().optional(),
   })),
   replies: z.record(z.string(), z.string()),
   started: z.array(z.string()),
   round: z.number().int().nonnegative(),
   issues: z.array(IssueSchema),
+  outstanding: z.array(IssueSchema).optional(),
   earlierIssues: z.array(IssueSchema).optional(),
   reason: z.string().optional(),
   stats: z.object({
@@ -55,30 +60,13 @@ const checkpoint = z.object({
 });
 export type TeamState = z.infer<typeof checkpoint>;
 
-/** PID reuse is possible. Only reclaim a live PID when its process started after the record. */
-function alive(pid: number, recordedAt: number): boolean {
-  try { process.kill(pid, 0); }
-  catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
-  if (pid === process.pid) return Date.now() - process.uptime() * 1000 <= recordedAt + 2000;
-  if (!Number.isSafeInteger(pid) || pid <= 0) return true;
-  try {
-    const options = { encoding: "utf8" as const, timeout: 2500, windowsHide: true, env: { ...process.env, LC_ALL: "C" } };
-    const started = process.platform === "win32"
-      ? Number(execFileSync(join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-          ["-NoProfile", "-NonInteractive", "-Command", "[DateTimeOffset]::new((Get-Process -Id " + pid + ").StartTime).ToUnixTimeMilliseconds()"], options))
-      : Date.parse(execFileSync(process.platform === "darwin" ? "/bin/ps" : "/usr/bin/ps", ["-p", String(pid), "-o", "lstart="], options).trim());
-    return !Number.isFinite(started) || started <= recordedAt + 2000;
-  } catch { return true; }
-
-}
-
 /** Per-project journal outside the checkout. Never accept a worktree path from JSON. */
 export class TeamStore {
   private readonly dir: string;
   private readonly root: string;
 
   constructor(cwd: string) {
-    this.root = realpathSync(cwd);
+    this.root = realpathSync.native(cwd);
     this.dir = stateDirectory(this.root, "tasks");
   }
 
@@ -91,7 +79,7 @@ export class TeamStore {
   }
 
   save(state: TeamState): void {
-    state.updated = Date.now();
+    state.updated = Math.max(Date.now(), state.updated + 1);
     const path = join(this.dir, state.id + ".json");
     const temp = path + ".tmp-" + randomBytes(6).toString("hex");
     writeFileSync(temp, JSON.stringify(state), { mode: 0o600, flag: "wx" });
@@ -101,7 +89,8 @@ export class TeamStore {
   private read(id: string): TeamState {
     if (stateDirectory(this.root, "tasks") !== this.dir) throw new Error("项目目录已更换，请重启。");
     const state = checkpoint.parse(JSON.parse(readFileSync(join(this.dir, id + ".json"), "utf8")));
-    if (state.cwd !== this.root || state.id !== id) throw new Error("任务与当前项目不匹配");
+    if (realpathSync.native(state.cwd) !== this.root || state.id !== id) throw new Error("任务与当前项目不匹配");
+    state.cwd = this.root;
     if (state.status === "running" && !alive(state.pid, state.updated)) state.status = "paused";
     return state;
   }
@@ -123,23 +112,40 @@ export class TeamStore {
   }
 
   removeCompleted(task: TeamState, removeBranches: () => void): void {
-    const lock = join(this.dir, task.id + ".lock");
-    writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });
+    const release = acquireTaskLock(this.dir, task.id);
     try {
       const current = this.getTask(task.id);
       if (current.status !== "done" || JSON.stringify(current) !== JSON.stringify(task)) {
         throw new Error("任务已变化，请重新预览。");
       }
+      if (current.attempts?.length) {
+        const releaseArchive = acquireTaskLock(this.dir, "attempts");
+        try {
+          const saved = this.archived().filter(s => s.id !== current.id);
+          saved.push({ id: current.id, updated: current.updated, attempts: current.attempts });
+          savePrivate(join(this.dir, "attempts.json"), saved.sort((a, b) => b.updated - a.updated).slice(0, 100));
+        } finally { releaseArchive(); }
+      }
       removeBranches();
       unlinkSync(join(this.dir, task.id + ".json"));
-    } finally { unlinkSync(lock); }
+    } finally { release(); }
+  }
+
+  private archived() {
+    const file = join(this.dir, "attempts.json");
+    if (!existsSync(file)) return [];
+    try { return archive.parse(JSON.parse(readFileSync(file, "utf8"))); }
+    catch { return []; }
   }
 
   recentAttempts(): Attempt[] {
-    return this.list().tasks.slice(0, 100).flatMap(s => (s.attempts ?? []).slice().reverse());
+    const { tasks } = this.list();
+    const live = new Set(tasks.map(t => t.id));
+    return [...tasks, ...this.archived().filter(t => !live.has(t.id))]
+      .sort((a, b) => b.updated - a.updated).slice(0, 100).flatMap(s => (s.attempts ?? []).slice().reverse());
   }
 
-  describe(id = ""): string {
+  describe(id = "", strict = false): string {
     const { tasks, invalid } = this.list();
     const labels = { running: "运行中", paused: "已中断", failed: "未通过", done: "已完成" };
     const lines = tasks.filter(s => !id || s.id === id).map((s) => {
@@ -155,9 +161,10 @@ export class TeamStore {
       return stripVTControlCharacters([
         header, (s.isolated ? "Worktree 隔离" : "当前目录") + " · 修复轮次 " + s.round,
         ...(s.stats ? [describeStats(s.stats)] : []),
-        ...details, ...(s.reason ? ["上次停止原因：" + s.reason] : []),
+        ...details, ...(s.outstanding ?? []).map(i => "待修 [" + i.subtask + "] " + i.title + " · " + i.file), ...(s.reason ? ["上次停止原因：" + s.reason] : []),
       ].join("\n"));
     });
+    if (strict && id && !lines.length) throw Error(invalid.includes(id + ".json") ? "无法读取任务记录。" : "未找到指定任务。");
     if (invalid.length) lines.push("无法读取任务记录：" + invalid.join(", "));
     return lines.join("\n") || (id ? "未找到指定任务。" : "当前项目暂无 /team 任务。");
   }
@@ -173,13 +180,7 @@ export class TeamStore {
 
   async run(state: TeamState, fn: () => Promise<boolean>, signal?: AbortSignal): Promise<boolean> {
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-    const lock = join(this.dir, state.id + ".lock");
-    if (existsSync(lock)) {
-      const pid = Number(readFileSync(lock, "utf8"));
-      if (!Number.isSafeInteger(pid) || pid <= 0 || alive(pid, statSync(lock).mtimeMs)) throw new Error("任务正在运行。");
-      unlinkSync(lock);
-    }
-    writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });
+    const release = acquireTaskLock(this.dir, state.id);
     try {
       if (existsSync(join(this.dir, state.id + ".json")) && this.read(state.id).updated !== state.updated) {
         throw new Error("任务已更新，请重新查看 /tasks。");
@@ -202,7 +203,7 @@ export class TeamStore {
         this.save(state);
       }
     } finally {
-      unlinkSync(lock);
+      release();
     }
   }
 }

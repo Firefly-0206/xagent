@@ -1,3 +1,4 @@
+import { writeOwner } from "../project-lock.js";
 import { savePrivate } from "../project-access.js";
 import { directCommand } from "../providers/subprocess.js";
 import { spawnSync } from "node:child_process";
@@ -74,6 +75,7 @@ export function buildCodexMcpArgs(params: {
   return [
     "-c",
     "mcp_servers.xagent_subagents.tool_timeout_sec=600",
+    ...(writeOwner.getStore() ? ["-c", 'mcp_servers.xagent_subagents.env_vars=["XAGENT_WRITE_OWNER"]'] : []),
     "-c",
     `mcp_servers.xagent_subagents.command=${JSON.stringify(launch.command)}`,
     "-c",

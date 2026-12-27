@@ -10,7 +10,7 @@ it("chooses local workflows conservatively", () => {
   expect(routeAuto("review this diff").kind).toBe("review");
   expect(routeAuto("讨论架构").kind).toBe("council");
   expect(routeAuto("实现前后端登录并补测试").kind).toBe("team");
-  for (const prompt of ["无需修改代码", "别修复，先看看", "review without making a fix", "只分析如何实现"]) {
+  for (const prompt of ["不能修改代码", "请勿修改文件", "不可修改代码", "do not refactor this module", "无需修改代码", "别修复，先看看", "review without making a fix", "只分析如何实现"]) {
     expect(routeAuto(prompt).mode).toBe("readonly");
   }
   expect(routeAuto("看看").mode).toBe("readonly");

@@ -226,7 +226,13 @@ export class OrchestratorEngine {
       const inner = providers[id];
       const runTurn = async (opts: RunTurnOptions): Promise<RunTurnResult> => {
         // Keep the original project's memory even when this turn uses a temporary checkout.
-        const res = await inner.runTurn(this.memory.withContext(opts));
+        let res: RunTurnResult;
+        try { res = await inner.runTurn(this.memory.withContext(opts)); }
+        catch (err) {
+          if (opts.mode !== "readonly" || !opts.freshSession) throw err;
+          res = { agent: id, text: "", thinking: "", ok: false, toolCalls: [], durationMs: 0,
+            error: err instanceof Error ? err.message : String(err) };
+        }
         this.recordQuotaOutcome(id, res);
         this.recordUsage(id, res);
         return res;
@@ -576,6 +582,9 @@ export class OrchestratorEngine {
           synthesisRes.text,
           { inNativeSession: false }
         );
+      } else {
+        for (const r of succeeded) this.blackboard.recordTurn(r.agent, "[Council] " + prompt,
+          r.text, { inNativeSession: false });
       }
       callbacks?.onAgentResult?.(synthesisRes, "council-synthesis");
       results.push(synthesisRes);
@@ -739,6 +748,9 @@ export class OrchestratorEngine {
           merged.text,
           { inNativeSession: false }
         );
+      } else {
+        for (const r of succeeded) this.blackboard.recordTurn(r.agent, "[Review] " + scopeDesc,
+          warning + r.text, { inNativeSession: false });
       }
       callbacks?.onAgentResult?.(merged, "review-summary");
       results.push(merged);
@@ -1073,7 +1085,7 @@ export class OrchestratorEngine {
       }
       state.phase = "验收";
       store.save(state);
-      const { ready, body, addDirs } = await buildRequest(state.issues);
+      const { ready, body, addDirs } = await buildRequest(state.outstanding?.length ? state.outstanding : state.issues);
       if (signal?.aborted) return false;
       const reviewer = await this.pickTeamReviewer(subtasks, scheduler);
       if (!reviewer) {
@@ -1082,13 +1094,15 @@ export class OrchestratorEngine {
         return false;
       }
       callbacks?.onTeamEvent?.({ type: "phase", phase: "验收", agent: reviewer, round: state.round });
-      const verdict = await this.runTeamVerify(task, subtasks, reviewer, body, addDirs, state.round, callbacks, signal);
-      callbacks?.onTeamEvent?.({ type: "verdict", issues: verdict ? issuesToFix(verdict).length : undefined });
+      if (!ready) state.reason ??= "执行或集成未通过";
+      const verdict = await this.runTeamVerify(task, subtasks, reviewer, body, addDirs, state.round, ready, callbacks, signal);
+      callbacks?.onTeamEvent?.({ type: "verdict", blocked: !ready, issues: verdict ? issuesToFix(verdict).length : undefined });
       if (!verdict || signal?.aborted) {
         state.reason ??= "验收未返回有效结果";
         return false;
       }
       const toFix = issuesToFix(verdict);
+      state.outstanding = toFix;
       if (toFix.length === 0) return ready;
       if (state.round >= limit) {
         state.reason = toFix.map(issue => issue.title).join("；").slice(0, 300);
@@ -1147,6 +1161,14 @@ export class OrchestratorEngine {
         state.branches.push({ sub: sub.id, id: lease.id, baseSha: lease.baseSha });
         store.save(state);
       }
+      if (saved) {
+        lease.inherited = saved.inherited;
+        // Older versions saved the answer before Git. Never accept an unproven success.
+        if (!saved.finalized && !saved.tip) {
+          delete state.replies["exec:" + sub.id];
+          delete state.replies["fix:" + state.round + ":" + sub.id];
+        }
+      }
       leases.set(sub.id, lease);
     }
     return leases;
@@ -1181,7 +1203,11 @@ export class OrchestratorEngine {
       return true;
     };
     if (scheduler && (!scheduler.candidates.some(c => c.id === sub.assignee) || blocked().has(sub.assignee))) {
-      if (!replace("原执行端不可用")) throw Error("没有可用的 Agent 接手 " + sub.id);
+      if (!replace("原执行端不可用")) {
+        state.reason = "没有可用的 Agent 接手 " + sub.id;
+        callbacks?.onTeamEvent?.({ type: "step", id: sub.id, agent: sub.assignee, state: "失败" });
+        return { agent: sub.assignee, ok: false, text: "", error: state.reason, thinking: "", toolCalls: [], durationMs: 0 };
+      }
     }
     const attempt = async () => {
       const agent = sub.assignee;
@@ -1214,7 +1240,7 @@ export class OrchestratorEngine {
     }
     const problem = describeTurnProblem(result);
     if (problem) state.reason = sub.title + " · " + problem;
-    if (!options.signal?.aborted && !problem) {
+    if (!state.isolated && !options.signal?.aborted && !problem) {
       state.replies[key] = result.text.slice(0, 2000);
       if (kind === "fix") state.replies["exec:" + sub.id] = state.replies[key];
       store.save(state);
@@ -1322,7 +1348,20 @@ export class OrchestratorEngine {
           };
           if (ready.includes(false)) return block("前置任务未完成");
           try {
-            this.worktrees.inherit(leases.get(sub.id)!, parents.map(id => finalizedOut.get(id)!));
+            const lease = leases.get(sub.id)!;
+            const inputs = parents.map(id => finalizedOut.get(id)!);
+            this.worktrees.inherit(lease, inputs);
+            if (parents.length) {
+              const record = state.branches.find(b => b.sub === sub.id)!;
+              if (parents.length === 1) lease.inherited = inputs[0].tip ?? lease.baseSha;
+              else if (!lease.inherited && !state.started.includes("exec:" + sub.id)) {
+                const head = runGit(lease.path, ["rev-parse", "--verify", "HEAD"]);
+                if (!head.ok) throw Error("无法确定依赖基线");
+                lease.inherited = head.stdout;
+              }
+              record.inherited = lease.inherited;
+              store.save(state);
+            }
           } catch (err) {
             state.reason = String(err).slice(0, 500);
             return block(state.reason);
@@ -1332,10 +1371,24 @@ export class OrchestratorEngine {
       }
       await waitForTeamTasks([...jobs.values()]);
     };
-    const saveBranch = (sub: TeamSubtask, fin: FinalizedLease) => {
+    const saveBranch = (sub: TeamSubtask, fin: FinalizedLease, res?: RunTurnResult, fix = false) => {
       finalizedOut.set(sub.id, fin);
-      const record = state.branches.find(b => b.sub === sub.id);
-      if (record && fin.tip) record.tip = fin.tip;
+      const record = state.branches.find(b => b.sub === sub.id)!;
+      const key = (fix ? "fix:" + state.round + ":" : "exec:") + sub.id;
+      if (fin.error) {
+        state.reason = sub.title + " · " + fin.error.slice(0, 300);
+        record.finalized = false;
+        if (res) delete state.replies[key];
+        callbacks?.onTeamEvent?.({ type: "step", id: sub.id, agent: sub.assignee, state: "失败" });
+        callbacks?.onSystemNote?.(state.reason, "team");
+      } else {
+        record.tip = fin.tip;
+        record.finalized = true;
+        if (res && !signal?.aborted && !describeTurnProblem(res)) {
+          state.replies[key] = res.text.slice(0, 2000);
+          if (fix) state.replies["exec:" + sub.id] = state.replies[key];
+        }
+      }
       store.save(state);
     };
     const results: RunTurnResult[] = [];
@@ -1354,7 +1407,7 @@ export class OrchestratorEngine {
       });
       results[subtasks.indexOf(sub)] = res;
       const fin = this.worktrees.finalizeLease(lease, ("xagent team: " + sub.title).slice(0, 200));
-      saveBranch(sub, fin);
+      saveBranch(sub, fin, res);
       return !fin.error && !describeTurnProblem(res);
     });
     if (signal?.aborted || finalizedOut.size !== subtasks.length) return false;
@@ -1396,8 +1449,8 @@ export class OrchestratorEngine {
         const fin = finalized[idx];
         const changeInfo = fin.error
           ? `⚠ 提交失败（改动仍保留在 \`${fin.lease.path}\`）：${fin.error}`
-          : fin.hasChanges
-          ? `改动 diff（相对基线 ${fin.lease.baseSha.slice(0, 8)}）：\n\`\`\`diff\n${fin.diff}\n\`\`\``
+          : fin.hasChanges && fin.diff
+          ? `改动 diff（相对基线 ${(fin.lease.inherited ?? fin.lease.baseSha).slice(0, 8)}）：\n\`\`\`diff\n${fin.diff}\n\`\`\``
           : "（该子任务未产生任何文件改动）";
         const problem = problems.find((p) => p.sub.id === sub.id)?.problem;
         const [header, ...rest] = teamSubtaskSection(sub, results[idx], problem);
@@ -1470,7 +1523,7 @@ export class OrchestratorEngine {
           }
           const fin = this.worktrees.finalizeLease(lease, `xagent team fix: ${sub.title}`.slice(0, 200));
           finalized[idx] = fin;
-          saveBranch(sub, fin);
+          saveBranch(sub, fin, res, true);
           return !problem && !fin.error;
         });
         if (!signal?.aborted && refreshed.size !== subtasks.length) throw new Error(state.reason || "上游修复未完成，已暂停下游任务。");
@@ -1534,6 +1587,7 @@ export class OrchestratorEngine {
     bodyLines: string[],
     addDirs: string[],
     round: number,
+    ready: boolean,
     callbacks?: OrchestratorCallbacks,
     signal?: AbortSignal
   ): Promise<TeamVerdict | undefined> {
@@ -1572,11 +1626,13 @@ export class OrchestratorEngine {
       return undefined;
     }
     const verdict = verifyRes.ok ? extractTeamVerdict(verifyRes.structured, verifyRes.text, subtasks) : undefined;
-    const shown = verdict ? renderTeamVerdict(verdict, subtasks) : verifyRes.text;
+    const shown = !ready && verdict && !issuesToFix(verdict).length
+      ? "验收未通过：执行、提交、集成检查或差异完整性存在阻塞。模型未报告额外必修项。"
+      : verdict ? renderTeamVerdict(verdict, subtasks) : verifyRes.text;
     if (verifyRes.ok && shown.trim().length > 0) {
       this.blackboard.recordTurn(reviewer, `[Team] ${task}`, shown, { inNativeSession: false });
     }
-    callbacks?.onAgentResult?.({ ...verifyRes, text: shown, notStreamed: true }, "team-verify");
+    callbacks?.onAgentResult?.({ ...verifyRes, ok: verifyRes.ok && ready, text: shown, notStreamed: true }, "team-verify");
     if (verifyRes.ok && !verdict) {
       callbacks?.onSystemNote?.(
         `${AGENT_META[reviewer].name} 没有按要求的结构给出验收结果，无法自动修复，请根据上面的验收意见手动处理。`,

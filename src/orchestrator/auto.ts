@@ -6,7 +6,10 @@ export type AutoRoute = {
 
 /** Conservative local routing. No model call or permission change. */
 export function routeAuto(prompt: string): AutoRoute {
-  const read = /不(?:要|用|想|必|许|允许|需要|能直接|要直接|改|写|修|动)|无需|无须|禁止|避免|先别|别(?:直接)?(?:改|修|写|动|更|加|删|做)|只读|仅|只(?:分析|看|说|讲|检查|解释|提供|给)|如何|怎么|为什么|解释|是否|能否|建议|[?？]|吗|么$|\b(read[- ]?only|not (?:edit|fix|modify|change|update|write|implement)|never|avoid|without|don['’]t|no (?:changes?|edits?|writes?)|only|explain|how|why|should|could|can)\b/i.test(prompt);
+  const prohibited = /勿|不可|不得|严禁|禁止|不能(?:修改|重构|写入|编辑|更新|添加|改动)|不准|不应|先不|暂不|别.{0,6}(?:修改|写入|重构|更新|实现)|不(?:要|用|想|必|许|允许|需要|能直接|改|写|修|动)|无需|无须|避免|先别|别(?:直接)?(?:改|修|写|动|更|加|删|做)|只读/;
+  const consult = /仅|只(?:分析|看|说|讲|检查|解释|提供|给)|如何|怎么|为什么|解释|是否|能否|建议|[?？]|吗|么$/;
+  const englishRead = /\b(read[- ]?only|cannot|not|refrain|never|avoid|without|don['’]t|no (?:changes?|edits?|writes?)|only|explain|how|why|should|could|can)\b/i;
+  const read = prohibited.test(prompt) || consult.test(prompt) || englishRead.test(prompt);
   const write = /修复|修一下|修改|改成|新增|添加|实现|重构|开发|编写|补齐|补上|更新|构建|搭建|\b(fix|implement|build|add|refactor|update|create|write)\b/i.test(prompt);
   if (!read && write) {
     if (/协作|并行|多模块|前后端|前端.*后端|后端.*前端|同时|并且|并补|以及|[，、;；].*(测试|文档|实现|修复|添加)|\b(team|parallel|and|frontend.*backend)\b/i.test(prompt))

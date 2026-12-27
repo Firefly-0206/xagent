@@ -1,3 +1,4 @@
+import { acquireProjectLock, acquireTaskLock } from "../src/project-lock.js";
 import "./task-env.js";
 import { createHash } from "node:crypto";
 import { renameSync, readdirSync } from "node:fs";
@@ -258,6 +259,7 @@ it("cleans only recorded merged branches after rechecking the preview and permis
   const done = store.create("completed", true);
   const saved = { id: "demo-codex-123456789abc", sub: "demo", baseSha, tip: baseSha };
   done.branches.push(saved);
+  done.attempts = [{ agent: "codex", model: "mock", kind: "general", ok: true }];
   const ref = "xagent/" + saved.id;
   git("branch", ref);
   git("branch", "xagent/unrelated");
@@ -278,6 +280,7 @@ it("cleans only recorded merged branches after rechecking the preview and permis
   expect(cleanTeam(access, true, current)).toContain("2 条任务记录");
   expect(git("branch", "--list", ref)).toBe("");
   expect(git("branch", "--list", "xagent/unrelated")).toContain("unrelated");
+  expect(store.recentAttempts()).toEqual(done.attempts);
   expect(store.getTask(failed.id).status).toBe("failed");
 }, 30000);
 
@@ -464,3 +467,81 @@ it("requires explicit approval before importing legacy path-only records", () =>
   expect(migrateLegacy(access, "memory", code)).toContain("已迁移");
   expect(new ProjectMemory(root).context("anything")).toBe("");
 });
+
+it.each(["a", "new-file"])("keeps the prior checkpoint for file/directory swaps: %s", async name => {
+  init();
+  if (name !== "a") write(name, "before");
+  await record(() => write("b", "checkpoint"));
+  const previous = id();
+  const notes: string[] = [];
+  await history.record(async () => {
+    renameSync(path(name), join(dir, "saved"));
+    mkdirSync(path(name));
+    write(name + "/index.js", "child");
+  }, msg => notes.push(msg));
+  expect(notes.join(" ")).toContain("目录");
+  expect(id()).toBe(previous);
+  expect(read(name + "/index.js")).toBe("child");
+  await record(() => {
+    renameSync(path(name), join(dir, "children"));
+    write(name, "new file");
+  });
+  expect(id()).toBe(previous);
+  expect(read(name)).toBe("new file");
+}, 15000);
+
+it("recovers abandoned recovery claims, excludes external MCP and protects a new owner", () => {
+  mkdirSync(access.dir, { recursive: true });
+  const file = join(access.dir, "write.lock");
+  const dead = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+  writeFileSync(file, String(dead.pid));
+  writeFileSync(file + ".recovery", String(dead.pid));
+  const unlock = acquireProjectLock(access.dir, "write.lock");
+  try {
+    vi.stubEnv("XAGENT_WRITE_OWNER", undefined);
+    expect(() => acquireProjectLock(access.dir, "subagent.lock")).toThrow();
+    vi.stubEnv("XAGENT_WRITE_OWNER", unlock.token);
+    const nested = acquireProjectLock(access.dir, "subagent.lock");
+    expect(() => acquireProjectLock(access.dir, "subagent.lock")).toThrow();
+    nested();
+    unlock();
+    expect(() => acquireProjectLock(access.dir, "subagent.lock")).toThrow();
+    const next = acquireProjectLock(access.dir, "write.lock");
+    unlock();
+    expect(() => acquireProjectLock(access.dir, "write.lock")).toThrow();
+    next();
+    const task = "abcdefabcdef";
+    writeFileSync(join(access.dir, task + ".lock"), String(dead.pid));
+    const release = acquireTaskLock(access.dir, task);
+    expect(() => acquireTaskLock(access.dir, task)).toThrow();
+    release();
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it.runIf(process.platform === "win32")("canonicalizes trust, locks and state across case aliases", async () => {
+  const alias = new ProjectAccess(root.toUpperCase(), state);
+  access.change("allow");
+  expect(alias.dir).toBe(access.dir);
+  expect(alias.trusted).toBe(true);
+  alias.change("revoke");
+  expect(access.trusted).toBe(false);
+  const m = new ProjectMemory(root);
+  m.command("add project-note");
+  expect(new ProjectMemory(root.toUpperCase()).command("list").text).toContain("project-note");
+  const store = new TeamStore(root);
+  await store.run(store.create("same-folder", true), async () => true);
+  expect(new TeamStore(root.toUpperCase()).describe()).toContain("same-folder");
+});
+
+it("does not reject a staged edit reverted before finalization", () => {
+  init();
+  const mgr = new WorktreeManager(root);
+  const lease = mgr.createLease("step", "codex")!;
+  const file = join(lease.path, "a");
+  writeFileSync(file, "draft");
+  execFileSync("git", ["add", "a"], { cwd: lease.path });
+  writeFileSync(file, "original\n");
+  const fin = mgr.finalizeLease(lease, "nothing");
+  expect(fin.error).toBeUndefined();
+  expect(fin.hasChanges).toBe(false);
+}, 15000);

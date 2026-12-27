@@ -83,7 +83,7 @@ export function parseTeamVerdict(value: unknown, subtasks: TeamSubtask[]): TeamV
   if (!parsed.success || subtasks.length === 0) return undefined;
   const ids = new Set(subtasks.map((s) => s.id));
   const norm = (p: string) => {
-    const path = p.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+    const path = p.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
     return process.platform === "win32" ? path.toLowerCase() : path;
   };
   return {
@@ -91,9 +91,10 @@ export function parseTeamVerdict(value: unknown, subtasks: TeamSubtask[]): TeamV
     issues: parsed.data.issues.map((issue) => {
       if (ids.has(issue.subtask)) return issue;
       const file = norm(issue.file);
-      const owner = file
-        ? subtasks.find((s) => (s.filesHint ?? []).some((h) => norm(h) === file || file.endsWith(`/${norm(h)}`)))
-        : undefined;
+      const hints = subtasks.flatMap(s => (s.filesHint ?? []).map(h => ({ s, path: norm(h) })))
+        .filter(h => h.path).sort((a, b) => b.path.length - a.path.length);
+      const owner = (hints.find(h => file === h.path || file.startsWith(h.path + "/")) ??
+        hints.find(h => file.endsWith("/" + h.path)))?.s;
       return { ...issue, subtask: (owner ?? subtasks[0]).id };
     }),
   };

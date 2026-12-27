@@ -96,3 +96,12 @@ it("skips corrupted entries without losing the remaining history", () => {
   expect(memory.command("list").text).toContain("已忽略异常记录");
   expect(memory.context("check")).toContain("保留这条");
 });
+
+it("rejects unsupported mutation flags and duplicate edits", () => {
+  const id = add("important");
+  const other = add("different");
+  for (const cmd of ["forget " + id + " --dry-run", "accept " + id + " extra", "off extra", "on --all",
+    "edit " + other + " important"]) expect(memory.command(cmd).ok).toBe(false);
+  expect(memory.command("list").text).toContain("important");
+  expect(memory.command("list").text).toContain("different");
+});

@@ -6,6 +6,13 @@ export function parseJsonLoose(text: string): unknown {
   const trimmed = text.trim();
   if (!trimmed) return undefined;
   try { return JSON.parse(trimmed); } catch { /* inspect prose below */ }
+  // Parse the entire outer block first. Embedded Markdown belongs to the JSON
+  // string. Two separate answers still fail JSON.parse and are rejected below.
+  const outer = /```(?:json)?\s*([\s\S]*)```/i.exec(trimmed);
+  if (outer) {
+    try { return JSON.parse(outer[1].trim()); }
+    catch { /* handle prose and ambiguous fences below */ }
+  }
   const candidates: string[] = [];
   const fences = [...trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];
   if (fences.length > 1) return undefined;

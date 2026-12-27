@@ -163,9 +163,10 @@ export function mergeReviewFindings(reports: Array<{ agent: AgentId; report: Rev
 
 function absorb(entry: MergedFinding, f: ReviewFinding, agent: AgentId): void {
   entry.reporters.push(agent);
+  entry.line ??= f.line;
   if (severityRank(f.severity) < severityRank(entry.severity)) {
     // Lead with the most severe description; keep the previous one as an alternative.
-    entry.alsoDescribedAs.push({ agent: entry.describedBy, title: entry.title });
+    if (titleSimilarity(entry.title, f.title) < 1) entry.alsoDescribedAs.push({ agent: entry.describedBy, title: entry.title });
     Object.assign(entry, {
       describedBy: agent,
       severity: f.severity,

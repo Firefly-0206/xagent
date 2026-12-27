@@ -380,3 +380,9 @@ it("reads a verdict containing fenced examples inside a JSON string", () => {
   const payload = JSON.stringify({ summary, issues: [] });
   expect(extractTeamVerdict(undefined, payload, SUBTASKS)?.summary).toBe(summary);
 });
+
+it("prefers the most specific directory hint when a verifier reports an unknown owner", () => {
+  const targets = SUBTASKS.map((s, i) => ({ ...s, filesHint: i ? ["src/ui/"] : ["src"] }));
+  const report = extractTeamVerdict(undefined, verdictJson([issue({ subtask: "unknown", file: "src/ui/App.tsx" })]), targets);
+  expect(report?.issues[0].subtask).toBe(targets[1].id);
+});

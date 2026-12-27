@@ -1,6 +1,7 @@
 import "./task-env.js";
+import { createHeadlessPrinter } from "../src/headless.js";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { renameSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -257,7 +258,7 @@ describe("/team workflow", () => {
     expect(notes.join("\n")).toContain("git merge xagent/");
   }, 30000);
 
-  it.each(["no-head", "single", "conflict", "failed-test"])("isolated workflow: %s", async (scenario) => {
+  it.each(["no-head", "single", "conflict", "failed-test", "build-output"])("isolated workflow: %s", async (scenario) => {
     const repo = mkdtempSync(join(tmpdir(), "xagent-check-"));
     tempDirs.push(repo);
     git(repo, "init", "-q");
@@ -267,7 +268,10 @@ describe("/team workflow", () => {
     const base = join(repo, "base.txt");
     writeFileSync(base, "base\n");
     const test = scenario === "failed-test" ? "node -e \"process.exit(1)\"" : "node -e \"process.exit(0)\"";
-    writeFileSync(join(repo, "package.json"), JSON.stringify({ scripts: { test } }));
+    const build = scenario === "build-output"
+      ? "node -e \"require('fs').mkdirSync('dist');require('fs').writeFileSync('dist/out','ok')\"" : undefined;
+    if (build) writeFileSync(join(repo, ".gitignore"), "dist/\n");
+    writeFileSync(join(repo, "package.json"), JSON.stringify({ scripts: { test, build } }));
     if (scenario !== "no-head") {
       git(repo, "add", "-A");
       git(repo, "commit", "-qm", "base");
@@ -297,7 +301,8 @@ describe("/team workflow", () => {
     });
     const notes: string[] = [];
     const passed = await engine.runTeamWorkflow("change", { onSystemNote: n => notes.push(n) });
-    expect(passed).toBe(scenario === "single");
+    expect(passed).toBe(scenario === "single" || scenario === "build-output");
+    if (scenario === "build-output") expect(git(repo, "worktree", "list").split("\n")).toHaveLength(1);
     expect(readFileSync(base, "utf8")).toBe("local edits\n");
     expect(writes).toBe(scenario === "no-head" ? 0 : ids.length);
     expect(notes.join("\n").includes("git merge xagent/")).toBe(passed);
@@ -331,6 +336,7 @@ describe("dependency execution", () => {
     codex.runTurn = async o => {
       const fixing = scenario === "repair" && reviews > 0;
       const id = fixing ? "a" : o.prompt.split("\n")[0];
+      if (scenario === "pass" && id !== "child") writeFileSync(join(o.cwd, id + "-large.txt"), "x".repeat(26000));
       calls.push(id);
       if (id === "child") {
         expect(readFileSync(join(o.cwd, "a.txt"), "utf8")).toBe("a");
@@ -383,4 +389,45 @@ it("keeps auto consultations read-only even in a writable session", async () => 
   await engine.runSingleTurn("claude", "解释", undefined, undefined, { readonly: true });
   expect(calls[0]).toMatchObject({ mode: "readonly", allowSubagents: false });
   expect(engine.getMode()).toBe("write");
+});
+
+it("does not cache a successful answer before its branch is saved", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "xa-save-"));
+  tempDirs.push(cwd);
+  git(cwd, "init", "-q");
+  git(cwd, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", "init");
+  let calls = 0, lease = "";
+  const engine = new OrchestratorEngine({ cwd, config: config(), providers: {
+    agy: mockProvider("agy", () => "unused"),
+    claude: mockProvider("claude", o => JSON.stringify(o.prompt.startsWith("原始需求")
+      ? { summary: "ok", notes: "", issues: [] }
+      : { subtasks: [{ id: "api", title: "api", assignee: "codex", prompt: "api" }] })),
+    codex: mockProvider("codex", o => {
+      lease = o.cwd;
+      writeFileSync(join(lease, "result.txt"), "answer");
+      if (++calls === 1) writeFileSync(join(git(lease, "rev-parse", "--absolute-git-dir"), "index.lock"), "held");
+      return "done";
+    }),
+  } });
+  const replies: string[] = [];
+  expect(await engine.runTeamWorkflow("demo", {
+    onAgentResult: r => replies.push(r.text),
+  })).toBe(false);
+  expect(replies.join(" ")).not.toContain("验收结论：通过");
+  expect(engine.listTeamTasks()).toContain("0/1");
+  renameSync(lease, join(cwd, ".xagent", "parked"));
+  expect(await engine.resumeTeamWorkflow("retry", engine.listTeamTasks().slice(0, 12))).toBe(true);
+  expect(calls).toBe(2);
+  const branch = git(cwd, "branch", "--format=%(refname:short)", "--list", "xagent/api-*");
+  expect(git(cwd, "show", branch + ":result.txt")).toBe("answer");
+}, 40000);
+
+it("prints unsuccessful verification details in headless mode", () => {
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  try {
+    createHeadlessPrinter().onAgentResult({ agent: "codex", ok: false, text: "验收未通过：集成失败",
+      notStreamed: true, thinking: "", durationMs: 0, toolCalls: [] }, "team-verify");
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("集成失败"));
+  } finally { out.mockRestore(); error.mockRestore(); }
 });

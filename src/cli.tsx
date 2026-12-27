@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { TeamStore } from "./orchestrator/team-state.js";
 import { routeAuto, describeRoute } from "./orchestrator/auto.js";
 import { stopChildren } from "./providers/subprocess.js";
 import { terminalText } from "./terminal-text.js";
@@ -206,7 +207,7 @@ async function main(): Promise<void> {
   }
 
   if (sub === "tasks") {
-    console.log(terminalText(engine.listTeamTasks(args[0])));
+    console.log(terminalText(new TeamStore(cwd).describe(args[0], true)));
     return;
   }
 

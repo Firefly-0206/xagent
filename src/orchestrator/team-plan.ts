@@ -49,10 +49,11 @@ export function normalizeTeamPlan(value: unknown, fallbackAgents: AgentId[]): Te
   }
   const parsed = TeamPlanSchema.safeParse(value);
   if (!parsed.success) {
-    if (Array.isArray(tasks) && tasks.some(t => t?.dependsOn !== undefined)) throw new Error("依赖计划格式无效，请重新规划。");
+    if (Array.isArray(tasks) && tasks.some(t => t?.dependsOn !== undefined && (!Array.isArray(t.dependsOn) || t.dependsOn.length))) throw new Error("依赖计划格式无效，请重新规划。");
     return undefined;
   }
 
+  if (parsed.data.subtasks.some(t => !t.title.trim() || !t.prompt.trim())) throw Error("计划包含空标题或空指令，已停止派发。");
   const usedIds = new Set<string>();
   const normalized: TeamSubtask[] = parsed.data.subtasks.map((task, idx) => {
     const assigned = fallbackAgents.includes(task.assignee)

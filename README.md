@@ -36,12 +36,12 @@ xagent doctor
 - 卸载请运行 `npm uninstall -g @firefly26/xagent-cli`。
 - `xagent update --check` 查询 [GitHub 正式版](https://github.com/Firefly-0206/xagent/releases)，不会自动安装。
 
-### 从 GitHub 附件安装 v1.3.0（可选）
+### 从 GitHub 附件安装 v1.3.1（可选）
 
-从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.3.0) 下载 `firefly26-xagent-cli-1.3.0.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
+从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.3.1) 下载 `firefly26-xagent-cli-1.3.1.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
 
 ```bash
-npm install -g ./firefly26-xagent-cli-1.3.0.tgz
+npm install -g ./firefly26-xagent-cli-1.3.1.tgz
 xagent --version
 xagent --help
 xagent doctor
@@ -112,6 +112,8 @@ xagent team --allow-once "为配置加载模块补充参数校验和单元测试
 AGY 的全局 MCP 注册不再写入当前目录。子代理依赖运行时传入的 `XAGENT_AGY_PROJECT`，未传入时会拒绝启动，避免在其他项目中执行。
 
 ## 从 v1.2.0 及更早版本升级
+
+v1.3.1 使用系统返回的规范路径。若旧版在同一目录的其他大小写拼法下写入了记录，可从旧拼法启动迁移命令。旧授权不会跨路径自动合并，请重新核实信任状态。
 
 记忆和任务记录现在同时核对真实路径、设备、目录文件 ID 和创建时间。原路径被新项目占用时，旧版仅按路径保存的记录不会自动加载。请先关闭旧版本，在已信任的原项目中、创建新记录之前分别预览。
 
@@ -211,9 +213,13 @@ echo "解释项目结构" | xagent ask --mode readonly --json
 
 规划器可为最多五个步骤提供 `dependsOn`，例如前端任务依赖 `["api"]`。没有依赖的步骤在独立分支并行执行。下游等待上游成功后合入对应提交，修复时也同步更新。关闭隔离后按依赖顺序在当前目录串行执行。旧计划默认无依赖。
 
-面板用 ← 标出前置任务。并行步骤的预计文件范围重叠时提前提醒，提示取决于规划器给出的路径，不保证发现全部冲突。依赖合并失败会阻塞下游并保留分支。隔离任务的分支差异包含上游改动，最终仍需自行确认合并。
+面板用 ← 标出前置任务。并行步骤的预计文件范围重叠时提前提醒，提示取决于规划器给出的路径，不保证发现全部冲突。依赖合并失败会阻塞下游并保留分支。分支保留上游提交，验收时尽量按继承后的基线展示本步骤差异，最终仍需自行确认合并。
 
 `/tasks 任务ID` 或 `xagent tasks 任务ID` 可查跨恢复累计执行时间、调用次数及已上报的输入和输出 tokens。时间按实际运行时段计算，排除暂停间隔。未上报次数单独列出。
+
+文件和目录互换时，本轮不会覆盖上一条回退记录，请手动核查。旧回退点若包含被跳过的路径和新增的子目录文件，也会拒绝自动删除。项目状态目录所在文件系统需要支持硬链接才能安全获取写锁。写锁归属无法确认时会拒绝写入。
+
+命令行 `xagent tasks` 在列表为空时仍返回成功，`xagent tasks ID` 在指定任务不存在时返回 1。记忆删除不支持 `--dry-run`，请用 `xagent memory list` 先核对 ID。
 
 ## /team 智能调度
 
@@ -273,7 +279,7 @@ echo "解释项目结构" | xagent ask --mode readonly --json
 
 ## 保存与恢复团队任务
 
-用 `/team clean` 或 `xagent team clean` 预览清理范围。核对后执行 `/team clean --confirm 清理码` 或 `xagent team clean --confirm 清理码`，需要写入授权。清理会永久移除列出的已完成任务记录（含调度历史）和已合入当前 HEAD 的对应分支。仍有工作树、分支已变化或尚未合并时，整项保留。不会清理失败、暂停、运行中的任务或未登记的分支。若要把 clean 用作任务开头，命令行可用 `xagent team -- clean files`。
+用 `/team clean` 或 `xagent team clean` 预览清理范围。核对后执行 `/team clean --confirm 清理码` 或 `xagent team clean --confirm 清理码`，需要写入授权。清理会永久移除列出的已完成任务记录（保留最近 100 项任务的调度统计）和已合入当前 HEAD 的对应分支。仍有工作树、分支已变化或尚未合并时，整项保留。不会清理失败、暂停、运行中的任务或未登记的分支。若要把 clean 用作任务开头，命令行可用 `xagent team -- clean files`。
 
 `/team` 自动保存进度。重启终端后，在**原项目目录**中执行下列命令。省略 ID 时，恢复或重试最近更新且状态符合条件的任务。
 
@@ -294,7 +300,7 @@ echo "解释项目结构" | xagent ask --mode readonly --json
 
 ## 团队任务的交付与验证
 
-隔离任务需要从 Git 仓库根目录启动并获得授权。在子目录中可使用 `/worktree off`。仅当前任务管理的工作树可临时继承项目授权，要求原目录仍受信任且上述配置摘要一致。忽略文件缺失也可能导致摘要不同。自动 Git 操作禁用钩子。清理时遇到被 Git 忽略的产物会保留目录并提示路径，唯一例外是临时试合并中由本次 npm 检查新建且身份匹配的 `node_modules`。
+隔离任务需要从 Git 仓库根目录启动并获得授权。在子目录中可使用 `/worktree off`。仅当前任务管理的工作树可临时继承项目授权，要求原目录仍受信任且上述配置摘要一致。忽略文件缺失也可能导致摘要不同。自动 Git 操作禁用钩子。清理时遇到被 Git 忽略的产物会保留目录并提示路径，例外仅限临时试合并中本次 npm 安装新建且身份匹配的 `node_modules`，以及检查成功时新建且身份匹配、被完整忽略的顶层 `dist/`、`build/`、`coverage/`、`.vitest/`。执行助手的工作树不适用这些例外。
 
 默认情况下，所有子任务从同一个 Git 提交开始，未提交的本地修改不会进入子任务分支。没有初始提交或创建 Worktree 失败时，任务会停止。如需直接在当前目录按序执行，可使用 `/worktree off` 或设置 `useWorktreeForTeam: false`，此时不会试合并或运行下述 npm 检查。
 

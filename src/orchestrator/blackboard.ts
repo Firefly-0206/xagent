@@ -2,6 +2,7 @@ import { AGENT_META, type AgentId } from "../types.js";
 
 /** Keep the opening context and the final conclusion within a fixed budget. */
 export function headAndTail(value: string, limit: number): string {
+  if (limit <= 5) return value.slice(0, Math.max(0, limit));
   if (value.length <= limit) return value;
   const half = Math.floor((limit - 5) / 2);
   return value.slice(0, half) + "\n...\n" + value.slice(half + 5 - limit);

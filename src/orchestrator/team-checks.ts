@@ -3,10 +3,12 @@ import { dirname, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { runJsonlSubprocess } from "../providers/subprocess.js";
 
-export interface IntegrationResult { ok: boolean; message: string; installedModules?: string }
+export interface IntegrationResult { ok: boolean; message: string; installedModules?: string; outputs?: Record<string, string> }
 
-export function modulesIdentity(cwd: string): string | undefined {
-  const stat = lstatSync(join(cwd, "node_modules"), { bigint: true, throwIfNoEntry: false });
+export const buildDirectories = ["dist", "build", "coverage", ".vitest"];
+
+export function modulesIdentity(cwd: string, name = "node_modules"): string | undefined {
+  const stat = lstatSync(join(cwd, name), { bigint: true, throwIfNoEntry: false });
   return stat?.isDirectory() ? [stat.dev, stat.ino, stat.birthtimeNs].join(":") : undefined;
 }
 
@@ -32,6 +34,7 @@ export async function checkIntegration(
     if (commands[0][0] === "ci" && lstatSync(modules, { throwIfNoEntry: false })) {
       return { ok: false, message: "集成目录已存在 node_modules，未运行 npm ci。" };
     }
+    const absent = buildDirectories.filter(name => !lstatSync(join(cwd, name), { throwIfNoEntry: false }));
     let installedModules: string | undefined;
     for (const args of commands) {
       if (signal?.aborted) return { ok: false, message: "已取消 npm 检查。" };
@@ -64,7 +67,12 @@ export async function checkIntegration(
       if (result.aborted) return { installedModules, ok: false, message: label + (signal?.aborted ? " 已取消。" : " 超时。") };
       if (result.exitCode !== 0) return { installedModules, ok: false, message: label + " 失败：\n" + stripVTControlCharacters(tail).trim() };
     }
-    return { installedModules, ok: true, message: "检查通过：" + checks.join("、") + "。" };
+    const outputs: Record<string, string> = {};
+    for (const name of absent) {
+      const identity = modulesIdentity(cwd, name);
+      if (identity) outputs[name] = identity;
+    }
+    return { installedModules, outputs, ok: true, message: "检查通过：" + checks.join("、") + "。" };
   } catch (error) {
     return { ok: false, message: "npm 检查失败：" + String(error) };
   }
