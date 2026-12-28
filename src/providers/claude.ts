@@ -25,6 +25,7 @@ export interface ClaudeParserState {
   model?: string;
   emittedStreamText: boolean;
   emittedStreamThinking: boolean;
+  completed?: boolean;
   fullText: string;
   fullThinking: string;
   toolCalls: ToolCallRecord[];
@@ -195,6 +196,7 @@ export function parseClaudeJsonLine(
   }
 
   if (type === "result") {
+    state.completed = true;
     if (typeof obj.session_id === "string") state.sessionId = obj.session_id;
     state.usage = claudeUsage(obj);
     if (obj.structured_output !== undefined && obj.structured_output !== null) {
@@ -456,7 +458,7 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
       });
 
       const durationMs = Date.now() - startTime;
-      if (state.sessionId && !options.freshSession && !state.errorMessage && outcome.exitCode === 0) {
+      if (state.completed && state.sessionId && !options.freshSession && !state.errorMessage && outcome.exitCode === 0) {
         this.sessionId = state.sessionId;
       }
 
@@ -478,10 +480,10 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
         };
       }
 
-      if (state.errorMessage || outcome.exitCode !== 0) {
+      if (state.errorMessage || outcome.exitCode !== 0 || !state.completed) {
         const errMsg =
           state.errorMessage ||
-          outcome.stderr ||
+          (outcome.exitCode === 0 && !state.completed ? "客户端没有返回有效回答，缺少完成事件。" : outcome.stderr) ||
           `claude 退出码 ${outcome.exitCode ?? "unknown"}`;
         if (!state.errorMessage) {
           options.onEvent?.({ type: "error", agent: "claude", message: errMsg });

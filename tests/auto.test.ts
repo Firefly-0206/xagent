@@ -27,3 +27,7 @@ it("rejects ambiguous, missing or cyclic dependencies and normalizes references"
   expect(() => plan(step("a"), step("a"), step("b", "a"))).toThrow();
   expect(plan(step("b", "a/c"), step("a/c"))?.[1].dependsOn).toEqual(["a-c"]);
 });
+
+it.each(["不进行任何修改，给出分析报告", "请审查这次修改", "检查刚才的修复", "Please review this fix", "Review the update and report issues"])("keeps review requests read-only: %s", text => {
+  expect(routeAuto(text).mode).toBe("readonly");
+});

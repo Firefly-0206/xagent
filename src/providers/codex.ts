@@ -26,6 +26,7 @@ import { firstLine, markToolCallFailed } from "./tool-summary.js";
 export interface CodexParserState {
   threadId?: string;
   itemProgress: Map<string, number>;
+  completed?: boolean;
   fullText: string;
   fullThinking: string;
   toolCalls: ToolCallRecord[];
@@ -35,6 +36,7 @@ export interface CodexParserState {
   /** item id -> position in toolCalls, to attach results to their call. */
   toolItemIndex: Map<string, number>;
   /** Full text of the latest agent_message: the final answer (JSON under --output-schema). */
+  messages?: Map<string, string>;
   lastMessageText: string;
   usage?: TurnUsage;
 }
@@ -94,7 +96,7 @@ export function parseCodexJsonLine(
     typeof obj.item === "object"
   ) {
     const item = obj.item as Record<string, unknown>;
-    const itemId = typeof item.id === "string" ? item.id : `anon-${state.itemProgress.size}`;
+    const itemId = typeof item.id === "string" ? item.id : `anon-${state.itemProgress.size}-${state.messages?.size ?? 0}`;
     const itemType = item.type;
 
     if (itemType === "reasoning" && typeof item.text === "string") {
@@ -110,18 +112,13 @@ export function parseCodexJsonLine(
 
     if (itemType === "agent_message" && typeof item.text === "string") {
       state.lastMessageText = item.text;
-      const prevLen = state.itemProgress.get(itemId) ?? 0;
-      const delta = item.text.slice(prevLen);
-      if (delta.length > 0) {
-        state.itemProgress.set(itemId, item.text.length);
-        // Separate distinct agent_message blocks with a newline if needed
-        const prefix =
-          prevLen === 0 && state.fullText.length > 0 && !state.fullText.endsWith("\n")
-            ? "\n\n"
-            : "";
-        state.fullText += prefix + delta;
-        emit?.({ type: "text", agent: "codex", text: prefix + delta });
-      }
+      const messages = state.messages ??= new Map<string, string>();
+      messages.set(itemId, item.text);
+      const previous = state.fullText;
+      state.fullText = [...messages.values()].filter(Boolean).reduce((a, b) =>
+        a + (a && !a.endsWith("\n") ? "\n\n" : "") + b, "");
+      const delta = state.fullText.startsWith(previous) ? state.fullText.slice(previous.length) : "\n\n" + item.text;
+      if (delta) emit?.({ type: "text", agent: "codex", text: delta });
       return;
     }
 
@@ -233,6 +230,7 @@ export function parseCodexJsonLine(
   }
 
   if (type === "turn.completed") {
+    state.completed = true;
     if (!state.turnFailed) state.errorMessage = undefined;
     state.usage = addUsage(state.usage, codexUsage(obj.usage));
     return;
@@ -500,7 +498,7 @@ export class CodexAdapter implements ProviderAdapter {
       });
 
       const durationMs = Date.now() - startTime;
-      if (state.threadId && !options.freshSession) {
+      if (state.completed && state.threadId && !options.freshSession) {
         this.threadId = state.threadId;
       }
 
@@ -520,10 +518,10 @@ export class CodexAdapter implements ProviderAdapter {
         };
       }
 
-      if (state.errorMessage || outcome.exitCode !== 0) {
+      if (state.errorMessage || outcome.exitCode !== 0 || !state.completed) {
         const errMsg =
           state.errorMessage ||
-          outcome.stderr ||
+          (outcome.exitCode === 0 && !state.completed ? "客户端没有返回有效回答，缺少完成事件。" : outcome.stderr) ||
           `codex 退出码 ${outcome.exitCode ?? "unknown"}`;
         if (!state.errorMessage) {
           options.onEvent?.({ type: "error", agent: "codex", message: errMsg });

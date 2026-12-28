@@ -461,7 +461,7 @@ export class AntigravityAdapter implements ProviderAdapter {
       });
 
       const durationMs = Date.now() - startTime;
-      if (state.conversationId && !options.freshSession) {
+      if (state.completed && state.conversationId && !options.freshSession && !state.errorMessage && outcome.exitCode === 0) {
         this.sessionId = state.conversationId;
       }
 
@@ -483,10 +483,10 @@ export class AntigravityAdapter implements ProviderAdapter {
         };
       }
 
-      if (state.errorMessage || outcome.exitCode !== 0) {
+      if (state.errorMessage || outcome.exitCode !== 0 || !state.completed) {
         const msg =
           state.errorMessage ||
-          outcome.stderr ||
+          (outcome.exitCode === 0 && !state.completed ? "客户端没有返回有效回答，缺少完成事件。" : outcome.stderr) ||
           `agy CLI 退出码 ${outcome.exitCode ?? "unknown"}`;
         if (!state.errorMessage) {
           options.onEvent?.({ type: "error", agent: "agy", message: msg });

@@ -303,6 +303,11 @@ export function resolveAgyCliModelFlag(
     return { modelArg: lower };
   }
 
+  const levels = MODEL_CATALOG.agy.find(p => p.id === lower)?.levels;
+  if (levels?.length) {
+    const level = effort === "max" && levels.includes("xhigh") ? "xhigh" : effort && levels.includes(effort) ? effort : levels.includes("high") ? "high" : levels[0];
+    return { modelArg: lower + "-" + level };
+  }
   if (lower === "gemini-4-carbon") {
     // Carbon supports low, medium, high (map xhigh/max -> high)
     const tier =
@@ -333,11 +338,6 @@ export function resolveAgyCliModelFlag(
     return { modelArg: `${lower}-${tier}` };
   }
 
-  const levels = MODEL_CATALOG.agy.find(p => p.id === lower)?.levels;
-  if (levels?.length) {
-    const level = effort && levels.includes(effort) ? effort : levels.includes("high") ? "high" : levels[0];
-    return { modelArg: lower + "-" + level };
-  }
   return { modelArg: model, effortArg: effort };
 }
 
@@ -359,6 +359,16 @@ export function resolveModelInput(
       modelId: undefined,
       displayLabel: "Default",
     };
+  }
+
+  // Prefer exact catalog IDs over a different client's shorthand.
+  for (const agent of explicitAgent ? [explicitAgent] : (["claude", "codex", "agy"] as AgentId[])) {
+    const exact = MODEL_CATALOG[agent].find(p => p.id.toLowerCase() === norm);
+    if (exact) return { agent, modelId: exact.id, displayLabel: exact.label };
+  }
+  if ((!explicitAgent || explicitAgent === "agy") &&
+      MODEL_CATALOG.agy.some(p => p.levels?.some(level => p.id + "-" + level === norm))) {
+    return { agent: "agy", modelId: norm, displayLabel: norm };
   }
 
   // If user passed an exact tiered agy ID like "gemini-4-carbon-high", keep it exact for agy!

@@ -6,7 +6,7 @@ import {
   chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
   renameSync, rmSync, unlinkSync, writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, relative, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { promisify, stripVTControlCharacters } from "node:util";
 import { z } from "zod";
@@ -22,10 +22,11 @@ const journal = z.object({
   changes: z.array(z.object({ path: z.string(), original: z.string().optional(), before: file, after: file })),
   checkedShape: z.boolean().optional(),
   checkedVisibility: z.boolean().optional(),
+  checkedOrigins: z.boolean().optional(),
 });
 type Entry = z.infer<typeof journal>;
 const historySchema = journal.extend({ previous: z.array(journal).max(9).default([]) });
-type Snapshot = { base: string; files: Map<string, FileState>; skipped: Set<string>; ignored: Set<string> };
+type Snapshot = { base: string; files: Map<string, FileState>; skipped: Set<string>; excluded: Set<string>; ignored: Set<string> };
 
 function git(cwd: string, args: string[], diff = false): string {
   const result = spawnSync("git", ["--no-pager", "-c", "core.fsmonitor=false", ...args], {
@@ -81,7 +82,7 @@ async function snapshot(root: string): Promise<Snapshot> {
     run("rev-parse", "--abbrev-ref", "HEAD"), run("rev-parse", "--verify", "HEAD"),
     run("ls-files", "--stage", "-z", "--", "."),
     run("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."),
-    run("ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--", "."),
+    run("ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", "."),
   ]);
   const [branch, head, index, paths, ignored] = results.map(result => {
     if (result.status === "rejected") throw new Error("Git 无法读取工作区或文件清单过大。");
@@ -90,6 +91,7 @@ async function snapshot(root: string): Promise<Snapshot> {
   const base = createHash("sha256").update(branch).update(head).update(index).digest("hex");
   const files = new Map<string, FileState>();
   const skipped = new Set<string>();
+  const excluded = new Set<string>();
   let total = 0;
   let nextYield = Date.now() + 8;
   for (const path of paths.split("\0")) {
@@ -97,7 +99,11 @@ async function snapshot(root: string): Promise<Snapshot> {
       await setImmediate();
       nextYield = Date.now() + 8;
     }
-    if (!path || /(^|\/)(\.xagent|\.env(?:\..*)?|\.npmrc|\.xagent\.json|[^/]+\.(pem|key))(\/|$)/i.test(path)) continue;
+    if (!path) continue;
+    if (/(^|\/)(\.xagent|\.env(?:\..*)?|\.npmrc|\.xagent\.json|[^/]+\.(pem|key))(\/|$)/i.test(path)) {
+      if (lstatSync(safePath(root, path), { throwIfNoEntry: false })) excluded.add(key(path));
+      continue;
+    }
     let state: FileState;
     try { state = readFile(root, path); }
     catch (error) {
@@ -107,9 +113,11 @@ async function snapshot(root: string): Promise<Snapshot> {
     }
     total += state?.bytes.length ?? 0;
     if (files.size >= 10000 || total > 64 * 1024 * 1024) throw new Error("工作区超出快照上限。");
-    files.set(path, state);
+    const actual = state && process.platform === "win32"
+      ? relative(root, realpathSync.native(safePath(root, path))).split(sep).join("/") : path;
+    files.set(actual, state);
   }
-  return { base, files, skipped, ignored: new Set(ignored.split("\0").map(key)) };
+  return { base, files, skipped, excluded, ignored: new Set(ignored.split("\0").map(key)) };
 }
 
 const key = (path: string) => process.platform === "linux" ? path : path.toLowerCase();
@@ -162,7 +170,7 @@ export class WorkspaceHistory {
   }
 
   async record<T>(run: () => Promise<T>, note: (text: string) => void): Promise<T> {
-    const release = acquireProjectLock(this.access.dir, "write.lock");
+    const release = acquireProjectLock(this.access.lockDir, "write.lock");
     const { root } = this.access;
     try {
       let before: Snapshot | undefined;
@@ -195,6 +203,7 @@ export class WorkspaceHistory {
             const oldNames = new Map([...before.files.keys()].map(name => [key(name), name]));
             for (const name of after.files.keys()) {
               const old = oldNames.get(key(name));
+              if (old && old !== name && dirname(old) !== dirname(name)) throw Error("目录大小写发生变化，请手动恢复目录名。");
               if (old && old !== name && !before.files.has(name) && !after.files.has(old) &&
                   before.files.get(old) && after.files.get(name) && dirname(old) === dirname(name) &&
                   existsSync(safePath(root, old)) &&
@@ -214,13 +223,21 @@ export class WorkspaceHistory {
               if (dest || !same(a, b)) changes.push({ path: dest ?? path, original: dest ? path : undefined, before: a, after: b });
             }
             if (changes.length) {
+              // A large file may shrink in place. Its path still exists and is skipped on both sides.
+              const present = new Set([...after.files].filter(([, state]) => state).map(([path]) => key(path)));
+              if (changes.some(c => c.after) && (
+                  [...before.excluded].some(p => !after.excluded.has(p)) ||
+                  [...before.ignored].some(p => !after.ignored.has(p)) ||
+                  [...before.skipped].some(p => !after.skipped.has(p) && !present.has(p)))) {
+                throw Error("排除范围内有路径消失，无法确认文件来源，请手动检查改名。");
+              }
               // A newly visible file may have existed before a change to ignore rules.
               if (changes.some(c => /(^|\/)\.gitignore$/i.test(c.path)) &&
                   changes.some(c => !c.before && !before!.files.has(c.path))) {
                 throw new Error("忽略规则和文件集合同时变化，无法识别新增文件。");
               }
               const id = randomBytes(6).toString("hex");
-              const entry = { id, root, base: before.base, changes, created: Date.now(), skipped: skipped.size, checkedShape: true, checkedVisibility: true };
+              const entry = { id, root, base: before.base, changes, created: Date.now(), skipped: skipped.size, checkedShape: true, checkedVisibility: true, checkedOrigins: true };
               const previous: Entry[] = [];
               if (existsSync(this.path)) {
                 const { previous: older, ...last } = this.read();
@@ -299,11 +316,11 @@ export class WorkspaceHistory {
 
   undo(confirm = ""): string {
     const { root } = this.access;
-    const { id, base, changes, previous, skipped, checkedVisibility, checkedShape } = this.read();
+    const { id, base, changes, previous, skipped, checkedVisibility, checkedShape, checkedOrigins } = this.read();
     if (skipped && !checkedShape && changes.some(c => !c.before && c.path.includes("/"))) {
       throw Error("旧回退点含跳过的路径，无法排除文件与目录互换。请手动核对 /diff。");
     }
-    if (!checkedVisibility && changes.some(c => !c.before)) {
+    if ((!checkedVisibility || !checkedOrigins) && changes.some(c => !c.before)) {
       throw new Error("旧版回退点无法确认新增文件的来源，已禁止自动删除。请通过 /diff 核对后手动处理。");
     }
     if (!confirm) {
@@ -314,11 +331,16 @@ export class WorkspaceHistory {
     }
     if (confirm !== id) throw new Error("确认 ID 不匹配，请重新预览。");
     if (!this.access.canWrite) throw new Error("撤销需要临时授权或信任项目。");
-    const release = acquireProjectLock(this.access.dir, "write.lock");
+    const release = acquireProjectLock(this.access.lockDir, "write.lock");
     try {
       if (this.read().id !== id || baseState(root) !== base) throw new Error("回退点、分支或暂存区已变化，停止撤销。");
       for (const c of changes) {
         if (!same(readFile(root, c.path), c.after)) throw new Error(`${c.path} 已再次修改，停止撤销。`);
+      }
+      const additions = changes.filter(c => !c.before);
+      if (additions.length) {
+        const ignored = new Set(git(root, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", "."]).split("\0").map(key));
+        if (additions.some(c => ignored.has(key(c.path)))) throw Error("文件已被忽略，无法安全撤销。");
       }
       this.access.consumeWrite();
       const restored: typeof changes = [];

@@ -32,8 +32,9 @@ export function isQuotaError(message: string | undefined): boolean {
 /** Best-effort reset time from a quota message; undefined when the message gives none. */
 export function parseQuotaReset(message: string, now: Date = new Date()): Date | undefined {
   // "Resets in 48h37m59s", "resets in 2d 3h", "resets in 45m"
-  const normalized = message.replace(/(\d)\s*(days?|hours?|minutes?|seconds?)\b/gi, (_, n, unit) => n + unit[0]);
-  const rel = /(?:resets?\s+in\s+|^\s*(?=(?:\d+\s*[dhms]\s*)+$))((?:\d+\s*[dhms]\s*)+)/i.exec(normalized);
+  const normalized = message.replace(/(\d)\s*(days?|hours?|minutes?|seconds?)\b/gi, (_, n, unit) => n + unit[0])
+    .replace(/([dhms])(?:\s*,\s*(?:and\s+)?|\s+and\s+)(?=\d)/gi, "$1 ");
+  const rel = /(?:resets?\s+in\s+|^\s*(?=(?:\d+\s*[dhms]\s*)+$))((?:\d+\s*[dhms](?![a-z])\s*)+)/i.exec(normalized);
   if (rel) {
     let ms = 0;
     for (const m of rel[1].matchAll(/(\d+)\s*([dhms])/gi)) {

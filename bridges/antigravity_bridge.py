@@ -114,6 +114,11 @@ async def run_daemon(
         kwargs["system_instructions"] = system_instructions
     if mode == "write":
         kwargs["capabilities"] = CapabilitiesConfig()
+    else:
+        from google.antigravity.types import BuiltinTools
+        allowed = [BuiltinTools.LIST_DIR, BuiltinTools.SEARCH_DIR, BuiltinTools.FIND_FILE,
+                   BuiltinTools.VIEW_FILE, BuiltinTools.FINISH]
+        kwargs["capabilities"] = CapabilitiesConfig(enabled_tools=allowed, enable_subagents=False)
 
     resolved_model = model_name.strip()
     if resolved_model and effort_level and not resolved_model.endswith(("-low", "-medium", "-high", "-xhigh")):
@@ -127,6 +132,10 @@ async def run_daemon(
 
     try:
         config = LocalAgentConfig(**kwargs)
+        if mode != "write":
+            caps = config.capabilities
+            if caps.enable_subagents is not False or not caps.enabled_tools or set(caps.enabled_tools) != set(allowed):
+                raise RuntimeError("SDK cannot enforce the read-only tool list")
     except TypeError as exc:
         if resolved_model and "model" in str(exc):
             raise RuntimeError("SDK does not support the requested model. Upgrade the SDK or choose default.") from exc

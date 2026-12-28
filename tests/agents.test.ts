@@ -1,3 +1,7 @@
+import { parseQuotaReset } from "../src/providers/quota.js";
+import { parseJsonLoose } from "../src/providers/structured.js";
+import { parseReviewReport } from "../src/orchestrator/review.js";
+import { MODEL_CATALOG } from "../src/models.js";
 import { matchSuggestions } from "../src/commands.js";
 import { expect, it } from "vitest";
 import { editRoster, turnAgents, turnEnvironment } from "../src/agents.js";
@@ -27,4 +31,28 @@ it("limits mentions to the selected roster", () => {
   expect(labels).toContain("@agy:helium");
   expect(labels).toContain("@all");
   expect(labels.some(l => /^@(claude|codex)/.test(l))).toBe(false);
+});
+
+it("prefers exact IDs and uses advertised model tiers for dispatch", () => {
+  const old = MODEL_CATALOG.agy;
+  try {
+    MODEL_CATALOG.agy = parseAgyModels("gemini-helium-medium\tHelium\nnew-model-low\tCustom");
+    expect(resolveAgyCliModelFlag("gemini-helium").modelArg).toBe("gemini-helium-medium");
+    expect(resolveModelInput("new-model-low")).toMatchObject({ agent: "agy", modelId: "new-model-low" });
+  } finally { MODEL_CATALOG.agy = old; }
+});
+
+it("rejects contradictory JSON and blank review summaries", () => {
+  const one = JSON.stringify({ summary: "pass", findings: [] });
+  const wrapped = "\x60\x60\x60json\n" + one + "\n\x60\x60\x60";
+  expect(parseJsonLoose(wrapped + "\ncorrection: " + one)).toBeUndefined();
+  expect(parseJsonLoose(one + "\n" + wrapped)).toBeUndefined();
+  expect(parseReviewReport({ summary: "  ", findings: [] })).toBeUndefined();
+});
+
+it("parses joined durations with complete units", () => {
+  const now = new Date(0);
+  expect(parseQuotaReset("resets in 1 hour and 30 minutes", now)?.getTime()).toBe(90 * 60000);
+  expect(parseQuotaReset("resets in 1 day, 2 hours", now)?.getTime()).toBe(26 * 3600000);
+  expect(parseQuotaReset("resets in 1 month", now)).toBeUndefined();
 });

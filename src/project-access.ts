@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative, isAbsolute, sep, resolve } from "node:path";
 
@@ -32,6 +32,7 @@ export class ProjectAccess {
   readonly root: string;
   readonly legacyRoot: string;
   readonly dir: string;
+  readonly lockDir: string;
   private readonly file: string;
   private readonly identity: string;
   private once = false;
@@ -42,6 +43,11 @@ export class ProjectAccess {
     const stat = statSync(this.root, { bigint: true });
     this.identity = JSON.stringify([this.root, String(stat.dev), String(stat.ino)]);
     this.dir = join(stateDir, createHash("sha256").update(this.identity).digest("hex"));
+    // Trust and journals stay scoped to the launch directory. Serialize overlapping Git checkouts.
+    let checkout = this.root;
+    while (dirname(checkout) !== checkout && !existsSync(join(checkout, ".git"))) checkout = dirname(checkout);
+    this.lockDir = checkout === this.root || !existsSync(join(checkout, ".git")) ? this.dir :
+      new ProjectAccess(checkout, stateDir).dir;
     this.file = join(this.dir, "trust.json");
   }
 

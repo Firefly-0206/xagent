@@ -7,7 +7,7 @@ import { SLASH_COMMANDS } from "../commands.js";
 import type { ProjectAccess } from "../project-access.js";
 import { WorkspaceHistory } from "../orchestrator/workspace-history.js";
 import { cleanTeam } from "../orchestrator/team-clean.js";
-import { saveUserPreferences as persistPreferences } from "../config.js";
+import { loadConfig, saveUserPreferences as persistPreferences } from "../config.js";
 import { registerMcpInAntigravityGlobalConfig } from "../mcp/subagent-config.js";
 import {
   formatModelBadge,
@@ -137,19 +137,21 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
   }, [appendTimeline]);
 
   const applyAgents = useCallback((ids: AgentId[]) => {
+    const personal = loadConfig(cwd, false);
+    const hidden = (personal.enabledAgents ?? AGENTS).filter(id => !enabled.includes(id) && !ids.includes(id));
     engine.setEnabledAgents(ids);
     setEnabled([...ids]);
     setLeadAgent(engine.getLeadAgent());
     setShowAgents(false);
     setHealth(undefined);
-    saveUserPreferences({ enabledAgents: ids, defaultAgent: engine.getLeadAgent() });
+    saveUserPreferences({ enabledAgents: [...ids, ...hidden], defaultAgent: hidden.includes(personal.defaultAgent) ? personal.defaultAgent : engine.getLeadAgent() });
     appendTimeline({ role: "system", content: engine.agentReport() });
-  }, [engine, saveUserPreferences, appendTimeline]);
+  }, [engine, enabled, cwd, saveUserPreferences, appendTimeline]);
 
   useEffect(() => {
     let stale = false;
     void engine.checkAllHealth().then((h) => {
-      if (stale) return;
+      if (stale || Object.keys(engine.getPausedAgents()).length) return;
       setHealth(h);
       // Auto-pick an available lead agent if default is unavailable
       const current = engine.getLeadAgent();
@@ -162,7 +164,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
           setLeadAgent(firstReady);
         }
       }
-    });
+    }).catch(err => { if (!stale) reportError(err); });
     return () => { stale = true; };
   }, [engine, enabled]);
 
@@ -327,7 +329,14 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
       if (["/review", "/council", "/team"].includes(cmd)) {
         const group = splitSelection(restTokens);
         selection = group.selection;
-        argText = (group.rest[0] === "--" ? group.rest.slice(1) : group.rest).join(" ");
+        const clean = cmd === "/team" && group.rest[0] === "clean" && (group.rest.length === 1 || group.rest[1].startsWith("-"));
+        if (clean && (selection.agents || selection.preset)) throw Error("清理不支持助手选择。");
+        const stop = group.rest.indexOf("--");
+        if (!clean && group.rest.slice(0, stop < 0 ? undefined : stop).some(t => t.startsWith("--")))
+          throw Error("未知选项，请使用 --agents 或 --preset，正文以 -- 分隔。");
+        const offset = 1 + restTokens.length - group.rest.length + Number(group.rest[0] === "--");
+        const start = [...raw.matchAll(/\S+/g)][offset]?.index;
+        argText = start === undefined ? "" : raw.slice(start).trimEnd();
       }
       if (cmd === "/agents") {
         if (!argText) { setShowAgents(true); return; }
@@ -344,8 +353,16 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         return;
       }
       if (cmd === "/auto") {
-        const preview = restTokens[0] === "--preview";
-        argText = raw.trim().slice(cmdName.length).trim().replace(/^--preview(?:\s+|$)/, "");
+        const body = raw.trim().slice(cmdName.length).trim();
+        let preview = false;
+        let literal = false;
+        argText = body.replace(/\S+/g, token => {
+          if (literal) return token;
+          if (token === "--") { literal = true; return ""; }
+          if (token === "--preview") { preview = true; return ""; }
+          if (token.startsWith("--")) throw Error("未知选项：" + token);
+          return token;
+        }).trim();
         if (!argText) throw new Error("用法：/auto [--preview] <任务>");
         const route = routeAuto(argText);
         appendTimeline({ role: "system", content: describeRoute(route) });
@@ -679,7 +696,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         }
         if (lowerArg === "install-agy" || lowerArg === "register-agy") {
           if (!enabled.includes("agy")) throw Error("AGY 已禁用");
-          const res = registerMcpInAntigravityGlobalConfig(cwd);
+          const res = registerMcpInAntigravityGlobalConfig(cwd, engine.getAgyBinary());
           appendTimeline({
             role: "system",
             workflowTag: "subagents",

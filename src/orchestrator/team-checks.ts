@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, lstatSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, isAbsolute, delimiter } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { runJsonlSubprocess } from "../providers/subprocess.js";
 
@@ -36,6 +36,14 @@ export async function checkIntegration(
     }
     const absent = buildDirectories.filter(name => !lstatSync(join(cwd, name), { throwIfNoEntry: false }));
     let installedModules: string | undefined;
+    // Avoid resolving npm.cmd from a repository via cmd.exe.
+    const windows = process.platform === "win32";
+    const npm = windows ? [dirname(process.execPath), ...(process.env.PATH ?? "").split(delimiter)]
+      .filter(isAbsolute).map(dir => join(dir, "node_modules", "npm", "bin", "npm-cli.js"))
+      .find(file => existsSync(file)) : undefined;
+    if (windows && !npm) {
+      throw Error("无法定位 npm-cli.js，请检查 Node 安装和 PATH。");
+    }
     for (const args of commands) {
       if (signal?.aborted) return { ok: false, message: "已取消 npm 检查。" };
       const label = "npm " + args.join(" ");
@@ -48,12 +56,9 @@ export async function checkIntegration(
       signal?.addEventListener("abort", cancel, { once: true });
       let tail = "";
       const append = (text: string) => { tail = (tail + text).slice(-1800); };
-      // Avoid resolving npm.cmd from a repository via cmd.exe.
-      const npm = join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
-      const windows = process.platform === "win32";
       const result = await runJsonlSubprocess({
         binary: windows ? process.execPath : "npm",
-        args: windows ? [npm, ...args] : args,
+        args: windows ? [npm!, ...args] : args,
         cwd,
         env: { CI: "true" },
         signal: controller.signal,

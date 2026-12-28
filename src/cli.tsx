@@ -162,15 +162,26 @@ async function main(): Promise<void> {
   }
 
   if (sub === "mcp-install") {
-    if (!(loadConfig(cwd, access.trusted).enabledAgents ?? AGENTS).includes("agy")) throw Error("AGY 已禁用");
+    const settings = loadConfig(cwd, access.trusted);
+    if (!(settings.enabledAgents ?? AGENTS).includes("agy")) throw Error("AGY 已禁用");
     if (!access.trusted) throw new Error("请先确认项目可信并运行 xagent trust allow。");
-    if (loadConfig(cwd, true).defaultMode !== "write") throw new Error("安装子代理需要 WRITE 模式。");
-    const res = registerMcpInAntigravityGlobalConfig(cwd);
+    if (settings.defaultMode !== "write") throw new Error("安装子代理需要 WRITE 模式。");
+    const res = registerMcpInAntigravityGlobalConfig(cwd, settings.binaries.agy);
     console.log(res.ok ? chalk.green(`✔ ${res.message}`) : chalk.red(`✖ ${res.message}`));
     process.exitCode = res.ok ? 0 : 1;
     return;
   }
 
+  if (sub === "agents" && args.length && !(args.length === 1 && args[0] === "list")) {
+    const global = loadConfig(cwd, false);
+    let enabledAgents: AgentId[];
+    try { enabledAgents = editRoster(global.enabledAgents ?? AGENTS, args); }
+    catch (e) { throw new UsageError((e as Error).message); }
+    const defaultAgent = enabledAgents.includes(global.defaultAgent) ? global.defaultAgent : enabledAgents[0];
+    // Validate the proposed intersection before persisting it, including recovery from an empty one.
+    loadConfig(cwd, access.trusted, enabledAgents);
+    saveUserPreferences({ enabledAgents, defaultAgent });
+  }
   const config = loadConfig(cwd, access.trusted);
   if (sub === "team-clean") {
     if (once) access.change("once");
@@ -185,13 +196,6 @@ async function main(): Promise<void> {
   if (auto?.mode === "write" && config.defaultMode !== "write") throw new Error("当前只读，确认后可使用 --allow-once。");
   if (!access.canWrite && (ask?.mode === "write" || ["team", "resume", "retry"].includes(sub))) {
     throw new Error("项目未授权写入，请使用 --allow-once，或确认可信后运行 xagent trust allow。");
-  }
-  if (sub === "agents" && args.length && !(args.length === 1 && args[0] === "list")) {
-    const enabledAgents = editRoster(config.enabledAgents ?? AGENTS, args);
-    if (enabledAgents.some(id => config.projectAgents && !config.projectAgents.includes(id))) throw Error("当前项目未允许该助手。");
-    const defaultAgent = enabledAgents.includes(config.defaultAgent) ? config.defaultAgent : enabledAgents[0];
-    saveUserPreferences({ enabledAgents, defaultAgent });
-    Object.assign(config, loadConfig(cwd, access.trusted));
   }
   if (sub === "models" && (args.length > 1 || (args.length && !["list", "refresh"].includes(args[0])))) {
     throw new UsageError("用法：xagent models [list|refresh]");

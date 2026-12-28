@@ -88,7 +88,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
       await prior;
       signal.throwIfAborted();
       cap(mode);
-      const unlock = ctx.access && acquireProjectLock(ctx.access.dir, "subagent.lock");
+      const unlock = ctx.access && acquireProjectLock(ctx.access.lockDir, "subagent.lock");
       try { return await run(); }
       finally { unlock?.(); }
     } finally {
@@ -124,6 +124,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
       inputSchema: {},
     },
     async () => {
+      cap("readonly");
       const ids = allowed();
       const healthMap = Object.fromEntries(await Promise.all(ids.map(async id =>
         [id, await ctx.providers[id].checkHealth()] as const)));
@@ -316,14 +317,21 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
       // Read-only subtasks run concurrently; if multiple write subtasks are requested, serialize writes safely
       subtasks.forEach(scope);
       const writeCount = subtasks.filter((s) => s.mode === "write").length;
+      const settled = async (item: (typeof subtasks)[number]) => {
+        try { return await executeItem(item, false); }
+        catch (err) {
+          failed = true;
+          return item.agent + " · 执行失败：" + (err instanceof Error ? err.message : String(err));
+        }
+      };
       let reports: string[];
 
       if (writeCount <= 1 || ctx.parentMode === "readonly") {
-        reports = await Promise.all(subtasks.map((s) => executeItem(s, false)));
+        reports = await Promise.all(subtasks.map(settled));
       } else {
         reports = [];
         for (const s of subtasks) {
-          reports.push(await executeItem(s, false));
+          reports.push(await settled(s));
         }
       }
 

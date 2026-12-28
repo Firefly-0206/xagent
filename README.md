@@ -36,6 +36,12 @@ xagent models refresh
 
 用 `/model codex gpt-6.3-astra`、`/model agy helium` 选模型。用 `/models refresh` 或在模型面板按 R 读取 Codex 本机缓存和 AGY 模型列表。刷新失败时保留缓存或内置预设。列表仅展示 XAgent 支持的强度，具体可用性取决于客户端和账号。
 
+### 写入和恢复的安全限制
+
+同一 Git 工作区的根目录和子目录共用写锁，信任和历史仍按启动目录分别保存。若忽略、敏感或超限文件消失，同时出现来源不明的文件，XAgent 会保留之前的回退点。Windows 上只改变目录名大小写时，请手动核对并恢复目录名。旧版回退点如果包含无法核实来源的新增文件，仍可用 `/diff` 查看，但不会自动移除文件。
+
+团队任务会保留带有 `assume-unchanged` 或 `skip-worktree` 标记的检出目录。试合并使用已记录的提交，分支变化或差异内容无法完整展示时不自动通过验收。AGY Python 只读模式仅允许查看和搜索文件，不兼容该限制的 SDK 会停止运行。
+
 ## 工作方式
 
 XAgent 不直接调用模型 API，而是以子进程方式运行你本机已安装并登录的 `claude`、`codex` 和 `agy` CLI（agy 不可用且配置了 `GEMINI_API_KEY` 时，退回 `google-antigravity` Python SDK），读取它们的流式输出来驱动界面。模型调用、工具执行和登录都由这些 CLI 自己完成，XAgent 不读取或转发它们的登录凭据。
@@ -64,12 +70,12 @@ xagent doctor
 - 卸载请运行 `npm uninstall -g @firefly26/xagent-cli`。
 - `xagent update --check` 查询 [GitHub 正式版](https://github.com/Firefly-0206/xagent/releases)，不会自动安装。
 
-### 从 GitHub 附件安装 v1.4.0（可选）
+### 从 GitHub 附件安装 v1.4.1（可选）
 
-从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.4.0) 下载 `firefly26-xagent-cli-1.4.0.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
+从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.4.1) 下载 `firefly26-xagent-cli-1.4.1.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
 
 ```bash
-npm install -g ./firefly26-xagent-cli-1.4.0.tgz
+npm install -g ./firefly26-xagent-cli-1.4.1.tgz
 xagent --version
 xagent --help
 xagent doctor

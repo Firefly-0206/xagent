@@ -53,7 +53,7 @@ export const IssueSchema = z.object({
 });
 
 const VerdictSchema = z.object({
-  summary: z.string(),
+  summary: z.string().trim().min(1),
   issues: z.array(IssueSchema),
   notes: z.string().default(""),
 });

@@ -9,6 +9,7 @@ export function parseJsonLoose(text: string): unknown {
   // Parse the entire outer block first. Embedded Markdown belongs to the JSON
   // string. Two separate answers still fail JSON.parse and are rejected below.
   const outer = /```(?:json)?\s*([\s\S]*)```/i.exec(trimmed);
+  if (outer && (trimmed.slice(0, outer.index) + trimmed.slice(outer.index + outer[0].length)).match(/[{}]/)) return undefined;
   if (outer) {
     try { return JSON.parse(outer[1].trim()); }
     catch { /* handle prose and ambiguous fences below */ }

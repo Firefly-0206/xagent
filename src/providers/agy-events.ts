@@ -5,6 +5,7 @@ import { agyUsage } from "./usage.js";
 export interface AgyCliParserState {
   conversationId?: string;
   model?: string;
+  completed?: boolean;
   fullText: string;
   fullThinking: string;
   toolCalls: ToolCallRecord[];
@@ -250,6 +251,7 @@ export function parseAgyJsonLine(
   }
 
   if (eventName === "result" || obj.result !== undefined) {
+    state.completed = true;
     const resObj =
       obj.result && typeof obj.result === "object"
         ? (obj.result as Record<string, unknown>)

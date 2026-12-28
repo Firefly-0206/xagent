@@ -545,3 +545,47 @@ it("does not reject a staged edit reverted before finalization", () => {
   expect(fin.error).toBeUndefined();
   expect(fin.hasChanges).toBe(false);
 }, 15000);
+
+it.each([".env.example", "ignored", "large.txt"])("never undoes only the visible half of a move from %s", async source => {
+  init();
+  write(source, source === "large.txt" ? "x".repeat(4194305) : "private");
+  await record(() => write("a", "earlier"));
+  const old = id();
+  await record(() => {
+    renameSync(join(root, source), join(root, "visible.txt"));
+    if (source === "large.txt") write("visible.txt", "short");
+  });
+  expect(id()).toBe(old);
+  history.undo(old);
+  expect(existsSync(join(root, "visible.txt"))).toBe(true);
+});
+
+it("shares write ownership across a checkout without extending trust", async () => {
+  init();
+  mkdirSync(join(root, "sub"));
+  const child = new ProjectAccess(join(root, "sub"), state);
+  expect(child.trusted).toBe(false);
+  await history.record(async () => {
+    await expect(new WorkspaceHistory(child).record(async () => {}, () => {})).rejects.toThrow("锁定");
+  }, () => {});
+});
+
+it("rechecks visibility before removing additions", async () => {
+  init();
+  await record(() => write("new.txt", "keep"));
+  const token = id();
+  write(".git/info/exclude", "new.txt\n");
+  expect(() => history.undo(token)).toThrow("忽略");
+  expect(existsSync(join(root, "new.txt"))).toBe(true);
+});
+
+it.each(["--assume-unchanged", "--skip-worktree"])("keeps edits hidden behind %s", flag => {
+  init();
+  const manager = new WorktreeManager(root);
+  const lease = manager.createLease("hidden", "codex")!;
+  execFileSync("git", ["update-index", flag, "a"], { cwd: lease.path });
+  writeFileSync(join(lease.path, "a"), "private edit");
+  expect(manager.finalizeLease(lease, "hidden").error).toMatch(/索引/);
+  expect(manager.removeLease(lease, true)).toBe(false);
+  expect(readFileSync(join(lease.path, "a"), "utf8")).toBe("private edit");
+}, 20000);

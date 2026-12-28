@@ -43,7 +43,7 @@ const FindingSchema = z.object({
 });
 
 const ReviewSchema = z.object({
-  summary: z.string(),
+  summary: z.string().trim().min(1),
   findings: z.array(FindingSchema),
 });
 
@@ -112,6 +112,8 @@ const LINE_TOLERANCE = 10;
 function mergeScore(entry: MergedFinding, f: ReviewFinding): number {
   if (normalizeFile(entry.file) !== normalizeFile(f.file)) return 0;
   if (entry.line !== null && f.line !== null && Math.abs(entry.line - f.line) > LINE_TOLERANCE) return 0;
+  if (entry.line !== f.line && entry.title === f.title &&
+      (entry.detail !== f.detail || entry.suggestion !== f.suggestion)) return 0;
   const score = Math.max(
     titleSimilarity(entry.title, f.title),
     ...entry.alsoDescribedAs.map((alt) => titleSimilarity(alt.title, f.title))

@@ -78,9 +78,21 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
 
     if (input.toLowerCase() === "r" && refresh && message !== "刷新中…") {
       setMessage("刷新中…");
-      void refresh().then(setMessage, () => setMessage("刷新失败，已保留旧列表"));
+      const ids = AGENT_TABS.map(agent => [agent, choices(agent)[cursorByAgent[agent]]?.id] as const);
+      void refresh().then(note => {
+        const updated = { ...cursorByAgent };
+        let missing = false;
+        for (const [agent, id] of ids) {
+          const index = choices(agent).findIndex(p => p.id === id);
+          if (index < 0) missing = true;
+          updated[agent] = Math.max(0, index);
+        }
+        setCursorByAgent(updated);
+        setMessage(missing ? "部分模型已下架，请重新选择" : note);
+      }, () => setMessage("刷新失败，已保留旧列表"));
       return;
     }
+    if (message === "刷新中…") return;
     if (key.leftArrow) {
       setTabIdx((prev) => (prev - 1 + AGENT_TABS.length) % AGENT_TABS.length);
       return;

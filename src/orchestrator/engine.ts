@@ -191,6 +191,7 @@ export class OrchestratorEngine {
   private enabled: AgentId[];
   private readonly paused = new Map<AgentId, string>();
 
+  getAgyBinary() { return this.config.binaries.agy; }
   refreshModels() { return refreshModels(this.config, this.participants()); }
   getPausedAgents() { return Object.fromEntries(this.paused); }
   getEnabledAgents() { return [...this.enabled]; }
@@ -207,7 +208,9 @@ export class OrchestratorEngine {
   }
   setEnabledAgents(ids: AgentId[]) {
     if (ids.some(id => this.config.projectAgents && !this.config.projectAgents.includes(id))) throw Error("当前项目的 enabledAgents 未允许该助手。");
+    const previous = this.enabled;
     this.enabled = [...roster(ids)];
+    for (const id of previous) if (!ids.includes(id)) void this.providers[id].resetSession().catch(() => undefined);
     if (!ids.includes(this.leadAgent)) this.leadAgent = ids[0];
     this.healthCache = undefined;
   }
@@ -288,6 +291,7 @@ export class OrchestratorEngine {
         const reason = !res.ok && accountFailure(res.error);
         if (reason) {
           this.paused.set(id, reason);
+          await inner.resetSession().catch(() => undefined);
           this.healthCache = undefined;
           if (this.leadAgent === id) this.leadAgent = this.enabled.find(a => !this.paused.has(a)) ?? id;
           res = { ...res, error: reason + "，本次会话暂停 " + id + "。恢复后执行 /agents resume " + id + "。" };
@@ -484,7 +488,7 @@ export class OrchestratorEngine {
 
   public async resetAllSessions(): Promise<void> {
     this.blackboard.clear();
-    await Promise.all(this.participants().map(id => this.providers[id].resetSession()));
+    await Promise.all(this.enabled.map(id => this.providers[id].resetSession()));
   }
 
   public getActiveSessions(): Record<AgentId, string | undefined> {
@@ -720,9 +724,11 @@ export class OrchestratorEngine {
             if (raw.permissionDenials?.some(d => !/^(WebFetch|WebSearch)$/i.test(d.toolName))) {
               raw = { ...raw, ok: false, text: "", error: "审查操作被拒绝，无法确认审查范围。" };
             }
-            const report = raw.ok
-              ? parseReviewReport(raw.structured ?? parseJsonLoose(raw.text))
-              : undefined;
+            const decoded = raw.ok ? raw.structured ?? parseJsonLoose(raw.text) : undefined;
+            const report = parseReviewReport(decoded);
+            if (raw.ok && !report && (decoded != null || /"findings"\s*:/.test(raw.text))) {
+              raw = { ...raw, ok: false, error: "审查结果不完整或存在冲突，无法确认结论。" };
+            }
             // Show a readable report instead of the raw JSON answer.
             const res: RunTurnResult = {
               ...raw,
@@ -1013,7 +1019,7 @@ export class OrchestratorEngine {
         onEvent: withoutAnswerText(callbacks?.onStreamEvent),
       }, opts => this.providers[planner].runTurn(opts));
 
-      if (!planRes.ok || signal?.aborted) {
+      if (!planRes.ok || planRes.permissionDenials?.length || signal?.aborted) {
         state.reason = describeTurnProblem(planRes);
         callbacks?.onAgentResult?.({ ...planRes, notStreamed: true }, "team-plan");
         return false;
@@ -1046,7 +1052,7 @@ export class OrchestratorEngine {
       store.save(state);
     } else {
       for (const sub of state.plan.subtasks) {
-        if (Object.hasOwn(state.replies, "exec:" + sub.id) && state.phase !== "修复" && available.includes(sub.assignee)) continue;
+        if (state.replies["exec:" + sub.id]?.trim()) continue;
         if (scheduler) scheduler.assign(sub, true);
         else if (!available.includes(sub.assignee)) sub.assignee = available[0];
       }
@@ -1224,27 +1230,35 @@ export class OrchestratorEngine {
     }
 
     const leases = new Map<string, WorktreeLease>();
-    for (const sub of subtasks) {
-      const saved = state.branches.find(b => b.sub === sub.id);
-      const lease = saved
-        ? this.worktrees.restoreLease(saved.id, sub.assignee, saved.baseSha, saved.tip)
-        : this.worktrees.createLease(sub.id, sub.assignee, state.branches[0]?.baseSha);
-      if (!lease) throw new Error("无法创建子任务工作区 " + sub.id);
-      if (!saved) {
-        state.branches.push({ sub: sub.id, id: lease.id, baseSha: lease.baseSha });
-        store.save(state);
-      }
-      if (saved) {
-        lease.inherited = saved.inherited;
-        // Older versions saved the answer before Git. Never accept an unproven success.
-        if (!saved.finalized && !saved.tip) {
-          delete state.replies["exec:" + sub.id];
-          delete state.replies["fix:" + state.round + ":" + sub.id];
+    try {
+      for (const sub of subtasks) {
+        const saved = state.branches.find(b => b.sub === sub.id);
+        const lease = saved
+          ? this.worktrees.restoreLease(saved.id, sub.assignee, saved.baseSha, saved.tip)
+          : this.worktrees.createLease(sub.id, sub.assignee, state.branches[0]?.baseSha);
+        if (!lease) throw new Error("无法创建子任务工作区 " + sub.id);
+        leases.set(sub.id, lease);
+        if (!saved) {
+          state.branches.push({ sub: sub.id, id: lease.id, baseSha: lease.baseSha });
+          store.save(state);
+        }
+        if (saved) {
+          lease.inherited = saved.inherited;
+          // Older versions saved the answer before Git. Never accept an unproven success.
+          if (!saved.finalized && !saved.tip) {
+            delete state.replies["exec:" + sub.id];
+            delete state.replies["fix:" + state.round + ":" + sub.id];
+          }
         }
       }
-      leases.set(sub.id, lease);
+      return leases;
+    } catch (error) {
+      for (const lease of leases.values()) {
+        if (!lease.reused && !this.worktrees.removeLease(lease))
+          callbacks?.onSystemNote?.("未能卸载，已保留 " + lease.path, "team");
+      }
+      throw error;
     }
-    return leases;
   }
 
   private async runSavedStep(
@@ -1275,6 +1289,12 @@ export class OrchestratorEngine {
       options.prompt += "\n你正在接手已有的任务，请先检查工作区已有修改，保留已完成的部分，不重复执行。";
       return true;
     };
+    if (!scheduler && !this.participants().includes(sub.assignee)) {
+      const next = (await this.getAvailableAgents())[0];
+      if (!next) throw Error("没有可用助手接手 " + sub.id);
+      sub.assignee = next;
+      store.save(state);
+    }
     if (scheduler && (!scheduler.candidates.some(c => c.id === sub.assignee) || blocked().has(sub.assignee))) {
       if (!replace("原执行端不可用")) {
         state.reason = "没有可用的 Agent 接手 " + sub.id;
@@ -1299,7 +1319,8 @@ export class OrchestratorEngine {
         throw error;
       }
       emit?.({ type: "step", id: sub.id, agent, state: options.signal?.aborted ? "中断" : describeTurnProblem(result) ? "失败" : "完成" });
-      if (scheduler && !options.signal?.aborted && !result.permissionDenials?.length && !isQuotaError(result.error)) {
+      if (scheduler && !options.signal?.aborted && !result.permissionDenials?.length && !isQuotaError(result.error) && !accountFailure(result.error) &&
+          !/permission denied|not authorized|forbidden|cancelled|canceled|已取消|权限不足|拒绝访问/i.test(result.error ?? "")) {
         state.attempts ??= [];
         state.attempts.push({ agent, model, kind: classifyTask(sub), ok: result.ok });
         state.attempts = state.attempts.slice(-100);

@@ -7,6 +7,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import type { AgentId } from "../types.js";
 
 export interface WorktreeLease {
+  reused?: boolean;
   id: string;
   agent: AgentId;
   branchName: string;
@@ -141,7 +142,8 @@ export class WorktreeManager {
         !runGit(this.rootCwd, ["merge-base", "--is-ancestor", tip, "refs/heads/" + branchName]).ok) throw fail();
     mkdirSync(this.baseDir, { recursive: true });
     if (realpathSync.native(this.baseDir) !== join(realpathSync.native(this.rootCwd), ".xagent", "worktrees")) throw fail();
-    if (!existsSync(path)) {
+    const reused = existsSync(path);
+    if (!reused) {
       const list = runGit(this.rootCwd, ["worktree", "list", "--porcelain", "-z"]);
       if (!list.ok) throw fail();
       const registrations = list.stdout.split("\0\0").map(row => row.split("\0"))
@@ -159,7 +161,7 @@ export class WorktreeManager {
     const gitDir = common(this.rootCwd);
     if (!gitDir || realpathSync.native(path) !== join(realpathSync.native(this.baseDir), id) ||
         !existsSync(join(path, ".git")) || common(path) !== gitDir || detectGitBranch(path) !== branchName) throw fail();
-    return { id, path, branchName, baseSha, agent };
+    return { id, path, branchName, baseSha, agent, reused };
   }
 
   /** Rehearse the exact merge order printed at handoff, starting from the planning baseline. */
@@ -169,7 +171,7 @@ export class WorktreeManager {
     signal?: AbortSignal
   ): Promise<IntegrationResult> {
     if (changes.some((fin) => fin.error)) return { ok: false, message: "提交失败，无法验证完整改动。" };
-    const branches = changes.filter((fin) => fin.hasChanges).map((fin) => fin.lease);
+    const branches = changes.filter(fin => fin.hasChanges).map(fin => ({ ...fin.lease, tip: fin.tip }));
     if (!branches.length) return { ok: true, message: "" };
     const first = branches[0];
     const temp = this.createLease("integration", first.agent, first.baseSha);
@@ -177,8 +179,10 @@ export class WorktreeManager {
     const rehearse = async (): Promise<IntegrationResult> => {
       for (const branch of branches) {
         if (signal?.aborted) return { ok: false, message: "已取消试合并。" };
+        if (!branch.tip || runGit(this.rootCwd, ["rev-parse", "--verify", "refs/heads/" + branch.branchName]).stdout !== branch.tip)
+          return { ok: false, message: "分支已变化，停止试合并：" + branch.branchName };
         const merge = runGit(temp.path, [
-          ...FALLBACK_IDENTITY, "merge", "--no-edit", "--no-gpg-sign", branch.branchName,
+          ...FALLBACK_IDENTITY, "merge", "--no-edit", "--no-gpg-sign", branch.tip,
         ]);
         if (!merge.ok) {
           const files = runGit(temp.path, ["diff", "--name-only", "--diff-filter=U"]).stdout;
@@ -250,9 +254,17 @@ export class WorktreeManager {
     }
   }
 
+  private hiddenIndex(path: string): boolean {
+    const flags = runGit(path, ["ls-files", "-v", "-z"]);
+    return !flags.ok || flags.stdout.split("\0").some(entry => /^[a-zS] /.test(entry));
+  }
+
   public finalizeLease(lease: WorktreeLease, commitMessage: string, maxDiffChars = 48000): FinalizedLease {
     if (detectGitBranch(lease.path) !== lease.branchName || runGit(lease.path, ["rev-parse", "--verify", "MERGE_HEAD"]).ok) {
       return { lease, hasChanges: false, diff: "", error: "工作区分支已变化，保留现场供核查" };
+    }
+    if (this.hiddenIndex(lease.path)) {
+      return { lease, hasChanges: false, diff: "", error: "索引存在隐藏标记或无法核查，请检查 assume-unchanged 和 skip-worktree。" };
     }
     const committed = runGit(lease.path, ["diff", "--raw", "--no-renames", lease.baseSha, "HEAD", "--"]);
     if (!committed.ok || /^:\d+ 160000 /m.test(committed.stdout)) {
@@ -314,7 +326,7 @@ export class WorktreeManager {
     return {
       lease,
       tip: tip.stdout,
-      incomplete: !patch.ok || patch.stdout.length > maxDiffChars,
+      incomplete: !patch.ok || /^Binary files .* differ$/m.test(patch.stdout) || patch.stdout.length > maxDiffChars,
       hasChanges: true,
       diff: [stat.ok ? stat.stdout : "", patchText].filter(Boolean).join("\n\n"),
     };
@@ -342,6 +354,10 @@ export class WorktreeManager {
     // Respect Git locks and late edits. Never prune unrelated worktrees or delete a path behind Git's back.
     if (!/^[A-Za-z0-9_-]+$/.test(lease.id) || lease.path !== join(this.baseDir, lease.id) ||
         lease.branchName !== "xagent/" + lease.id) return false;
+    if (this.hiddenIndex(lease.path)) {
+      note?.("索引存在隐藏标记或无法核查，保留工作树。");
+      return false;
+    }
     // Even non-forced Git removal silently deletes ignored outputs.
     const ignored = runGit(lease.path, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]);
     const generated = disposable && installedModules && modulesIdentity(lease.path) === installedModules;

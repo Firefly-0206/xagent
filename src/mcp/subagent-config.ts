@@ -138,7 +138,7 @@ export function ensureAgyCliMcpRegistered(agyBin: string, cwd: string): boolean 
   return false;
 }
 
-export function registerMcpInAntigravityGlobalConfig(cwd: string): {
+export function registerMcpInAntigravityGlobalConfig(cwd: string, configured?: string): {
   ok: boolean;
   configPath: string;
   message: string;
@@ -158,7 +158,7 @@ export function registerMcpInAntigravityGlobalConfig(cwd: string): {
       return { ok: false, configPath, message: "配置根节点和 mcpServers 必须是 JSON 对象，未修改 " + configPath };
     }
   }
-  const agyBin = resolveAgyBinary();
+  const agyBin = resolveAgyBinary(configured);
   const agyCliRegistered = !!agyBin && ensureAgyCliMcpRegistered(agyBin, cwd);
   const servers =
     root.mcpServers && typeof root.mcpServers === "object"

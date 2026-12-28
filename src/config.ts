@@ -84,7 +84,7 @@ const DEFAULT_CONFIG: XAgentConfig = {
   efforts: {},
 };
 
-export function loadConfig(cwd: string, trusted = true): XAgentConfig {
+export function loadConfig(cwd: string, trusted = true, proposed?: AgentId[]): XAgentConfig {
   const globalPath = join(homedir(), ".xagent", "config.json");
   const localPath = resolve(cwd, ".xagent.json");
 
@@ -97,7 +97,7 @@ export function loadConfig(cwd: string, trusted = true): XAgentConfig {
     if (!trusted && filePath === localPath) continue;
     if (filePath === localPath) merged.projectAgents = raw.enabledAgents;
     if (filePath === globalPath) {
-      if (personal.enabledAgents) raw.enabledAgents = personal.enabledAgents;
+      if (proposed || personal.enabledAgents) raw.enabledAgents = proposed ?? personal.enabledAgents;
       if (personal.disableAgyClaude !== undefined) raw.disableAgyClaude = personal.disableAgyClaude;
     }
     merged = {

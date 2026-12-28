@@ -638,3 +638,15 @@ it("ignores fences inside JSON strings while rejecting multiple answers", () => 
   expect(parseJsonLoose(answer)).toEqual(body);
   expect(parseJsonLoose(answer + "\n" + answer)).toBeUndefined();
 });
+
+it.each([
+  [new ClaudeCodeAdapter(), { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "partial" } } }],
+  [new CodexAdapter(), { type: "item.updated", item: { id: "m", type: "agent_message", text: "partial" } }],
+  [new AntigravityAdapter(), { event: "step_update", text_delta: "partial" }],
+] as const)("rejects zero-exit streams without a completion event from $0.id", async (adapter, line) => {
+  scriptedLines = [JSON.stringify(line)];
+  const result = await adapter.runTurn({ prompt: "x", cwd: ".", mode: "readonly", freshSession: true });
+  expect(result.ok).toBe(false);
+  expect(result.text).toContain("partial");
+  expect(result.error).toContain("完成事件");
+});
