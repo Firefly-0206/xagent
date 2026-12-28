@@ -5,6 +5,7 @@ import { AGENT_META, type AgentId, type PermissionMode } from "../types.js";
 
 export interface PromptInputProps {
   leadAgent: AgentId;
+  enabled?: AgentId[];
   mode: PermissionMode;
   isBusy: boolean;
   teamActive?: boolean;
@@ -17,6 +18,7 @@ export interface PromptInputProps {
 
 export const PromptInput: React.FC<PromptInputProps> = ({
   leadAgent,
+  enabled,
   mode,
   isBusy,
   teamActive,
@@ -48,7 +50,7 @@ export const PromptInput: React.FC<PromptInputProps> = ({
   }, [stdin, hidden, isBusy, teamActive, chars.length]);
 
   const value = chars.join("");
-  const suggestions = !isBusy ? matchSuggestions(value) : [];
+  const suggestions = !isBusy ? matchSuggestions(value, enabled) : [];
 
   useInput((input, key) => {
     if (key.ctrl && input === "c") {
@@ -212,7 +214,7 @@ export const PromptInput: React.FC<PromptInputProps> = ({
           <Box>
             <Text inverse> </Text>
             <Text dimColor>
-              输入指令，或使用 @claude / @codex / @agy / @all / /team / /review / /help
+              输入指令，或使用 @助手名 / @all / /team / /review / /help
             </Text>
           </Box>
         ) : (
@@ -240,7 +242,7 @@ export const PromptInput: React.FC<PromptInputProps> = ({
 
       <Box justifyContent="space-between" paddingX={1}>
         <Text dimColor>
-          Shift+Tab 切换读写/只读 · @claude/@codex/@agy 点名 · /council 三方会诊 · /team 协作流水线
+          Shift+Tab 切换读写/只读 · /agents 管理助手 · /council 会诊 · /team 协作流水线
         </Text>
         <Text dimColor>Ctrl+C 退出</Text>
       </Box>

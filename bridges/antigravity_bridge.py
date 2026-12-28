@@ -119,7 +119,7 @@ async def run_daemon(
     if resolved_model and effort_level and not resolved_model.endswith(("-low", "-medium", "-high", "-xhigh")):
         if resolved_model in ("gemini-4-carbon", "claude-opus-5-5", "claude-sonnet-5-5"):
             resolved_model += "-" + (effort_level if effort_level in ("low", "medium") else "high")
-        elif resolved_model in ("gemini-4-neon", "gemini-4-hydrogen"):
+        elif resolved_model in ("gemini-helium", "gemini-4-neon", "gemini-4-hydrogen"):
             resolved_model += "-" + ("xhigh" if effort_level == "max" else effort_level)
 
     if resolved_model:

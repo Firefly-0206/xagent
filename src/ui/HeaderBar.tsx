@@ -16,6 +16,8 @@ export interface HeaderBarProps {
   mode: PermissionMode;
   useWorktree: boolean;
   enableSubagents: boolean;
+  enabled?: AgentId[];
+  paused?: Partial<Record<AgentId, string>>;
   health?: Record<AgentId, ProviderHealth>;
   models: Record<AgentId, string | undefined>;
   efforts: Record<AgentId, EffortLevel | undefined>;
@@ -29,6 +31,8 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   useWorktree,
   enableSubagents,
   health,
+  enabled,
+  paused,
   models,
   efforts,
 }) => {
@@ -48,12 +52,12 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           <Text bold color="cyan">
             ✦ XAgent CLI
           </Text>
-          <Text dimColor> · Claude Code + Codex + Antigravity</Text>
+          <Text dimColor> · 已启用 {enabled?.length ?? 3} 位助手</Text>
         </Box>
         <Box>
-          {(["claude", "codex", "agy"] as AgentId[]).map((id, idx) => {
+          {(enabled ?? ["claude", "codex", "agy"] as AgentId[]).map((id, idx) => {
             const h = health?.[id];
-            const ok = h?.available ?? false;
+            const ok = h?.available && !paused?.[id];
             const modBadge = formatModelBadge(id, models[id], efforts[id]);
             return (
               <Box key={id} marginLeft={idx === 0 ? 0 : 2}>
@@ -61,7 +65,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                 <Text bold={id === leadAgent} color={ok ? "white" : "gray"}>
                   {AGENT_META[id].name}
                 </Text>
-                <Text dimColor> [{modBadge}]</Text>
+                <Text dimColor> [{paused?.[id] ?? modBadge}]</Text>
               </Box>
             );
           })}

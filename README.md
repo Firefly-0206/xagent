@@ -8,6 +8,34 @@
 - **OpenAI Codex**（复用本地 ChatGPT Plus / Pro 订阅额度）
 - **Google Antigravity**（复用本地 Antigravity 订阅额度，支持官方 `google-antigravity` Python SDK 与 `agy` CLI）
 
+## 选择助手和模型（v1.4.0）
+
+只需要安装和登录想用的助手。输入 `/agents`，用方向键移动、空格勾选、回车保存，至少保留一位。用 `/agent codex` 切换主控。命令行也可管理名单：
+
+```sh
+xagent agents only codex agy
+xagent agents list
+xagent review --agents codex,agy
+xagent council --agents agy "分析这个模块"
+xagent models refresh
+```
+
+名单保存在 `~/.xagent/agents.json`，优先于全局 config.json 同名字段。禁用 Claude Code 后，若还要关闭 AGY 内的 Claude，请在 agents.json 加入 `"disableAgyClaude": true`，这也会关闭 AGY 自动跨组换模。已信任项目可以进一步限制名单。项目配置示例：
+
+```json
+{
+  "enabledAgents": ["codex", "agy"],
+  "defaultAgent": "codex",
+  "disableAgyClaude": true,
+  "teams": { "daily": ["codex", "agy"] },
+  "roles": { "planner": "codex", "reviewer": "auto", "frontend": "agy", "backend": "codex" }
+}
+```
+
+`/team --preset daily 实现搜索功能` 按预设分工。team、review、council 的交互命令和命令行均支持在正文前使用 `--agents` 或 `--preset`，仅对本次任务生效，不能启用已禁用助手。若检测到账号受限或登录失效，当前会话会暂停该助手，处理后用 `/agents resume codex` 恢复。
+
+用 `/model codex gpt-6.3-astra`、`/model agy helium` 选模型。用 `/models refresh` 或在模型面板按 R 读取 Codex 本机缓存和 AGY 模型列表。刷新失败时保留缓存或内置预设。列表仅展示 XAgent 支持的强度，具体可用性取决于客户端和账号。
+
 ## 工作方式
 
 XAgent 不直接调用模型 API，而是以子进程方式运行你本机已安装并登录的 `claude`、`codex` 和 `agy` CLI（agy 不可用且配置了 `GEMINI_API_KEY` 时，退回 `google-antigravity` Python SDK），读取它们的流式输出来驱动界面。模型调用、工具执行和登录都由这些 CLI 自己完成，XAgent 不读取或转发它们的登录凭据。
@@ -36,12 +64,12 @@ xagent doctor
 - 卸载请运行 `npm uninstall -g @firefly26/xagent-cli`。
 - `xagent update --check` 查询 [GitHub 正式版](https://github.com/Firefly-0206/xagent/releases)，不会自动安装。
 
-### 从 GitHub 附件安装 v1.3.1（可选）
+### 从 GitHub 附件安装 v1.4.0（可选）
 
-从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.3.1) 下载 `firefly26-xagent-cli-1.3.1.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
+从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.4.0) 下载 `firefly26-xagent-cli-1.4.0.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
 
 ```bash
-npm install -g ./firefly26-xagent-cli-1.3.1.tgz
+npm install -g ./firefly26-xagent-cli-1.4.0.tgz
 xagent --version
 xagent --help
 xagent doctor
@@ -78,7 +106,7 @@ node bin/xagent.js
 # 单次指定某一个 Agent 提问
 xagent ask -a claude "梳理当前目录模块职责"
 
-# 三端并行会诊 + 主架构师汇总共识
+# 已启用助手并行会诊 + 主架构师汇总共识
 xagent council "这个模块应该如何设计缓存失效策略？"
 
 # 异构多模型并行交叉 Code Review
@@ -180,7 +208,7 @@ echo "解释项目结构" | xagent ask --mode readonly --json
 - `Shift + Tab`：一键切换 `WRITE (读写执行)` 与 `READONLY (只读安全规划)` 模式
 - `Tab`：自动补全 `/命令` 或 `@agent`
 - `Esc`：随时安全中止正在运行的子进程
-- `/doctor`：重新检测三端官方 CLI / SDK 状态
+- `/doctor`：重新检测已启用助手的官方 CLI / SDK 状态
 - `/agent <claude|codex|agy>`：切换默认主控模型
 - `/council <问题>`：多模型并行头脑风暴 + 首席架构师综合决策
 - `/subagents [on|off|install-agy]`：管理跨模型子代理 MCP 自动挂载。信任项目后，可用 `/subagents install-agy` 或 `xagent mcp-install` 注册到 Antigravity 配置。普通写入不会自动注册。

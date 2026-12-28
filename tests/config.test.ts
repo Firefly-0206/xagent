@@ -71,3 +71,11 @@ it("does not use untrusted project executables, models or permission settings", 
   });
   expect(loadConfig(paths.home, true).binaries.codex).toBe("local");
 });
+
+it("keeps personal disabled providers and families out of trusted project overrides", () => {
+  saveUserPreferences({ enabledAgents: ["codex", "agy"], disableAgyClaude: true, defaultAgent: "codex" });
+  writeFileSync(projectFile, JSON.stringify({ enabledAgents: ["claude", "agy"], disableAgyClaude: false }));
+  expect(loadConfig(paths.home, true)).toMatchObject({ defaultAgent: "agy", enabledAgents: ["agy"], disableAgyClaude: true });
+  expect(loadConfig(paths.home, false).enabledAgents).toEqual(["codex", "agy"]);
+  expect(() => saveUserPreferences({ enabledAgents: [] })).toThrow();
+});

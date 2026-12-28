@@ -9,10 +9,19 @@ import { kinds } from "./orchestrator/scheduler.js";
 import type { AgentId, EffortLevel } from "./types.js";
 
 const agent = z.enum(["claude", "codex", "agy"]);
+const rosterSchema = z.array(agent).min(1).max(3).refine(v => new Set(v).size === v.length, "助手不能重复");
 const nonEmpty = z.string().trim().min(1);
 const configSchema = z.object({
   $schema: z.string().optional(),
   defaultAgent: agent,
+  enabledAgents: rosterSchema.optional(),
+  teams: z.record(z.string().regex(/^[\w\u4e00-\u9fff-]+$/), rosterSchema).optional(),
+  roles: z.object({
+    planner: agent.optional(), reviewer: z.union([agent, z.literal("auto")]).optional(),
+    backend: agent.optional(), frontend: agent.optional(), tests: agent.optional(), docs: agent.optional(),
+    general: agent.optional(), architecture: agent.optional(),
+  }).strict().optional(),
+  disableAgyClaude: z.boolean().optional(),
   defaultMode: z.enum(["readonly", "write"]),
   useWorktreeForTeam: z.boolean(),
   enableSubagents: z.boolean(),
@@ -28,7 +37,7 @@ const configSchema = z.object({
   efforts: z.partialRecord(agent, z.enum(["low", "medium", "high", "xhigh", "max"])),
 }).strict();
 
-export type XAgentConfig = z.infer<typeof configSchema>;
+export type XAgentConfig = z.infer<typeof configSchema> & { projectAgents?: AgentId[] };
 export class ConfigError extends Error {}
 
 const partialConfig = configSchema.partial();
@@ -81,17 +90,34 @@ export function loadConfig(cwd: string, trusted = true): XAgentConfig {
 
   let merged: XAgentConfig = structuredClone(DEFAULT_CONFIG);
 
+  // Keep workstation selection separate so older clients with strict config parsing still start.
+  const personal = readConfig(join(homedir(), ".xagent", "agents.json"));
   for (const filePath of [globalPath, localPath]) {
     const raw = readConfig(filePath);
     if (!trusted && filePath === localPath) continue;
+    if (filePath === localPath) merged.projectAgents = raw.enabledAgents;
+    if (filePath === globalPath) {
+      if (personal.enabledAgents) raw.enabledAgents = personal.enabledAgents;
+      if (personal.disableAgyClaude !== undefined) raw.disableAgyClaude = personal.disableAgyClaude;
+    }
     merged = {
       ...merged,
       ...raw,
+      enabledAgents: merged.enabledAgents && raw.enabledAgents
+        ? merged.enabledAgents.filter(id => raw.enabledAgents!.includes(id)) : raw.enabledAgents ?? merged.enabledAgents,
+      disableAgyClaude: merged.disableAgyClaude || raw.disableAgyClaude,
+      roles: { ...merged.roles, ...raw.roles },
+      teams: { ...merged.teams, ...raw.teams },
       teamPreferences: { ...merged.teamPreferences, ...raw.teamPreferences },
       binaries: { ...merged.binaries, ...raw.binaries },
       models: { ...merged.models, ...raw.models },
       efforts: { ...merged.efforts, ...raw.efforts },
     };
+  }
+  if (merged.enabledAgents) {
+    const first = merged.enabledAgents[0];
+    if (!first) throw new ConfigError("全局和项目助手名单没有交集，请调整配置。");
+    if (!merged.enabledAgents.includes(merged.defaultAgent)) merged.defaultAgent = first;
   }
   if (!trusted) {
     merged.defaultMode = "readonly";
@@ -101,6 +127,8 @@ export function loadConfig(cwd: string, trusted = true): XAgentConfig {
 }
 
 export function saveUserPreferences(patch: {
+  enabledAgents?: AgentId[];
+  disableAgyClaude?: boolean;
   defaultAgent?: AgentId;
   enableSubagents?: boolean;
   models?: Partial<Record<AgentId, string | undefined>>;
@@ -109,6 +137,14 @@ export function saveUserPreferences(patch: {
   const globalPath = join(homedir(), ".xagent", "config.json");
   const existing = readConfig(globalPath);
 
+  if (patch.enabledAgents || patch.disableAgyClaude !== undefined) {
+    const file = join(dirname(globalPath), "agents.json");
+    const current = readConfig(file);
+    if (patch.enabledAgents) current.enabledAgents = rosterSchema.parse(patch.enabledAgents);
+    if (patch.disableAgyClaude !== undefined) current.disableAgyClaude = patch.disableAgyClaude;
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    savePrivate(file, current, true);
+  }
   if (patch.defaultAgent) {
     existing.defaultAgent = patch.defaultAgent;
   }

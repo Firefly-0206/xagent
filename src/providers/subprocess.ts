@@ -1,3 +1,4 @@
+import { turnEnvironment } from "../agents.js";
 import { writeOwner } from "../project-lock.js";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -122,6 +123,7 @@ export async function runJsonlSubprocess(
     const childEnv: NodeJS.ProcessEnv = {
       ...process.env,
       ...env,
+      ...turnEnvironment(),
       PYTHONIOENCODING: "utf-8",
       NO_COLOR: "1",
     };

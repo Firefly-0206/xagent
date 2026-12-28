@@ -1,3 +1,7 @@
+import { turnAgents } from "../agents.js";
+import { refreshModels } from "../model-discovery.js";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { AGENTS, accountFailure, claudeModel, roster, selectAgents, type Selection } from "../agents.js";
 import { orderedTasks, overlaps, extractTeamPlanJson, normalizeTeamPlan, renderTeamPlan, teamPlanJsonSchema } from "./team-plan.js";
 export * from "./team-plan.js";
 import { describeStats, TeamStore, type TeamState } from "./team-state.js";
@@ -182,6 +186,50 @@ export class OrchestratorEngine {
   private readonly worktrees: WorktreeManager;
   private readonly cwd: string;
   private leadAgent: AgentId;
+  private readonly config: XAgentConfig;
+  private readonly scope = new AsyncLocalStorage<AgentId[]>();
+  private enabled: AgentId[];
+  private readonly paused = new Map<AgentId, string>();
+
+  refreshModels() { return refreshModels(this.config, this.participants()); }
+  getPausedAgents() { return Object.fromEntries(this.paused); }
+  getEnabledAgents() { return [...this.enabled]; }
+  allowsModel(id: AgentId, model?: string) {
+    return !(id === "agy" && this.config.disableAgyClaude && claudeModel(model));
+  }
+  private participants() {
+    return (this.scope.getStore() ?? this.enabled).filter(id => this.enabled.includes(id) && !this.paused.has(id));
+  }
+  withAgents<T>(selection: Selection, run: () => T): T {
+    const ids = selectAgents(this.enabled, this.config, selection);
+    if (!selection.agents && !selection.preset) return run();
+    return this.scope.run(ids, run);
+  }
+  setEnabledAgents(ids: AgentId[]) {
+    if (ids.some(id => this.config.projectAgents && !this.config.projectAgents.includes(id))) throw Error("当前项目的 enabledAgents 未允许该助手。");
+    this.enabled = [...roster(ids)];
+    if (!ids.includes(this.leadAgent)) this.leadAgent = ids[0];
+    this.healthCache = undefined;
+  }
+  resumeAgent(id: AgentId) {
+    if (!this.enabled.includes(id)) throw Error("请先启用 " + id);
+    this.paused.delete(id);
+    this.healthCache = undefined;
+  }
+  agentReport() {
+    return AGENTS.map(id => {
+      const status = !this.enabled.includes(id) ? "已禁用" : this.paused.get(id) ??
+        (this.getQuotaBlocks().some(b => b.agent === id) ? "额度耗尽" :
+        this.healthCache?.[id]?.readyMessage ?? "已启用 · 登录状态未知");
+      return id + (id === this.leadAgent ? "（主控）" : "") + " · " + status;
+    }).join("\n") + (this.config.disableAgyClaude ? "\nAGY 内置 Claude 已禁用" : "");
+  }
+  private assertAvailable(id: AgentId, model?: string) {
+    if (!this.enabled.includes(id)) throw Error(id + " 已禁用，请先调整 /agents。");
+    if (this.paused.has(id)) throw Error(id + " " + this.paused.get(id) + "，恢复账号后执行 /agents resume " + id);
+    if (!this.participants().includes(id)) throw Error(id + " 不在本次协作名单内。");
+    if (!this.allowsModel(id, model)) throw Error("AGY 内置 Claude 已禁用。");
+  }
   private mode: PermissionMode;
   private useWorktree: boolean;
   private enableSubagents: boolean;
@@ -205,11 +253,14 @@ export class OrchestratorEngine {
     this.access = options.access;
     this.memory = new ProjectMemory(options.cwd);
     this.providers = this.wrapProviders(options.providers);
-    this.leadAgent = options.config.defaultAgent;
+    this.config = options.config;
+    this.enabled = [...roster(options.config.enabledAgents ?? AGENTS)];
+    this.leadAgent = this.enabled.includes(options.config.defaultAgent) ? options.config.defaultAgent : this.enabled[0];
     this.mode = this.access && !this.access.canWrite ? "readonly" : options.config.defaultMode;
     this.useWorktree = options.config.useWorktreeForTeam;
     this.smartScheduling = options.config.smartScheduling !== false;
-    this.preferences = options.config.teamPreferences ?? {};
+    const { planner, reviewer, ...roles } = options.config.roles ?? {};
+    this.preferences = { ...options.config.teamPreferences, ...roles };
     this.enableSubagents = options.config.enableSubagents;
     const rounds = Number(options.config.teamFixRounds ?? 1);
     this.teamFixRounds = Number.isFinite(rounds) ? Math.max(0, Math.min(3, Math.floor(rounds))) : 1;
@@ -225,13 +276,21 @@ export class OrchestratorEngine {
     for (const id of Object.keys(providers) as AgentId[]) {
       const inner = providers[id];
       const runTurn = async (opts: RunTurnOptions): Promise<RunTurnResult> => {
+        this.assertAvailable(id, opts.modelOverride ?? (id === "agy" && this.config.disableAgyClaude ? inner.getModel() : undefined));
         // Keep the original project's memory even when this turn uses a temporary checkout.
         let res: RunTurnResult;
-        try { res = await inner.runTurn(this.memory.withContext(opts)); }
+        try { res = await turnAgents.run(this.participants(), () => inner.runTurn(this.memory.withContext(opts))); }
         catch (err) {
-          if (opts.mode !== "readonly" || !opts.freshSession) throw err;
+          if (!accountFailure(String(err)) && (opts.mode !== "readonly" || !opts.freshSession)) throw err;
           res = { agent: id, text: "", thinking: "", ok: false, toolCalls: [], durationMs: 0,
             error: err instanceof Error ? err.message : String(err) };
+        }
+        const reason = !res.ok && accountFailure(res.error);
+        if (reason) {
+          this.paused.set(id, reason);
+          this.healthCache = undefined;
+          if (this.leadAgent === id) this.leadAgent = this.enabled.find(a => !this.paused.has(a)) ?? id;
+          res = { ...res, error: reason + "，本次会话暂停 " + id + "。恢复后执行 /agents resume " + id + "。" };
         }
         this.recordQuotaOutcome(id, res);
         this.recordUsage(id, res);
@@ -277,7 +336,7 @@ export class OrchestratorEngine {
     for (const [agent, block] of this.quotaBlocks) {
       if (block.until.getTime() <= now) {
         this.quotaBlocks.delete(agent);
-      } else {
+      } else if (this.participants().includes(agent)) {
         out.push({ agent, ...block });
       }
     }
@@ -287,7 +346,7 @@ export class OrchestratorEngine {
   /** Each provider's own quota report, where its CLI can give one. */
   public async getQuotaSummaries(): Promise<Partial<Record<AgentId, string>>> {
     const entries = await Promise.all(
-      (["claude", "codex", "agy"] as AgentId[]).map(async (id) => {
+      this.participants().map(async (id) => {
         const summary = await this.providers[id].getQuotaSummary?.().catch(() => undefined);
         return [id, summary] as const;
       })
@@ -300,6 +359,7 @@ export class OrchestratorEngine {
   }
 
   public setLeadAgent(agent: AgentId): void {
+    this.assertAvailable(agent);
     this.leadAgent = agent;
   }
 
@@ -386,16 +446,20 @@ export class OrchestratorEngine {
   }
 
   public async checkAllHealth(force = false): Promise<Record<AgentId, ProviderHealth>> {
-    if (this.healthCache && !force) {
-      return this.healthCache;
-    }
-    const [claude, codex, agy] = await Promise.all([
-      this.providers.claude.checkHealth(),
-      this.providers.codex.checkHealth(),
-      this.providers.agy.checkHealth(),
-    ]);
-    this.healthCache = { claude, codex, agy };
-    return this.healthCache;
+    const subset = this.scope.getStore();
+    if (!subset && this.healthCache && !force) return this.healthCache;
+    const active = this.participants();
+    const entries = await Promise.all(AGENTS.map(async id => {
+      if (active.includes(id)) {
+        try { return [id, await this.providers[id].checkHealth()] as const; }
+        catch { return [id, { agent: id, backend: id, available: false, readyMessage: "临时故障" }] as const; }
+      }
+      return [id, { agent: id, backend: id, available: false,
+        readyMessage: this.paused.get(id) ?? (this.enabled.includes(id) ? "未参与" : "已禁用") }] as const;
+    }));
+    const health = Object.fromEntries(entries) as Record<AgentId, ProviderHealth>;
+    if (!subset && active.join() === this.participants().join()) this.healthCache = health;
+    return health;
   }
 
   /**
@@ -403,7 +467,8 @@ export class OrchestratorEngine {
    */
   public async getAvailableAgents(callbacks?: OrchestratorCallbacks, workflowTag?: string): Promise<AgentId[]> {
     const health = await this.checkAllHealth();
-    const installed = (["claude", "codex", "agy"] as AgentId[]).filter((id) => health[id].available);
+    for (const [id, reason] of this.paused) callbacks?.onSystemNote?.(id + " " + reason + "，本次跳过。", workflowTag);
+    const installed = this.participants().filter((id) => health[id].available);
     const blocked = new Map(this.getQuotaBlocks().map((b) => [b.agent, b]));
     const skipped = installed.filter((id) => blocked.has(id));
     if (skipped.length > 0) {
@@ -419,11 +484,7 @@ export class OrchestratorEngine {
 
   public async resetAllSessions(): Promise<void> {
     this.blackboard.clear();
-    await Promise.all([
-      this.providers.claude.resetSession(),
-      this.providers.codex.resetSession(),
-      this.providers.agy.resetSession(),
-    ]);
+    await Promise.all(this.participants().map(id => this.providers[id].resetSession()));
   }
 
   public getActiveSessions(): Record<AgentId, string | undefined> {
@@ -443,6 +504,7 @@ export class OrchestratorEngine {
   }
 
   public setAgentModel(agent: AgentId, model: string | undefined): void {
+    this.assertAvailable(agent, model);
     this.providers[agent].setModel(model);
   }
 
@@ -455,6 +517,7 @@ export class OrchestratorEngine {
   }
 
   public setAgentEffort(agent: AgentId, effort: EffortLevel | undefined): void {
+    this.assertAvailable(agent);
     this.providers[agent].setEffort(effort);
   }
 
@@ -468,6 +531,7 @@ export class OrchestratorEngine {
     signal?: AbortSignal,
     overrides?: { readonly?: boolean; modelOverride?: string; effortOverride?: EffortLevel }
   ): Promise<RunTurnResult> {
+    this.assertAvailable(agent, overrides?.modelOverride ?? (agent === "agy" && this.config.disableAgyClaude ? this.providers.agy.getModel() : undefined));
     const handoff = this.blackboard.buildDeltaHandoff(agent);
     const allowSubagents = !overrides?.readonly && this.enableSubagents && (!this.access || (this.access.trusted && !this.access.singleUse));
     const run = () => this.providers[agent].runTurn({
@@ -809,6 +873,7 @@ export class OrchestratorEngine {
     try {
       const store = new TeamStore(this.cwd);
       const state = restore ? store.claim(restore.action, restore.id) : store.create(task, this.useWorktree);
+      if (!restore && this.scope.getStore()) state.selectedAgents = [...this.scope.getStore()!];
       if (state.isolated !== this.useWorktree) {
         throw new Error("请先恢复原任务的隔离设置 /worktree " + (state.isolated ? "on" : "off"));
       }
@@ -832,7 +897,9 @@ export class OrchestratorEngine {
         const previous = stats.elapsed;
         const tick = () => { stats.elapsed = previous + Math.max(0, Date.now() - started); };
         try {
-          return await this.executeTeam(state, store, {
+          const selected = (state.selectedAgents ?? this.enabled).filter(id => this.enabled.includes(id));
+          if (!selected.length) throw Error("原任务参与者均已禁用，请先启用至少一位原参与者。");
+          return await this.scope.run(selected, () => this.executeTeam(state, store, {
             ...callbacks,
             onTeamEvent(event) {
               if (event.type === "usage") {
@@ -846,7 +913,7 @@ export class OrchestratorEngine {
               }
               callbacks?.onTeamEvent?.(event);
             },
-          }, signal);
+          }, signal));
         } finally {
           tick();
           callbacks?.onSystemNote?.(describeStats(stats), "team");
@@ -879,8 +946,9 @@ export class OrchestratorEngine {
       callbacks?.onSystemNote?.("当前工作区有未提交的修改。隔离任务从 Git 提交开始，不包含这些修改。", "team");
     }
     const notify = (text: string) => callbacks?.onSystemNote?.(text, "team-scheduler");
-    if (this.smartScheduling && this.healthCache) await this.checkAllHealth(true);
+    if (this.smartScheduling && !this.scope.getStore() && this.healthCache) await this.checkAllHealth(true);
     let available = await this.getAvailableAgents(callbacks, "team");
+    const hadAvailable = available.length > 0;
     let scheduler: TeamScheduler | undefined;
     if (this.smartScheduling) {
       const candidates = await Promise.all(available.map(id => this.teamCandidate(id)));
@@ -896,14 +964,15 @@ export class OrchestratorEngine {
     if (signal?.aborted) return false;
     const run = { state, store, scheduler };
     if (available.length === 0) {
-      state.reason = Object.values(this.healthCache ?? {}).some(h => h.available)
+      state.reason = hadAvailable || this.getQuotaBlocks().length > 0
         ? "可用助手额度均已用完，请稍后恢复任务。"
         : "当前没有就绪的官方 Agent CLI/SDK，请先运行 /doctor 查看配置指引。";
       callbacks?.onSystemNote?.(state.reason, "team");
       return false;
     }
 
-    const planner = available.includes(this.leadAgent) ? this.leadAgent : available[0];
+    const preferred = this.config.roles?.planner ?? this.leadAgent;
+    const planner = available.includes(preferred) ? preferred : available[0];
     if (!state.plan) {
       // Phase 1: Task Decomposition
       callbacks?.onSystemNote?.(
@@ -975,9 +1044,11 @@ export class OrchestratorEngine {
       state.planner = planner;
       state.phase = "开发";
       store.save(state);
-    } else if (scheduler) {
+    } else {
       for (const sub of state.plan.subtasks) {
-        if (!Object.hasOwn(state.replies, "exec:" + sub.id)) scheduler.assign(sub, true);
+        if (Object.hasOwn(state.replies, "exec:" + sub.id) && state.phase !== "修复" && available.includes(sub.assignee)) continue;
+        if (scheduler) scheduler.assign(sub, true);
+        else if (!available.includes(sub.assignee)) sub.assignee = available[0];
       }
       store.save(state);
     }
@@ -1133,6 +1204,8 @@ export class OrchestratorEngine {
   /** A different model family than the main coder, if one is available. */
   private async pickTeamReviewer(subtasks: TeamSubtask[], scheduler?: TeamScheduler): Promise<AgentId | undefined> {
     const available = (await this.getAvailableAgents()).filter(id => !scheduler || scheduler.candidates.some(c => c.id === id));
+    const preferred = this.config.roles?.reviewer;
+    if (preferred && preferred !== "auto" && available.includes(preferred)) return preferred;
     return available.find(id => !subtasks.some(sub => sub.assignee === id))
       ?? available.find(id => id !== subtasks[0]?.assignee) ?? available[0];
   }
@@ -1191,7 +1264,7 @@ export class OrchestratorEngine {
       state.started.push(key);
       store.save(state);
     }
-    const blocked = () => new Set(this.getQuotaBlocks().map(b => b.agent));
+    const blocked = () => new Set([...this.getQuotaBlocks().map(b => b.agent), ...this.paused.keys()]);
     const replace = (reason: string) => {
       const next = scheduler?.replacement(sub, blocked());
       if (!next) return false;

@@ -2,7 +2,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it } from "vitest";
 import { createSubagentMcpServer } from "../src/mcp/subagent-server.js";
-import { resolveAgyCliModelFlag, resolveModelInput } from "../src/models.js";
+import { MODEL_CATALOG, resolveAgyCliModelFlag, resolveModelInput } from "../src/models.js";
 import { SharedBlackboard } from "../src/orchestrator/blackboard.js";
 import {
   extractTeamPlanJson,
@@ -262,7 +262,7 @@ describe("Codex JSONL parser", () => {
       buildCodexExecArgs({
         mode: "write",
         threadId: "uuid-123",
-        model: "gpt-6-astra",
+        model: "test-model-without-native-max",
         effort: "max",
       })
     ).toEqual([
@@ -273,7 +273,7 @@ describe("Codex JSONL parser", () => {
       "-c",
       'sandbox_mode="workspace-write"',
       "--model",
-      "gpt-6-astra",
+      "test-model-without-native-max",
       "-c",
       'model_reasoning_effort="xhigh"',
       "uuid-123",
@@ -669,4 +669,34 @@ it("distinguishes Codex reconnection events from a failed turn", () => {
   parseCodexJsonLine('{"type":"turn.failed","error":{"message":"fatal"}}', state);
   parseCodexJsonLine('{"type":"turn.completed"}', state);
   expect(state.errorMessage).toBe("fatal");
+});
+
+it("rejects disabled providers and Claude variants before starting MCP batches", async () => {
+  let calls = 0;
+  const respond = () => { calls++; return "done"; };
+  const server = createSubagentMcpServer({
+    cwd: process.cwd(), parentMode: "readonly", depth: 0, enabledAgents: ["codex", "agy"], disableAgyClaude: true,
+    providers: { claude: createMockProvider("claude", respond), codex: createMockProvider("codex", respond), agy: createMockProvider("agy", respond) },
+  });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test-host", version: "1.0.0" });
+  await Promise.all([server.connect(b), client.connect(a)]);
+  try {
+    for (const item of [{ agent: "claude" }, { agent: "agy", model: "claude-opus-5-5-high" }]) {
+      const result = await client.callTool({ name: "parallel_subagents", arguments: {
+        subtasks: [{ agent: "codex", task: "ok" }, { ...item, task: "blocked" }],
+      } });
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toContain("禁用");
+    }
+    expect(calls).toBe(0);
+  } finally { await client.close(); await server.close(); }
+});
+
+it("passes max through when a Codex model advertises it", () => {
+  MODEL_CATALOG.codex.push({ agent: "codex", id: "test-native-max", aliases: [], label: "Test", description: "", levels: ["high", "max"] });
+  try {
+    expect(buildCodexExecArgs({ mode: "readonly", model: "test-native-max", effort: "max" }))
+      .toContain('model_reasoning_effort="max"');
+  } finally { MODEL_CATALOG.codex.pop(); }
 });

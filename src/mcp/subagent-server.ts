@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { AGENTS, accountFailure, claudeModel } from "../agents.js";
 import { acquireProjectLock } from "../project-lock.js";
 import { realpathSync } from "node:fs";
 import { version } from "../version.js";
@@ -25,6 +26,8 @@ export interface SubagentServerContext {
   cwd: string;
   parentMode: PermissionMode;
   depth: number;
+  enabledAgents?: AgentId[];
+  disableAgyClaude?: boolean;
   providers: Record<AgentId, ProviderAdapter>;
 }
 
@@ -62,6 +65,18 @@ const writeQueues = new Map<string, Promise<void>>();
 
 export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
   const memory = new ProjectMemory(ctx.cwd);
+  const paused = new Set<AgentId>();
+  const allowed = () => (ctx.enabledAgents ?? AGENTS).filter(id => !paused.has(id));
+  const check = (id: AgentId, model?: string) => {
+    if (!allowed().includes(id)) throw Error(id + " 已禁用或账号不可用");
+    if (id === "agy" && ctx.disableAgyClaude && claudeModel(model)) throw Error("AGY 内置 Claude 已禁用");
+  };
+  const guarded = async (id: AgentId, opts: Parameters<ProviderAdapter["runTurn"]>[0]) => {
+    check(id, opts.modelOverride);
+    const result = await ctx.providers[id].runTurn(opts);
+    if (!result.ok && accountFailure(result.error)) paused.add(id);
+    return result;
+  };
   const root = realpathSync.native(ctx.cwd);
   const dispatch = async (mode: PermissionMode, signal: AbortSignal, run: () => Promise<RunTurnResult>) => {
     if (mode !== "write") return run();
@@ -109,23 +124,19 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
       inputSchema: {},
     },
     async () => {
-      const [claude, codex, agy] = await Promise.all([
-        ctx.providers.claude.checkHealth(),
-        ctx.providers.codex.checkHealth(),
-        ctx.providers.agy.checkHealth(),
-      ]);
-
-      const healthMap = { claude, codex, agy };
+      const ids = allowed();
+      const healthMap = Object.fromEntries(await Promise.all(ids.map(async id =>
+        [id, await ctx.providers[id].checkHealth()] as const)));
       const lines: string[] = [
         `当前工作区: ${ctx.cwd}`,
         `父会话最高权限: ${ctx.parentMode} (当父会话为 readonly 时，所有子代理强制只读)`,
         "",
       ];
 
-      for (const id of ["claude", "codex", "agy"] as AgentId[]) {
+      for (const id of ids) {
         const h = healthMap[id];
         const models = MODEL_CATALOG[id]
-          .filter((p) => p.id !== "default")
+          .filter((p) => p.id !== "default" && !(id === "agy" && ctx.disableAgyClaude && claudeModel(p.id)))
           .map((p) => `${p.id} (${p.label})`)
           .join(", ");
         lines.push(
@@ -208,7 +219,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
       const rolePrefix = args.role ? `你的角色定位: ${args.role}\n\n` : "";
 
       signal.throwIfAborted();
-      const res = checkResult(effectiveMode, await dispatch(effectiveMode, signal, () => ctx.providers[args.agent].runTurn({
+      const res = checkResult(effectiveMode, await dispatch(effectiveMode, signal, () => guarded(args.agent, {
         signal,
         systemContext: contextFor(args.task, args.cwd),
         prompt: `${rolePrefix}${args.task}`,
@@ -270,6 +281,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
         };
       }
 
+      for (const item of subtasks) check(item.agent, item.model ? resolveModelInput(item.model, item.agent).modelId : undefined);
       let failed = false;
       const executeItem = async (item: (typeof subtasks)[number], forceReadonly: boolean) => {
         const reqMode: PermissionMode = forceReadonly
@@ -285,7 +297,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
         const rolePrefix = item.role ? `你的角色定位: ${item.role}\n\n` : "";
 
         signal.throwIfAborted();
-        const res = checkResult(effectiveMode, await dispatch(effectiveMode, signal, () => ctx.providers[item.agent].runTurn({
+        const res = checkResult(effectiveMode, await dispatch(effectiveMode, signal, () => guarded(item.agent, {
           signal,
           systemContext: contextFor(item.task, item.cwd),
           prompt: `${rolePrefix}${item.task}`,
@@ -344,6 +356,8 @@ export async function startStdioSubagentServer(): Promise<void> {
   process.env.XAGENT_SUBAGENT_DEPTH = String(depth + 1);
 
   const config = loadConfig(cwd, access.trusted);
+  const inherited = process.env.XAGENT_ALLOWED_AGENTS?.split(",");
+  if (inherited) config.enabledAgents = (config.enabledAgents ?? AGENTS).filter(id => inherited.includes(id));
   if (!config.enableSubagents) throw new Error("当前配置已关闭子代理。");
   const providers = createProviders(config);
   const server = createSubagentMcpServer({
@@ -351,7 +365,7 @@ export async function startStdioSubagentServer(): Promise<void> {
     cwd,
     parentMode,
     depth,
-    providers,
+    providers, enabledAgents: config.enabledAgents, disableAgyClaude: config.disableAgyClaude,
   });
 
   const transport = new StdioServerTransport();

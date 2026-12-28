@@ -1,3 +1,5 @@
+import { AgentPicker } from "./AgentPicker.js";
+import { AGENTS, editRoster, splitSelection, type Selection } from "../agents.js";
 import { routeAuto, describeRoute } from "../orchestrator/auto.js";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Box, useApp } from "ink";
@@ -71,12 +73,14 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
   const [efforts, setEfforts] = useState<Record<AgentId, EffortLevel | undefined>>(() =>
     engine.getAllEfforts()
   );
+  const [showAgents, setShowAgents] = useState(false);
+  const [enabled, setEnabled] = useState(() => engine.getEnabledAgents());
   const [showModelPicker, setShowModelPicker] = useState(false);
   const [gitBranch, setGitBranch] = useState<string | undefined>(() => detectGitBranch(cwd));
   const [health, setHealth] = useState<Record<AgentId, ProviderHealth> | undefined>();
   const [isBusy, setIsBusy] = useState(false);
   useEffect(() => {
-    if (!isBusy) setGitBranch(detectGitBranch(cwd));
+    if (!isBusy) { setGitBranch(detectGitBranch(cwd)); setLeadAgent(engine.getLeadAgent()); }
   }, [cwd, isBusy]);
   useEffect(() => {
     const head = runGit(cwd, ["rev-parse", "--git-path", "HEAD"]);
@@ -132,13 +136,25 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
     }
   }, [appendTimeline]);
 
+  const applyAgents = useCallback((ids: AgentId[]) => {
+    engine.setEnabledAgents(ids);
+    setEnabled([...ids]);
+    setLeadAgent(engine.getLeadAgent());
+    setShowAgents(false);
+    setHealth(undefined);
+    saveUserPreferences({ enabledAgents: ids, defaultAgent: engine.getLeadAgent() });
+    appendTimeline({ role: "system", content: engine.agentReport() });
+  }, [engine, saveUserPreferences, appendTimeline]);
+
   useEffect(() => {
+    let stale = false;
     void engine.checkAllHealth().then((h) => {
+      if (stale) return;
       setHealth(h);
       // Auto-pick an available lead agent if default is unavailable
       const current = engine.getLeadAgent();
       if (!h[current].available) {
-        const firstReady = (["claude", "codex", "agy"] as AgentId[]).find(
+        const firstReady = enabled.find(
           (id) => h[id].available
         );
         if (firstReady) {
@@ -147,7 +163,8 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         }
       }
     });
-  }, [engine]);
+    return () => { stale = true; };
+  }, [engine, enabled]);
 
   const handleStreamEvent = useCallback((ev: StreamEvent) => {
     if (ev.type === "thinking" && ev.text.trim().startsWith("[xagent]")) {
@@ -306,6 +323,26 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
       const [cmdName, ...restTokens] = raw.trim().split(/\s+/);
       let argText = restTokens.join(" ").trim();
       let cmd = cmdName.toLowerCase();
+      let selection: Selection = {};
+      if (["/review", "/council", "/team"].includes(cmd)) {
+        const group = splitSelection(restTokens);
+        selection = group.selection;
+        argText = (group.rest[0] === "--" ? group.rest.slice(1) : group.rest).join(" ");
+      }
+      if (cmd === "/agents") {
+        if (!argText) { setShowAgents(true); return; }
+        if (restTokens[0] === "resume") {
+          const id = restTokens[1] as AgentId;
+          if (restTokens.length !== 2 || !AGENTS.includes(id)) throw Error("用法：/agents resume <助手>");
+          engine.resumeAgent(id);
+          setHealth(await engine.checkAllHealth(true));
+          appendTimeline({ role: "system", content: engine.agentReport() });
+          return;
+        }
+        if (argText === "list") { appendTimeline({ role: "system", content: engine.agentReport() }); return; }
+        applyAgents(editRoster(enabled, restTokens));
+        return;
+      }
       if (cmd === "/auto") {
         const preview = restTokens[0] === "--preview";
         argText = raw.trim().slice(cmdName.length).trim().replace(/^--preview(?:\s+|$)/, "");
@@ -398,7 +435,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
           "  @claude:opus-5.5 <消息>      单轮指定 Claude Opus 5.5 执行",
           "  @codex:astra <消息>          单轮指定 Codex GPT-6 Astra 执行",
           "  @agy:carbon <消息>           单轮指定 Antigravity Gemini 4 Carbon 执行",
-          "  @all <消息>                  三端并行会诊并由主控汇总结论"
+          "  @all <消息>                  已启用助手并行会诊并由主控汇总结论"
         );
         appendTimeline({ role: "system", content: `可用命令列表:\n${lines.join("\n")}` });
         return;
@@ -413,7 +450,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         await engine.resetAllSessions();
         appendTimeline({
           role: "system",
-          content: "已清空共享上下文黑板，并重置 Claude Code、Codex 与 Antigravity 会话状态。",
+          content: "已清空共享上下文黑板，并重置可用助手的会话。",
         });
         return;
       }
@@ -479,10 +516,14 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
           return;
         }
 
+        if (argText === "refresh") {
+          appendTimeline({ role: "system", content: await engine.refreshModels() });
+          return;
+        }
         if (argText.toLowerCase() === "list") {
-          const listLines = (["claude", "codex", "agy"] as AgentId[]).map((ag) => {
+          const listLines = enabled.map((ag) => {
             const items = MODEL_CATALOG[ag]
-              .filter((p) => p.id !== "default")
+              .filter((p) => p.id !== "default" && engine.allowsModel(ag, p.id))
               .map((p) => `    - ${p.label.padEnd(24, " ")} ID: ${p.id} (别名: ${p.aliases.join(", ") || "无"})`)
               .join("\n");
             return `  [${AGENT_META[ag].name}] 当前: ${formatModelBadge(ag, models[ag], efforts[ag])}\n${items}`;
@@ -637,6 +678,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
           throw new Error("用法：/subagents [on|off|install-agy]");
         }
         if (lowerArg === "install-agy" || lowerArg === "register-agy") {
+          if (!enabled.includes("agy")) throw Error("AGY 已禁用");
           const res = registerMcpInAntigravityGlobalConfig(cwd);
           appendTimeline({
             role: "system",
@@ -712,9 +754,9 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
           `智能调度   : ${engine.schedulerStatus()}`,
           `共享黑板   : 已记录 ${stats.totalTurns} 轮跨模型对话 (~${stats.approxChars} 字符)`,
           `项目记忆   : ${engine.memory.command("status").text}`,
-          `Claude 配置: 模型=${models.claude ?? "default"}, 强度=${efforts.claude ?? "default"}, 会话=${sessions.claude ?? "未激活"}`,
-          `Codex 配置 : 模型=${models.codex ?? "default"}, 强度=${efforts.codex ?? "default"}, 会话=${sessions.codex ?? "未激活"}`,
-          `AGY 配置   : 模型=${models.agy ?? "default"}, 强度=${efforts.agy ?? "default"}, 会话=${sessions.agy ?? "未激活"}`,
+          engine.agentReport(),
+          ...enabled.map(id => AGENT_META[id].name + " 配置：模型=" + (models[id] ?? "default") +
+            "，强度=" + (efforts[id] ?? "default") + "，会话=" + (sessions[id] ?? "未激活")),
           ...(quotas.agy ? [`AGY 额度   : ${quotas.agy.split("\n").join("\n               ")}`] : []),
           ...blocks.map(
             (b) => `额度跳过   : ${AGENT_META[b.agent].name}，${formatResetTime(b.until)}（${b.message}）`
@@ -738,7 +780,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         const controller = new AbortController();
         abortRef.current = controller;
         try {
-          await engine.runCouncil(
+          await engine.withAgents(selection, () => engine.runCouncil(
             argText,
             {
               onStreamEvent: handleStreamEvent,
@@ -746,7 +788,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
               onAgentResult: handleAgentResult,
             },
             controller.signal
-          );
+          ));
         } finally {
           setLiveStatuses(createInitialLiveStatuses());
           setIsBusy(false);
@@ -760,7 +802,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         const controller = new AbortController();
         abortRef.current = controller;
         try {
-          await engine.runCrossReview(
+          await engine.withAgents(selection, () => engine.runCrossReview(
             argText,
             {
               onStreamEvent: handleStreamEvent,
@@ -768,7 +810,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
               onAgentResult: handleAgentResult,
             },
             controller.signal
-          );
+          ));
         } finally {
           setLiveStatuses(createInitialLiveStatuses());
           setIsBusy(false);
@@ -820,7 +862,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
             onAgentResult: handleAgentResult,
           };
           if (cmd === "/team") {
-            passed = await engine.runTeamWorkflow(argText, callbacks, controller.signal);
+            passed = await engine.withAgents(selection, () => engine.runTeamWorkflow(argText, callbacks, controller.signal));
           } else {
             passed = await engine.resumeTeamWorkflow(cmd === "/retry" ? "retry" : "resume", argText, callbacks, controller.signal);
           }
@@ -848,6 +890,8 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
     },
     [
       appendTimeline,
+      enabled,
+      applyAgents,
       cwd,
       access,
       efforts,
@@ -978,21 +1022,30 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         mode={mode}
         useWorktree={useWorktree}
         enableSubagents={enableSubagents}
+        enabled={enabled}
+        paused={engine.getPausedAgents()}
         health={health}
         models={models}
         efforts={efforts}
       />}
+      {showAgents && <AgentPicker enabled={enabled} lead={leadAgent} report={engine.agentReport()}
+        onSave={ids => { try { applyAgents(ids); } catch (e) { setShowAgents(false); reportError(e); } }}
+        onClose={() => setShowAgents(false)} />}
       {showModelPicker && (
         <ModelPicker
+          enabled={enabled}
+          allows={(id, model) => engine.allowsModel(id, model)}
+          refresh={() => engine.refreshModels()}
           initialAgent={leadAgent}
           currentModels={models}
           currentEfforts={efforts}
-          onApply={handleApplyModelPicker}
+          onApply={params => { try { handleApplyModelPicker(params); } catch (e) { setShowModelPicker(false); reportError(e); } }}
           onClose={() => setShowModelPicker(false)}
         />
       )}
       <PromptInput
-        hidden={showModelPicker}
+        enabled={enabled}
+        hidden={showModelPicker || showAgents}
         leadAgent={leadAgent}
         mode={mode}
         isBusy={isBusy}

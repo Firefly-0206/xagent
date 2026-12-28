@@ -4,6 +4,7 @@ import { readPrompt } from "../src/ask-io.js";
 import { Readable } from "node:stream";
 
 const engine = vi.hoisted(() => ({
+  getEnabledAgents: () => ["claude", "codex", "agy"], withAgents: (_: unknown, fn: () => unknown) => fn(),
   checkAllHealth: vi.fn(), resetAllSessions: vi.fn(), runCouncil: vi.fn(),
   runCrossReview: vi.fn(), runSingleTurn: vi.fn(), setMode: vi.fn(),
   setAgentModel: vi.fn(), setAgentEffort: vi.fn(), getLeadAgent: () => "claude",
@@ -160,4 +161,12 @@ it.each(["SIGINT", "SIGHUP", "SIGTERM"] as const)("reports cancellation on %s ev
     return { ok: signal.aborted };
   });
   expect(await run("ask", "task")).toBe(130);
+});
+
+it("scopes collaboration switches without changing literal prompts", () => {
+  expect(parseCli(["team", "--agents", "codex,agy", "build"]).selection).toEqual({ agents: "codex,agy" });
+  expect(parseCli(["review", "--preset=daily"]).selection).toEqual({ preset: "daily" });
+  expect(parseCli(["council", "--", "--agents", "x"]).args).toEqual(["--agents", "x"]);
+  expect(() => parseCli(["team", "--agents", "codex,codex", "build"])).toThrow();
+  expect(() => parseCli(["review", "--preset=daily", "--agents=agy"])).toThrow();
 });

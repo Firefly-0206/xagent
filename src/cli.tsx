@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { AGENTS, editRoster, selectAgents } from "./agents.js";
+import { MODEL_CATALOG } from "./models.js";
 import { TeamStore } from "./orchestrator/team-state.js";
 import { routeAuto, describeRoute } from "./orchestrator/auto.js";
 import { stopChildren } from "./providers/subprocess.js";
@@ -7,7 +9,7 @@ import React from "react";
 import { version, checkUpdate } from "./version.js";
 import { render } from "ink";
 import chalk from "chalk";
-import { ConfigError, loadConfig } from "./config.js";
+import { ConfigError, loadConfig, saveUserPreferences } from "./config.js";
 import { registerMcpInAntigravityGlobalConfig } from "./mcp/subagent-config.js";
 import { startStdioSubagentServer } from "./mcp/subagent-server.js";
 import { parseCli, UsageError } from "./cli-args.js";
@@ -35,11 +37,14 @@ ${chalk.bold("用法:")}
   xagent team clean [--confirm ID]  预览或清理已完成任务及已合并分支
   --allow-once                     仅本次允许写入（ask/team/resume/retry/undo）
   xagent update --check            查询 GitHub 正式版，不自动安装
+  xagent agents [only|enable|disable|all] [助手...]  查看或调整参与助手
+  xagent models [list|refresh]     查看模型或刷新客户端列表
+  team / review / council 支持 --agents codex,agy 或 --preset daily
   xagent auto [--preview] [--allow-once] <任务>  自动选择工作流
   xagent ask [options] [prompt]    省略问题时读取管道输入
     --stdin 或 -                   在问题后附加标准输入（UTF-8，最多 1 MiB）
     --json                         输出单个 JSON 对象
-  xagent council "<prompt>"        三端并行会诊并输出首席架构师汇总共识
+  xagent council "<prompt>"        已启用助手并行会诊并输出首席架构师汇总共识
   xagent review [scope]            启动多模型异构交叉 Code Review
   xagent team "<task>"             执行 拆解 -> 协作编码 -> 异构验收 全流程
   xagent scheduler                 查看 /team 调度偏好与同类任务执行记录
@@ -53,7 +58,7 @@ ${chalk.bold("用法:")}
 
 ${chalk.bold("选项 (用于 ask):")}
   -a, --agent <claude|codex|agy>   指定执行 Agent (默认读取配置)
-  --model <model-id-or-alias>      指定具体模型 (如 opus-5.5, fable, gemini-4-carbon, gpt-6-astra)
+  --model <model-id-or-alias>      指定具体模型 (如 opus-5.5, fable, gemini-helium, gpt-6.3-astra)
   --effort <级别>                  low / medium / high / xhigh / max / default
   -m, --mode <readonly|write>      权限模式（未信任项目默认只读）
   --                               将后续参数视为正文
@@ -86,7 +91,7 @@ async function runHeadlessDoctor(engine: OrchestratorEngine): Promise<number> {
 
   console.log(
     readyCount > 0
-      ? chalk.green(`共检测到 ${readyCount}/3 个可用的 Agent。运行 xagent 启动交互终端，登录和额度请在各端确认。`)
+      ? chalk.green(`共检测到 ${readyCount}/${engine.getEnabledAgents().length} 个可用的 Agent。运行 xagent 启动交互终端，登录和额度请在各端确认。`)
       : chalk.yellow("暂未检测到就绪通道，请按上方指引安装并登录任一 CLI。")
   );
   return readyCount > 0 ? 0 : 1;
@@ -157,6 +162,7 @@ async function main(): Promise<void> {
   }
 
   if (sub === "mcp-install") {
+    if (!(loadConfig(cwd, access.trusted).enabledAgents ?? AGENTS).includes("agy")) throw Error("AGY 已禁用");
     if (!access.trusted) throw new Error("请先确认项目可信并运行 xagent trust allow。");
     if (loadConfig(cwd, true).defaultMode !== "write") throw new Error("安装子代理需要 WRITE 模式。");
     const res = registerMcpInAntigravityGlobalConfig(cwd);
@@ -180,8 +186,32 @@ async function main(): Promise<void> {
   if (!access.canWrite && (ask?.mode === "write" || ["team", "resume", "retry"].includes(sub))) {
     throw new Error("项目未授权写入，请使用 --allow-once，或确认可信后运行 xagent trust allow。");
   }
+  if (sub === "agents" && args.length && !(args.length === 1 && args[0] === "list")) {
+    const enabledAgents = editRoster(config.enabledAgents ?? AGENTS, args);
+    if (enabledAgents.some(id => config.projectAgents && !config.projectAgents.includes(id))) throw Error("当前项目未允许该助手。");
+    const defaultAgent = enabledAgents.includes(config.defaultAgent) ? config.defaultAgent : enabledAgents[0];
+    saveUserPreferences({ enabledAgents, defaultAgent });
+    Object.assign(config, loadConfig(cwd, access.trusted));
+  }
+  if (sub === "models" && (args.length > 1 || (args.length && !["list", "refresh"].includes(args[0])))) {
+    throw new UsageError("用法：xagent models [list|refresh]");
+  }
+  if (["team", "review", "council"].includes(sub)) selectAgents(config.enabledAgents ?? AGENTS, config, parsed.selection);
   const providers = createProviders(config);
   const engine = new OrchestratorEngine({ cwd, config, providers, access });
+  if (sub === "agents") {
+    console.log(terminalText(engine.agentReport()));
+    return;
+  }
+  if (sub === "models") {
+    if (args[0] === "refresh") console.log(terminalText(await engine.refreshModels()));
+    for (const id of engine.getEnabledAgents()) {
+      for (const m of MODEL_CATALOG[id].filter(m => engine.allowsModel(id, m.id))) {
+        console.log(terminalText([id, m.id, m.source ?? "预设", m.levels?.join("/")].filter(Boolean).join("  ")));
+      }
+    }
+    return;
+  }
   if (sub === "doctor" || (!sub && !process.stdin.isTTY)) {
     try {
       process.exitCode = await runHeadlessDoctor(engine);
@@ -233,15 +263,15 @@ async function main(): Promise<void> {
         if (ask.json) response = answerJson(result, controller.signal.aborted, notes);
         passed = result.ok;
       } else if (sub === "review" || sub === "council") {
-        const results = sub === "review"
-          ? await engine.runCrossReview(task, printer, controller.signal)
-          : await engine.runCouncil(task, printer, controller.signal);
+        const results = await engine.withAgents(parsed.selection, () => sub === "review"
+          ? engine.runCrossReview(task, printer, controller.signal)
+          : engine.runCouncil(task, printer, controller.signal));
         passed = results.length > 0 && results.every(r => r.ok && r.text.trim().length > 0);
         if (!passed && !controller.signal.aborted) {
           console.error(`${sub} 未完整执行，请检查可用的 Agent 和上方输出。`);
         }
       } else if (sub === "team") {
-        passed = await engine.runTeamWorkflow(task, printer, controller.signal);
+        passed = await engine.withAgents(parsed.selection, () => engine.runTeamWorkflow(task, printer, controller.signal));
       } else if (sub === "resume" || sub === "retry") {
         passed = await engine.resumeTeamWorkflow(sub, task, printer, controller.signal);
       } else {

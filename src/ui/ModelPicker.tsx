@@ -5,6 +5,9 @@ import { AGENT_META, type AgentId, type EffortLevel } from "../types.js";
 
 export interface ModelPickerProps {
   initialAgent: AgentId;
+  enabled?: AgentId[];
+  allows?: (id: AgentId, model: string) => boolean;
+  refresh?: () => Promise<string>;
   currentModels: Record<AgentId, string | undefined>;
   currentEfforts: Record<AgentId, EffortLevel | undefined>;
   onApply: (params: {
@@ -16,23 +19,24 @@ export interface ModelPickerProps {
   onClose: () => void;
 }
 
-const AGENT_TABS: AgentId[] = ["claude", "codex", "agy"];
+const DEFAULT_TABS: AgentId[] = ["claude", "codex", "agy"];
 
 export const ModelPicker: React.FC<ModelPickerProps> = ({
-  initialAgent,
+  initialAgent, enabled: AGENT_TABS = DEFAULT_TABS, allows, refresh,
   currentModels,
   currentEfforts,
   onApply,
   onClose,
 }) => {
+  const [message, setMessage] = useState("");
   const [tabIdx, setTabIdx] = useState<number>(() =>
     Math.max(0, AGENT_TABS.indexOf(initialAgent))
   );
   const activeTab = AGENT_TABS[tabIdx];
   const choices = (agent: AgentId) => {
-    const items = MODEL_CATALOG[agent];
+    const items = MODEL_CATALOG[agent].filter(p => !allows || allows(agent, p.id));
     const id = currentModels[agent];
-    if (!id || items.some(p => p.id.toLowerCase() === id.toLowerCase())) return items;
+    if (!id || (allows && !allows(agent, id)) || items.some(p => p.id.toLowerCase() === id.toLowerCase())) return items;
     return [...items, { agent, id, label: "自定义模型", description: "当前配置", aliases: [] }];
   };
   const presets = choices(activeTab);
@@ -57,8 +61,14 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
     Record<AgentId, EffortLevel | undefined>
   >(() => ({ ...currentEfforts }));
 
-  const cursor = cursorByAgent[activeTab] ?? 0;
-  const activeEffort = draftEfforts[activeTab];
+  const cursor = Math.min(cursorByAgent[activeTab] ?? 0, presets.length - 1);
+  const selected = presets[cursor];
+  const levels = selected.levels?.length ? selected.levels :
+    activeTab === "agy" && /carbon|claude/.test(selected.id) ? ["low", "medium", "high"] :
+    activeTab === "agy" && selected.id.startsWith("gemini") ? ["low", "medium", "high", "xhigh"] : undefined;
+  const efforts = EFFORT_LEVELS.filter(l => !levels || l.id === "default" || levels.includes(l.id));
+  const activeEffort = efforts.some(l => l.id === draftEfforts[activeTab]) ? draftEfforts[activeTab] : undefined;
+  const start = Math.max(0, Math.min(cursor - 4, presets.length - 9));
 
   useInput((input, key) => {
     if (key.escape || (key.ctrl && input === "c")) {
@@ -66,6 +76,11 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
       return;
     }
 
+    if (input.toLowerCase() === "r" && refresh && message !== "刷新中…") {
+      setMessage("刷新中…");
+      void refresh().then(setMessage, () => setMessage("刷新失败，已保留旧列表"));
+      return;
+    }
     if (key.leftArrow) {
       setTabIdx((prev) => (prev - 1 + AGENT_TABS.length) % AGENT_TABS.length);
       return;
@@ -77,7 +92,7 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
     }
 
     if (input === "1" || input === "2" || input === "3") {
-      setTabIdx(Number(input) - 1);
+      if (Number(input) <= AGENT_TABS.length) setTabIdx(Number(input) - 1);
       return;
     }
 
@@ -99,8 +114,8 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
 
     if (input.toLowerCase() === "e") {
       const curEffId = activeEffort ?? "default";
-      const idx = EFFORT_LEVELS.findIndex((x) => x.id === curEffId);
-      const nextItem = EFFORT_LEVELS[(idx + 1) % EFFORT_LEVELS.length];
+      const idx = efforts.findIndex((x) => x.id === curEffId);
+      const nextItem = efforts[(idx + 1) % efforts.length];
       setDraftEfforts((prev) => ({
         ...prev,
         [activeTab]: nextItem.id === "default" ? undefined : nextItem.id,
@@ -155,7 +170,8 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
       </Box>
 
       <Box flexDirection="column">
-        {presets.map((preset, idx) => {
+        {presets.slice(start, start + 9).map((preset, offset) => {
+          const idx = start + offset;
           const isHighlighted = idx === cursor;
           const curMod = currentModels[activeTab];
           const isActive =
@@ -184,10 +200,12 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
         })}
       </Box>
 
+      <Text dimColor>{cursor + 1}/{presets.length} · {selected.source ?? "预设 / 自定义"} · R 刷新</Text>
+      {message && <Text dimColor>{message}</Text>}
       <Box marginTop={1} justifyContent="space-between" flexWrap="wrap">
         <Box>
           <Text bold>当前推理强度 (按 E 切换): </Text>
-          {EFFORT_LEVELS.map((lvl) => {
+          {efforts.map((lvl) => {
             const selected = (activeEffort ?? "default") === lvl.id;
             return (
               <Text

@@ -1,3 +1,4 @@
+import { AgentPicker } from "../src/ui/AgentPicker.js";
 import { App } from "../src/ui/App.js";
 import { ProjectAccess } from "../src/project-access.js";
 import type { OrchestratorEngine } from "../src/orchestrator/engine.js";
@@ -61,6 +62,7 @@ it("App treats a Unix path as a prompt and rejects an empty council mention", as
   const blank = { claude: undefined, codex: undefined, agy: undefined };
   const available = { available: true };
   const engine = {
+    getEnabledAgents: () => ["claude", "codex", "agy"], getPausedAgents: () => ({}),
     getMode: () => "readonly", getLeadAgent: () => "claude", getUseWorktree: () => true,
     getEnableSubagents: () => false, getAllModels: () => blank, getAllEfforts: () => blank,
     checkAllHealth: async () => ({ claude: available, codex: available, agy: available }),
@@ -72,5 +74,15 @@ it("App treats a Unix path as a prompt and rejects an empty council mention", as
     await send("@all", "\r", "/home/a.log 帮我分析", "\r");
     expect(engine.runCouncil).not.toHaveBeenCalled();
     expect(engine.runSingleTurn.mock.calls[0]).toEqual(expect.arrayContaining(["/home/a.log 帮我分析"]));
+  } finally { app.unmount(); }
+});
+
+it("uses space and enter to save a two-agent roster", async () => {
+  const save = vi.fn();
+  const { app, send } = terminal(<AgentPicker enabled={["claude", "codex", "agy"]} lead="claude"
+    report={"claude · ok\ncodex · ok\nagy · ok"} onSave={save} onClose={vi.fn()} />);
+  try {
+    await send(" ", "\r");
+    expect(save).toHaveBeenCalledWith(["codex", "agy"]);
   } finally { app.unmount(); }
 });

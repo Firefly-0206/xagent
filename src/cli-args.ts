@@ -1,9 +1,10 @@
+import { splitSelection } from "./agents.js";
 import { parseEffortLevel, resolveModelInput } from "./models.js";
 import type { AgentId, EffortLevel, PermissionMode } from "./types.js";
 
 export class UsageError extends Error {}
 
-const commands = ["trust", "diff", "undo", "doctor", "auto", "ask", "review", "council", "team", "tasks", "resume", "retry",
+const commands = ["agents", "models", "trust", "diff", "undo", "doctor", "auto", "ask", "review", "council", "team", "tasks", "resume", "retry",
   "update", "scheduler", "memory", "migrate", "mcp-install", "mcp-server"];
 
 function parseAsk(args: string[], piped: boolean) {
@@ -75,12 +76,23 @@ export function parseCli(argv: string[], piped = false) {
   if (once) input.splice(input.indexOf("--allow-once"), 1);
   const preview = input[0] === "auto" && input.slice(1, input.includes("--") ? input.indexOf("--") : undefined).includes("--preview");
   if (preview) input.splice(input.indexOf("--preview"), 1);
+  let selection = {};
+  if (["team", "council", "review"].includes(input[0])) {
+    try {
+      const parsed = splitSelection(input.slice(1));
+      selection = parsed.selection;
+      if (Object.keys(selection).length) {
+        if (input[0] === "team" && parsed.rest[0] === "clean") throw Error("清理不支持助手选择。");
+        input.splice(1, input.length - 1, ...parsed.rest);
+      }
+    } catch (e) { throw new UsageError((e as Error).message); }
+  }
   const parsed = parseCommand(input, piped);
   if (once && parsed.sub === "undo" && parsed.args[0] !== "--confirm") {
     throw new UsageError("请先执行 xagent undo，查看确认 ID。");
   }
   if (once && parsed.ask?.mode === "readonly") throw new UsageError("只读模式不能与 --allow-once 同时使用。");
-  return { ...parsed, once, preview };
+  return { ...parsed, once, preview, selection };
 }
 
 function parseCommand(argv: string[], piped: boolean) {

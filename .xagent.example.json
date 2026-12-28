@@ -1,5 +1,9 @@
 {
   "defaultAgent": "claude",
+  "enabledAgents": ["claude", "codex", "agy"],
+  "teams": { "daily": ["codex", "agy"] },
+  "roles": { "reviewer": "auto" },
+  "disableAgyClaude": false,
   "defaultMode": "write",
   "useWorktreeForTeam": true,
   "maxContextHandoffChars": 6000,

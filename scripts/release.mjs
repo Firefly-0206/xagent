@@ -88,6 +88,17 @@ console.log(JSON.stringify({ type: "result", result }));
   const implicit = withInput("多行\n问题", "ask", "--json", "-a", "claude");
   assert.equal(implicit.status, 0, implicit.stderr || implicit.stdout);
   assert.ok(JSON.parse(implicit.stdout).text.trimEnd().endsWith("多行\n问题"));
+  // Persist in the disposable home, then verify across independent CLI processes.
+  const roster = local("agents", "only", "codex", "agy");
+  assert.equal(roster.status, 0, roster.stderr);
+  assert.match(local("agents", "list").stdout, /codex（主控）/);
+  const blocked = local("ask", "-a", "claude", "--json", "blocked");
+  assert.equal(blocked.status, 1);
+  assert.match(JSON.parse(blocked.stdout).error, /禁用/);
+  const catalog = local("models", "list").stdout;
+  assert.match(catalog, /gpt-6\.3-astra/);
+  assert.match(catalog, /gemini-helium/);
+  assert.doesNotMatch(catalog, /^claude\s/m);
   assert.match(local("trust").stdout, /未信任/);
   assert.equal(local("trust", "allow").status, 0);
   assert.match(local("trust").stdout, /已信任/);

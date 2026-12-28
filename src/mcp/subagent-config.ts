@@ -1,3 +1,4 @@
+import { turnEnvironment } from "../agents.js";
 import { writeOwner } from "../project-lock.js";
 import { savePrivate } from "../project-access.js";
 import { directCommand } from "../providers/subprocess.js";
@@ -57,6 +58,7 @@ export function buildClaudeMcpConfigJson(params: {
         command: launch.command,
         args: launch.args,
         env: {
+          ...turnEnvironment(),
           XAGENT_SUBAGENT_DEPTH: "0",
           XAGENT_PARENT_AGENT: "claude",
           XAGENT_PARENT_MODE: params.mode,
@@ -75,6 +77,8 @@ export function buildCodexMcpArgs(params: {
   return [
     "-c",
     "mcp_servers.xagent_subagents.tool_timeout_sec=600",
+    ...Object.entries(turnEnvironment()).flatMap(([key, value]) =>
+      ["-c", "mcp_servers.xagent_subagents.env." + key + "=" + JSON.stringify(value)]),
     ...(writeOwner.getStore() ? ["-c", 'mcp_servers.xagent_subagents.env_vars=["XAGENT_WRITE_OWNER"]'] : []),
     "-c",
     `mcp_servers.xagent_subagents.command=${JSON.stringify(launch.command)}`,

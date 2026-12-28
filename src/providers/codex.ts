@@ -1,3 +1,4 @@
+import { MODEL_CATALOG } from "../models.js";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -270,7 +271,8 @@ export function buildCodexExecArgs(params: {
     ...(params.outputSchemaPath ? ["--output-schema", params.outputSchemaPath] : []),
   ];
   const isResume = !params.freshSession && Boolean(params.threadId);
-  const mappedEffort = params.effort === "max" ? "xhigh" : params.effort;
+  const mappedEffort = params.effort === "max" &&
+    !MODEL_CATALOG.codex.find(m => m.id === params.model)?.levels?.includes("max") ? "xhigh" : params.effort;
   const mcpArgs =
     params.allowSubagents && params.cwd
       ? buildCodexMcpArgs({ cwd: params.cwd, mode: params.mode })

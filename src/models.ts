@@ -8,6 +8,8 @@ export interface ModelPreset {
   label: string;
   agent: AgentId;
   aliases: string[];
+  source?: "Codex" | "AGY";
+  levels?: EffortLevel[];
   description: string;
 }
 
@@ -97,18 +99,22 @@ const STATIC_MODEL_CATALOG: Record<AgentId, ModelPreset[]> = {
       description: "跟随 ~/.codex/config.toml 默认模型",
     },
     {
+      id: "gpt-6.3-astra", label: "GPT-6.3 Astra", agent: "codex",
+      aliases: ["6.3astra", "6.3-astra", "gpt-6.3"], description: "GPT-6.3 Astra",
+    },
+    {
       id: "gpt-6.2-sol",
       label: "GPT-6.2-Sol",
       agent: "codex",
       aliases: ["6.2-sol", "6.2sol", "sol", "gpt6.2-sol", "gpt-6.2"],
-      description: "Codex 最新主力高速编码与日常工程模型",
+      description: "Codex 主力高速编码与日常工程模型",
     },
     {
       id: "gpt-6.2-astra",
       label: "GPT-6.2-Astra",
       agent: "codex",
       aliases: ["6.2-astra", "6.2astra", "astra", "gpt6.2-astra"],
-      description: "OpenAI 最新旗舰重型推理与复杂架构模型",
+      description: "OpenAI 旗舰重型推理与复杂架构模型",
     },
     {
       id: "gpt-6.1-terra",
@@ -148,6 +154,11 @@ const STATIC_MODEL_CATALOG: Record<AgentId, ModelPreset[]> = {
       description: "跟随 Antigravity CLI 默认模型",
     },
     {
+      id: "gemini-helium", label: "Gemini Helium", agent: "agy",
+      aliases: ["helium", "geminihelium"], levels: ["low", "medium", "high", "xhigh"],
+      description: "Gemini Helium · 快速编码",
+    },
+    {
       id: "gemini-4-carbon",
       label: "Gemini 4 Carbon",
       agent: "agy",
@@ -160,7 +171,7 @@ const STATIC_MODEL_CATALOG: Record<AgentId, ModelPreset[]> = {
         "gemini-4-carbon-medium",
         "gemini-4-carbon-low",
       ],
-      description: "Gemini 4 最强旗舰推理模型（自动结合 Effort 映射 low/medium/high）",
+      description: "Gemini 4 旗舰推理模型（自动结合 Effort 映射 low/medium/high）",
     },
     {
       id: "gemini-4-neon",
@@ -221,13 +232,14 @@ const STATIC_MODEL_CATALOG: Record<AgentId, ModelPreset[]> = {
   ],
 };
 
-function loadDynamicCodexPresets(existing: ModelPreset[]): ModelPreset[] {
-  const cachePath = join(homedir(), ".codex", "models_cache.json");
+export function codexPresets(cachePath = join(process.env.CODEX_HOME || join(homedir(), ".codex"), "models_cache.json")): ModelPreset[] {
+  const existing = STATIC_MODEL_CATALOG.codex.map(p => ({ ...p }));
   if (!existsSync(cachePath)) return existing;
   try {
     const raw = JSON.parse(readFileSync(cachePath, "utf8")) as {
       models?: Array<{
         slug?: string;
+        supported_reasoning_levels?: {effort: string}[];
         display_name?: string;
         description?: string;
         visibility?: string;
@@ -237,15 +249,19 @@ function loadDynamicCodexPresets(existing: ModelPreset[]): ModelPreset[] {
     const knownIds = new Set(existing.map((p) => p.id.toLowerCase()));
     const extras: ModelPreset[] = [];
     for (const m of raw.models) {
-      if (!m.slug || m.visibility === "hide") continue;
+      if (!m.slug || !/^[\w.-]{1,100}$/.test(m.slug) || m.visibility === "hide") continue;
+      const levels = m.supported_reasoning_levels?.map(x => x.effort)
+        .filter((v): v is EffortLevel => v !== "default" && EFFORT_LEVELS.some(l => l.id === v));
+      const match = existing.find(p => p.id === m.slug);
+      if (match) { match.source = "Codex"; match.levels = levels; }
       if (knownIds.has(m.slug.toLowerCase())) continue;
       knownIds.add(m.slug.toLowerCase());
       extras.push({
-        id: m.slug,
-        label: m.display_name || m.slug,
+        id: m.slug, levels, source: "Codex",
+        label: m.display_name?.replace(/[\x00-\x1f\x7f-\x9f]/g, "").slice(0, 64) || m.slug,
         agent: "codex",
         aliases: [m.slug.replace(/^gpt-/i, ""), m.slug.replace(/[^a-z0-9]/gi, "").toLowerCase()],
-        description: (m.description || "本地 Codex 订阅可用模型").slice(0, 60),
+        description: (m.description || "本地 Codex 订阅可用模型").replace(/[\x00-\x1f\x7f-\x9f]/g, "").slice(0, 60),
       });
     }
     return [...existing, ...extras];
@@ -256,7 +272,7 @@ function loadDynamicCodexPresets(existing: ModelPreset[]): ModelPreset[] {
 
 export const MODEL_CATALOG: Record<AgentId, ModelPreset[]> = {
   claude: STATIC_MODEL_CATALOG.claude,
-  codex: loadDynamicCodexPresets(STATIC_MODEL_CATALOG.codex),
+  codex: codexPresets(),
   agy: STATIC_MODEL_CATALOG.agy,
 };
 
@@ -298,7 +314,7 @@ export function resolveAgyCliModelFlag(
     return { modelArg: `gemini-4-carbon-${tier}` };
   }
 
-  if (lower === "gemini-4-neon" || lower === "gemini-4-hydrogen") {
+  if (lower === "gemini-helium" || lower === "gemini-4-neon" || lower === "gemini-4-hydrogen") {
     // Neon & Hydrogen support low, medium, high, xhigh (map max -> xhigh)
     const tier =
       effort === "max"
@@ -317,6 +333,11 @@ export function resolveAgyCliModelFlag(
     return { modelArg: `${lower}-${tier}` };
   }
 
+  const levels = MODEL_CATALOG.agy.find(p => p.id === lower)?.levels;
+  if (levels?.length) {
+    const level = effort && levels.includes(effort) ? effort : levels.includes("high") ? "high" : levels[0];
+    return { modelArg: lower + "-" + level };
+  }
   return { modelArg: model, effortArg: effort };
 }
 
@@ -343,7 +364,7 @@ export function resolveModelInput(
   // If user passed an exact tiered agy ID like "gemini-4-carbon-high", keep it exact for agy!
   if (
     (!explicitAgent || explicitAgent === "agy") &&
-    /^(gemini-4-(carbon|neon|hydrogen)-(low|medium|high|xhigh)|claude-(opus|sonnet)-5-5-(low|medium|high))$/i.test(
+    /^((?:gemini-helium|gemini-4-(carbon|neon|hydrogen))-(low|medium|high|xhigh)|claude-(opus|sonnet)-5-5-(low|medium|high))$/i.test(
       norm
     )
   ) {
@@ -388,7 +409,7 @@ export function resolveModelInput(
       inferredAgent = "claude";
     } else if (/^(gpt|o\d|codex|astra|sol|luna|terra|\d+\.\d+)/i.test(norm)) {
       inferredAgent = "codex";
-    } else if (/^(gemini|carbon|neon|hydrogen|argon|orchestrator|gemma)/i.test(norm)) {
+    } else if (/^(gemini|helium|carbon|neon|hydrogen|argon|orchestrator|gemma)/i.test(norm)) {
       inferredAgent = "agy";
     }
   }

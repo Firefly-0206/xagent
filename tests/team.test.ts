@@ -431,3 +431,66 @@ it("prints unsuccessful verification details in headless mode", () => {
     expect(error).toHaveBeenCalledWith(expect.stringContaining("集成失败"));
   } finally { out.mockRestore(); error.mockRestore(); }
 });
+
+describe("agent selection", () => {
+  function setup() {
+    const cwd = mkdtempSync(join(tmpdir(), "xagent-roster-"));
+    tempDirs.push(cwd);
+    const claude = mockProvider("claude", () => "disabled");
+    const codex = mockProvider("codex", () => "analysis");
+    const agy = mockProvider("agy", () => "answer");
+    for (const p of [claude, codex, agy]) {
+      vi.spyOn(p, "checkHealth");
+      vi.spyOn(p, "runTurn");
+      vi.spyOn(p, "resetSession");
+    }
+    const engine = new OrchestratorEngine({ cwd, config: config({
+      enabledAgents: ["codex", "agy"], teams: { daily: ["agy"] }, disableAgyClaude: true,
+      useWorktreeForTeam: false, smartScheduling: false, roles: { planner: "agy", reviewer: "codex" },
+    }), providers: { claude, codex, agy } });
+    return { engine, claude, codex, agy };
+  }
+
+  it("scopes a council, restores the roster, and skips disabled providers even during cleanup", async () => {
+    const { engine, claude, codex, agy } = setup();
+    expect(engine.getLeadAgent()).toBe("codex");
+    await engine.withAgents({ preset: "daily" }, () => engine.runCouncil("review"));
+    expect(codex.checkHealth).not.toHaveBeenCalled();
+    expect(codex.runTurn).not.toHaveBeenCalled();
+    expect(agy.runTurn).toHaveBeenCalled();
+    expect(await engine.getAvailableAgents()).toEqual(["codex", "agy"]);
+    expect(() => engine.withAgents({ agents: "claude" }, () => null)).toThrow(/禁用/);
+    await expect(engine.runSingleTurn("claude", "hi")).rejects.toThrow(/禁用/);
+    await expect(engine.runSingleTurn("agy", "hi", undefined, undefined, { modelOverride: "claude-opus-5-5-high" })).rejects.toThrow(/禁用/);
+    await engine.runCrossReview("review");
+    await engine.resetAllSessions();
+    expect(claude.checkHealth).not.toHaveBeenCalled();
+    expect(claude.runTurn).not.toHaveBeenCalled();
+    expect(claude.resetSession).not.toHaveBeenCalled();
+  });
+
+  it("pauses account failures without replay and resumes explicitly", async () => {
+    const { engine, codex, agy } = setup();
+    vi.mocked(codex.runTurn).mockRejectedValueOnce(Error("account suspended"));
+    expect((await engine.runSingleTurn("codex", "hi", undefined, undefined, { readonly: true })).ok).toBe(false);
+    expect(engine.getLeadAgent()).toBe("agy");
+    expect(agy.runTurn).not.toHaveBeenCalled();
+    expect(await engine.getAvailableAgents()).toEqual(["agy"]);
+    engine.resumeAgent("codex");
+    expect(await engine.getAvailableAgents()).toEqual(["codex", "agy"]);
+  });
+
+  it("uses role preferences within the enabled team", async () => {
+    const { engine, claude, codex, agy } = setup();
+    vi.mocked(agy.runTurn).mockImplementation(async o => ({
+      agent: "agy", ok: true, thinking: "", durationMs: 1, toolCalls: [],
+      text: o.mode === "readonly" ? JSON.stringify({ subtasks: [{ id: "api", title: "API", assignee: "agy", prompt: "build" }] }) : "done",
+    }));
+    vi.mocked(codex.runTurn).mockResolvedValue({ agent: "codex", ok: true, thinking: "", toolCalls: [], durationMs: 1,
+      text: JSON.stringify({ summary: "ok", notes: "", issues: [] }) });
+    expect(await engine.runTeamWorkflow("build")).toBe(true);
+    expect(agy.runTurn).toHaveBeenCalledWith(expect.objectContaining({ mode: "write" }));
+    expect(codex.runTurn).toHaveBeenCalledWith(expect.objectContaining({ mode: "readonly" }));
+    expect(claude.runTurn).not.toHaveBeenCalled();
+  });
+});

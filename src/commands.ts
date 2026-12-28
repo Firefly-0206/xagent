@@ -5,6 +5,8 @@ export interface SlashCommandSpec {
 }
 
 export const SLASH_COMMANDS: SlashCommandSpec[] = [
+  { command: "/agents", usage: "/agents [only|enable|disable|all|resume] [助手...]", description: "管理启用的助手，恢复暂停的账号" },
+  { command: "/models", usage: "/models [list|refresh]", description: "查看或刷新模型目录" },
   { command: "/auto", usage: "/auto [--preview] <任务>", description: "本地选择问答、审查、会诊或团队开发，preview 仅预览" },
   { command: "/trust", usage: "/trust [once|allow|revoke]", description: "查看项目授权、临时写入一次、信任或撤销" },
   { command: "/permissions", usage: "/permissions", description: "查看读写、子代理和隔离设置" },
@@ -108,7 +110,7 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
   {
     command: "/clear",
     usage: "/clear",
-    description: "清空当前共享黑板并重置三端会话上下文",
+    description: "清空当前共享黑板并重置已启用助手的会话上下文",
   },
   {
     command: "/exit",
@@ -122,14 +124,16 @@ export const MENTION_SUGGESTIONS = [
   { token: "@claude:opus-5.5 ", description: "本轮指定 Claude Opus 5.5 执行" },
   { token: "@claude:fable ", description: "本轮指定 Claude Fable 5.2 执行" },
   { token: "@codex ", description: "本轮指定由官方 OpenAI Codex 执行" },
+  { token: "@codex:6.3astra ", description: "本轮指定 Codex GPT-6.3 Astra 执行" },
   { token: "@codex:astra ", description: "本轮指定 Codex GPT-6 Astra 执行" },
   { token: "@agy ", description: "本轮指定由官方 Google Antigravity 执行" },
+  { token: "@agy:helium ", description: "本轮指定 Gemini Helium 执行" },
   { token: "@agy:carbon ", description: "本轮指定 Antigravity Gemini 4 Carbon 执行" },
   { token: "@agy:neon ", description: "本轮指定 Antigravity Gemini 4 Neon 执行" },
   { token: "@all ", description: "本轮并发调用所有已就绪模型会诊并汇总共识" },
 ];
 
-export function matchSuggestions(input: string): Array<{ label: string; desc: string }> {
+export function matchSuggestions(input: string, enabled?: readonly string[]): Array<{ label: string; desc: string }> {
   if (input.startsWith("/") && !input.includes(" ")) {
     const q = input.toLowerCase();
     return SLASH_COMMANDS.filter((c) => c.command.startsWith(q)).map((c) => ({
@@ -139,7 +143,8 @@ export function matchSuggestions(input: string): Array<{ label: string; desc: st
   }
   if (input.startsWith("@") && !input.includes(" ")) {
     const q = input.toLowerCase();
-    return MENTION_SUGGESTIONS.filter((m) => m.token.trim().startsWith(q)).map((m) => ({
+    return MENTION_SUGGESTIONS.filter((m) => m.token.trim().startsWith(q) &&
+      (!enabled || m.token === "@all " || enabled.includes(m.token.slice(1).split(/[: ]/)[0]))).map((m) => ({
       label: m.token.trim(),
       desc: m.description,
     }));

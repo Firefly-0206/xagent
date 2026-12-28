@@ -36,6 +36,7 @@ const checkpoint = z.object({
   isolated: z.boolean(),
   workspaceBranch: z.string().optional(),
   detachedHead: commit.optional(),
+  selectedAgents: z.array(agent).min(1).max(3).optional(),
   planner: agent.optional(),
   plan: TeamPlanSchema.optional(),
   branches: z.array(z.object({

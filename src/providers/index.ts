@@ -1,3 +1,4 @@
+import { claudeModel } from "../agents.js";
 import type { XAgentConfig } from "../config.js";
 import type { AgentId, ProviderAdapter } from "../types.js";
 import { AntigravityAdapter } from "./antigravity.js";
@@ -21,13 +22,21 @@ export function createProviders(config: XAgentConfig): Record<AgentId, ProviderA
     agy: new AntigravityAdapter({
       agyBinaryPath: config.binaries.agy,
       pythonBinaryPath: config.binaries.python,
-      model: config.models.agy,
+      model: config.disableAgyClaude && (!config.models.agy || claudeModel(config.models.agy)) ? "gemini-helium" : config.models.agy,
       effort: config.efforts.agy,
       persistOneOffSessions: config.persistOneOffSessions,
-      autoSwitchModelOnQuota: config.autoSwitchModelOnQuota,
+      autoSwitchModelOnQuota: !config.disableAgyClaude && config.autoSwitchModelOnQuota,
     }),
   };
   for (const provider of Object.values(providers)) guardTurns(provider, config.idleTimeoutMs);
+  if (config.disableAgyClaude) {
+    const run = providers.agy.runTurn.bind(providers.agy);
+    providers.agy.runTurn = opts => {
+      const model = opts.modelOverride || providers.agy.getModel() || "gemini-helium";
+      if (claudeModel(model)) throw Error("AGY 内置 Claude 已禁用。");
+      return run({ ...opts, modelOverride: model });
+    };
+  }
   return providers;
 }
 
