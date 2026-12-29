@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { ProjectMemory } from "../dist/orchestrator/project-memory.js";
 import { SharedBlackboard } from "../dist/orchestrator/blackboard.js";
 import { OrchestratorEngine } from "../dist/orchestrator/engine.js";
 import { runJsonlSubprocess } from "../dist/providers/subprocess.js";
@@ -32,6 +33,21 @@ process.env.XAGENT_TASKS_DIR = join(root, ".xagent", "tasks");
 process.env.XAGENT_MEMORY_DIR = join(root, ".xagent", "memory");
 delete process.env.XAGENT_TEAM_CHECKS;
 try {
+  // Compare the same 20 prompts with full vs incremental context. No inference or token estimation.
+  const memory = new ProjectMemory(root);
+  assert.ok(memory.command("add preference 在修改任务时保留用户已经完成的工作，并为每个新行为增加测试。").ok);
+  let full = 0, sent = 0;
+  for (let i = 0; i < 20; i++) {
+    const session = "mock-" + Math.floor(i / 5);
+    const prompt = "请解释当前模块中第 " + i + " 个函数的目标、输入参数以及调用方应当处理的异常。";
+    const turn = memory.prepare({ prompt, mode:"readonly", cwd:root }, "codex",session);
+    full += prompt.length + turn.options.newSessionContext.length;
+    sent += prompt.length + (turn.options.systemContext?.length ?? 0);
+    turn.commit(session);
+  }
+  assert.ok(sent < full);
+  console.log("20 prompts, 4 sessions, prompt + memory chars:", full, "->", sent);
+
   const child = `
     const key = process.argv[1];
     for (let i = 0; i < 1000; i++) console.log(JSON.stringify({ key, i, text: "多端并发" }));

@@ -1,5 +1,5 @@
 import React from "react";
-import { Box, Text } from "ink";
+import { Box, Text, useStdout } from "ink";
 import { formatModelBadge } from "../models.js";
 import {
   AGENT_META,
@@ -36,6 +36,10 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   models,
   efforts,
 }) => {
+  const { stdout } = useStdout();
+  if (stdout.columns && stdout.columns < 76) {
+    return <Text wrap="truncate-end">XAgent · {mode.toUpperCase()} · {leadAgent} · {gitBranch ?? cwd}</Text>;
+  }
   const leadMeta = AGENT_META[leadAgent];
   const leadModelBadge = formatModelBadge(leadAgent, models[leadAgent], efforts[leadAgent]);
 

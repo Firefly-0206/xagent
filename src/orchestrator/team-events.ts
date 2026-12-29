@@ -36,6 +36,6 @@ export async function observeTeamTurn(
       }
     },
   });
-  emit({ type: "usage", id, usage: result.usage });
+  if (!result.notDispatched) emit({ type: "usage", id, usage: result.usage });
   return result;
 }

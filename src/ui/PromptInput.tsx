@@ -10,6 +10,7 @@ export interface PromptInputProps {
   isBusy: boolean;
   teamActive?: boolean;
   hidden?: boolean;
+  seed?: { text: string };
   onSubmit: (value: string) => void;
   onToggleMode: () => void;
   onCancelBusy: () => void;
@@ -22,7 +23,7 @@ export const PromptInput: React.FC<PromptInputProps> = ({
   mode,
   isBusy,
   teamActive,
-  hidden,
+  hidden, seed,
   onSubmit,
   onToggleMode,
   onCancelBusy,
@@ -32,6 +33,13 @@ export const PromptInput: React.FC<PromptInputProps> = ({
   const [cursor, setCursor] = useState(0);
   const [history, setHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
+
+  useEffect(() => {
+    if (!seed) return;
+    setChars([...seed.text]);
+    setCursor([...seed.text].length);
+    setHistoryIdx(-1);
+  }, [seed]);
 
   const rawKey = useRef("");
   const draft = useRef({ chars: [] as string[], cursor: 0 });

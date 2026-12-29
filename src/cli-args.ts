@@ -1,10 +1,11 @@
+import { budgetSchema } from "./orchestrator/budget.js";
 import { splitSelection } from "./agents.js";
 import { parseEffortLevel, resolveModelInput } from "./models.js";
 import type { AgentId, EffortLevel, PermissionMode } from "./types.js";
 
 export class UsageError extends Error {}
 
-const commands = ["agents", "models", "trust", "diff", "undo", "doctor", "auto", "ask", "review", "council", "team", "tasks", "resume", "retry",
+const commands = ["budget", "usage", "agents", "models", "trust", "diff", "undo", "doctor", "auto", "ask", "review", "council", "team", "tasks", "resume", "retry",
   "update", "scheduler", "memory", "migrate", "mcp-install", "mcp-server"];
 
 function parseAsk(args: string[], piped: boolean) {
@@ -74,8 +75,23 @@ export function parseCli(argv: string[], piped = false) {
     argv.slice(0, end < 0 ? argv.length : end).includes("--allow-once");
   const input = [...argv];
   if (once) input.splice(input.indexOf("--allow-once"), 1);
-  const preview = input[0] === "auto" && input.slice(1, input.includes("--") ? input.indexOf("--") : undefined).includes("--preview");
+  const preview = ["auto","team"].includes(input[0]) && input.slice(1, input.includes("--") ? input.indexOf("--") : undefined).includes("--preview");
   if (preview) input.splice(input.indexOf("--preview"), 1);
+  if (preview && once) throw new UsageError("预览不接受 --allow-once。");
+  const overrides: Record<string,string | number> = {};
+  if (["ask","auto","team","council","review","resume","retry"].includes(input[0])) {
+    const flags = new Map([["--budget","strategy"],["--max-calls","calls"],["--max-tokens","tokens"],["--parallel","parallel"],["--fixes","fixes"]]);
+    for (let i = 1; i < input.length && input[i] !== "--"; i++) {
+      const key = flags.get(input[i]);
+      if (!key) continue;
+      const value = input[i+1];
+      if (!value || key in overrides || (key !== "strategy" && !/^\d+$/.test(value))) throw new UsageError("预算参数错误：" + input[i]);
+      overrides[key] = key === "strategy" ? value : Number(value);
+      input.splice(i--,2);
+    }
+  }
+  const budget = budgetSchema.safeParse(overrides);
+  if (!budget.success) throw new UsageError("预算策略或数值超出范围。");
   let selection = {};
   if (["team", "council", "review"].includes(input[0])) {
     try {
@@ -92,7 +108,9 @@ export function parseCli(argv: string[], piped = false) {
     throw new UsageError("请先执行 xagent undo，查看确认 ID。");
   }
   if (once && parsed.ask?.mode === "readonly") throw new UsageError("只读模式不能与 --allow-once 同时使用。");
-  return { ...parsed, once, preview, selection };
+  if (parsed.sub === "team-clean" && (preview || Object.keys(overrides).length)) throw new UsageError("清理不支持预览任务或预算选项。");
+  if ((parsed.sub === "usage" && parsed.args.length > 1) || (parsed.sub === "budget" && parsed.args.length)) throw new UsageError("用法：xagent usage [today|week|month|project] 或 xagent budget");
+  return { ...parsed, once, preview, selection, budget: budget.data };
 }
 
 function parseCommand(argv: string[], piped: boolean) {

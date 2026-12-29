@@ -2,7 +2,7 @@ import { AgentPicker } from "./AgentPicker.js";
 import { AGENTS, editRoster, splitSelection, type Selection } from "../agents.js";
 import { routeAuto, describeRoute } from "../orchestrator/auto.js";
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Box, useApp } from "ink";
+import { Box, Text, useInput, useApp } from "ink";
 import { SLASH_COMMANDS } from "../commands.js";
 import type { ProjectAccess } from "../project-access.js";
 import { WorkspaceHistory } from "../orchestrator/workspace-history.js";
@@ -112,15 +112,29 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
   const abortRef = useRef<AbortController | null>(null);
   const idCounter = useRef(1);
 
+  const [pending, setPending] = useState<string>();
+  const [seed, setSeed] = useState<{ text: string }>();
+  const expanded = useRef<string>();
+  const [meter, setMeter] = useState("");
+  useEffect(() => {
+    if (!isBusy) return;
+    const update = () => setMeter(engine.budget?.label() ?? "");
+    update();
+    const timer = setInterval(update, 500);
+    return () => clearInterval(timer);
+  }, [engine,isBusy]);
   const appendTimeline = useCallback((item: Omit<TimelineItem, "id" | "timestamp">) => {
+    if (item.role === "assistant" && !item.isError && item.content.length > 3000) {
+      expanded.current = item.content;
+      item = { ...item, content: item.content.slice(0,1400) + "\n… 中间内容已折叠，/expand 展开最近一条 …\n" + item.content.slice(-1000) };
+    }
     const id = "msg-" + ++idCounter.current;
     const timestamp = Date.now();
     setTimeline((prev) => [
       ...prev,
       {
         ...item,
-        id: `msg-${idCounter.current}-${Date.now()}`,
-        timestamp: Date.now(),
+        id, timestamp,
       },
     ]);
   }, []);
@@ -322,6 +336,15 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
 
   const runSlashCommand = useCallback(
     async (raw: string) => {
+      let previewTeam = false;
+      if (/^\/team\s/i.test(raw.trim())) {
+        let literal = false;
+        raw = raw.replace(/\S+/g, token => {
+          if (token === "--") literal = true;
+          if (!literal && token === "--preview") { previewTeam = true; return ""; }
+          return token;
+        });
+      }
       const [cmdName, ...restTokens] = raw.trim().split(/\s+/);
       let argText = restTokens.join(" ").trim();
       let cmd = cmdName.toLowerCase();
@@ -330,6 +353,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         const group = splitSelection(restTokens);
         selection = group.selection;
         const clean = cmd === "/team" && group.rest[0] === "clean" && (group.rest.length === 1 || group.rest[1].startsWith("-"));
+        if (clean && previewTeam) throw Error("清理不支持任务预览。");
         if (clean && (selection.agents || selection.preset)) throw Error("清理不支持助手选择。");
         const stop = group.rest.indexOf("--");
         if (!clean && group.rest.slice(0, stop < 0 ? undefined : stop).some(t => t.startsWith("--")))
@@ -337,6 +361,25 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         const offset = 1 + restTokens.length - group.rest.length + Number(group.rest[0] === "--");
         const start = [...raw.matchAll(/\S+/g)][offset]?.index;
         argText = start === undefined ? "" : raw.slice(start).trimEnd();
+      }
+      if (previewTeam) {
+        const content = engine.withAgents(selection, () => engine.previewTeam(argText));
+        appendTimeline({ role: "system", content });
+        setPending(raw.trim());
+        return;
+      }
+      if (cmd === "/expand") {
+        appendTimeline({ role: "system", content: expanded.current ?? "暂无折叠回复。" });
+        return;
+      }
+      if (cmd === "/budget" || (cmd === "/usage" && argText)) {
+        appendTimeline({ role: "system", content: cmd === "/budget" ? engine.budget.command(argText) : engine.history(argText) });
+        return;
+      }
+      if ((cmd === "/model" || cmd === "/effort") && argText === "auto") {
+        engine.setAuto(cmd === "/model" ? "model" : "effort", leadAgent);
+        appendTimeline({ role: "system", content: leadAgent + " 已启用 " + cmd + " auto（本次会话）。" });
+        return;
       }
       if (cmd === "/agents") {
         if (!argText) { setShowAgents(true); return; }
@@ -373,7 +416,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
           abortRef.current = controller;
           setIsBusy(true);
           try {
-            await engine.runSingleTurn(engine.getLeadAgent(), argText, {
+            await engine.runSingleTurn(await engine.autoAgent(argText, controller.signal), argText, {
               onStreamEvent: handleStreamEvent, onSystemNote: handleSystemNote, onAgentResult: handleAgentResult,
             }, controller.signal, { readonly: route.mode === "readonly" });
           } finally {
@@ -885,9 +928,10 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
           }
         } finally {
           if (snapshot.id) {
-            const status = passed ? "已完成" : controller.signal.aborted ? "已暂停" : "未通过";
-            lastTeamSummary.current = teamSummary(snapshot, status);
-            appendTimeline({ role: "system", workflowTag: "team", content: lastTeamSummary.current, isError: !passed && !controller.signal.aborted });
+            const status = passed ? "已完成" : controller.signal.aborted || engine.budget?.lastBlocked ? "已暂停" : "未通过";
+            lastTeamSummary.current = teamSummary(snapshot, status) +
+              (!passed ? "\n恢复任务 /resume " + snapshot.id : "");
+            appendTimeline({ role: "system", workflowTag: "team", content: lastTeamSummary.current, isError: status === "未通过" });
           }
           setTeam(undefined);
           setMode(engine.getMode());
@@ -1029,6 +1073,16 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
     [appendTimeline, engine, saveUserPreferences]
   );
 
+  useInput((input,key) => {
+    if (!pending) return;
+    if (key.escape || (key.ctrl && input === "c")) setPending(undefined);
+    else if (input.toLowerCase() === "e") { setSeed({ text: pending }); setPending(undefined); }
+    else if (key.return) {
+      setPending(undefined);
+      void runSlashCommand(pending).catch(reportError).finally(() => setStopping(false));
+    }
+  }, { isActive: !!pending });
+
   return (
     <Box flexDirection="column" paddingX={1}>
       <TimelineView items={timeline} liveStatuses={liveStatuses} />
@@ -1060,9 +1114,12 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
           onClose={() => setShowModelPicker(false)}
         />
       )}
+      {isBusy && meter && <Text dimColor>{meter}</Text>}
+      {pending && <Text color="cyan">Enter 执行 · E 编辑 · Esc 取消</Text>}
       <PromptInput
+        seed={seed}
         enabled={enabled}
-        hidden={showModelPicker || showAgents}
+        hidden={showModelPicker || showAgents || !!pending}
         leadAgent={leadAgent}
         mode={mode}
         isBusy={isBusy}

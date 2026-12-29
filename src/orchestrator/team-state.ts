@@ -179,7 +179,7 @@ export class TeamStore {
     return state;
   }
 
-  async run(state: TeamState, fn: () => Promise<boolean>, signal?: AbortSignal): Promise<boolean> {
+  async run(state: TeamState, fn: () => Promise<boolean>, signal?: AbortSignal, pauseReason?: () => string | undefined): Promise<boolean> {
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const release = acquireTaskLock(this.dir, state.id);
     try {
@@ -198,9 +198,10 @@ export class TeamStore {
         state.reason = String(error).slice(0, 300);
         throw error;
       } finally {
-        state.status = ok ? "done" : signal?.aborted ? "paused" : "failed";
+        const paused = signal?.aborted ? "已取消" : pauseReason?.();
+        state.status = ok ? "done" : paused ? "paused" : "failed";
         if (ok) state.reason = undefined;
-        else if (signal?.aborted) state.reason = "已取消";
+        else if (paused) state.reason = paused;
         this.save(state);
       }
     } finally {

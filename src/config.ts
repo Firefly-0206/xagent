@@ -1,3 +1,4 @@
+import { budgetSchema } from "./orchestrator/budget.js";
 import { savePrivate } from "./project-access.js";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -29,6 +30,11 @@ const configSchema = z.object({
   persistOneOffSessions: z.boolean(),
   autoSwitchModelOnQuota: z.boolean(),
   teamFixRounds: z.number().int().min(0).max(3),
+  budget: budgetSchema.optional(),
+  autoEffort: z.boolean().optional(),
+  autoModel: z.boolean().optional(),
+  contextLimits: z.partialRecord(agent, z.number().int().min(256).max(100000)).optional(),
+  usageHistory: z.boolean().optional(),
   smartScheduling: z.boolean().optional(),
   idleTimeoutMs: z.number().int().min(0).max(2147483647).optional(),
   teamPreferences: z.partialRecord(kinds, agent).optional(),
@@ -106,6 +112,9 @@ export function loadConfig(cwd: string, trusted = true, proposed?: AgentId[]): X
       enabledAgents: merged.enabledAgents && raw.enabledAgents
         ? merged.enabledAgents.filter(id => raw.enabledAgents!.includes(id)) : raw.enabledAgents ?? merged.enabledAgents,
       disableAgyClaude: merged.disableAgyClaude || raw.disableAgyClaude,
+      usageHistory: merged.usageHistory === false ? false : raw.usageHistory ?? merged.usageHistory,
+      budget: { ...merged.budget, ...raw.budget },
+      contextLimits: { ...merged.contextLimits, ...raw.contextLimits },
       roles: { ...merged.roles, ...raw.roles },
       teams: { ...merged.teams, ...raw.teams },
       teamPreferences: { ...merged.teamPreferences, ...raw.teamPreferences },

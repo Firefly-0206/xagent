@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { saveUsage } from "../orchestrator/usage-history.js";
 import { AGENTS, accountFailure, claudeModel } from "../agents.js";
 import { acquireProjectLock } from "../project-lock.js";
 import { realpathSync } from "node:fs";
@@ -28,6 +29,7 @@ export interface SubagentServerContext {
   depth: number;
   enabledAgents?: AgentId[];
   disableAgyClaude?: boolean;
+  usageHistory?: boolean;
   providers: Record<AgentId, ProviderAdapter>;
 }
 
@@ -74,6 +76,9 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
   const guarded = async (id: AgentId, opts: Parameters<ProviderAdapter["runTurn"]>[0]) => {
     check(id, opts.modelOverride);
     const result = await ctx.providers[id].runTurn(opts);
+    if (ctx.usageHistory !== false) {
+      try { saveUsage(ctx.cwd, result); } catch { /* A logging error must never cause a write retry. */ }
+    }
     if (!result.ok && accountFailure(result.error)) paused.add(id);
     return result;
   };
@@ -373,7 +378,7 @@ export async function startStdioSubagentServer(): Promise<void> {
     cwd,
     parentMode,
     depth,
-    providers, enabledAgents: config.enabledAgents, disableAgyClaude: config.disableAgyClaude,
+    providers, usageHistory: config.usageHistory, enabledAgents: config.enabledAgents, disableAgyClaude: config.disableAgyClaude,
   });
 
   const transport = new StdioServerTransport();

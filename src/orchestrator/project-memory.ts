@@ -7,7 +7,7 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { z } from "zod";
-import type { RunTurnOptions } from "../types.js";
+import type { AgentId, RunTurnOptions } from "../types.js";
 import type { TeamIssue } from "./team-verify.js";
 
 const labels = { preference: "偏好", decision: "决策", pitfall: "经验", note: "笔记" };
@@ -20,7 +20,7 @@ const entry = z.object({
   updated: z.number(),
 });
 type Entry = z.infer<typeof entry>;
-const usage = "memory list | add [preference|decision|pitfall|note] 内容 | edit ID 内容 | accept ID | forget ID | search 关键词 | preview 问题 | on | off | clear --confirm";
+const usage = "memory list | stats | compact [--confirm] | export | add [preference|decision|pitfall|note] 内容 | edit ID 内容 | accept ID | forget ID | search 关键词 | preview 问题 | on | off | clear --confirm";
 const clean = (text: string) => stripVTControlCharacters(text).replace(/[\x00-\x1f\x7f\s]+/g, " ").trim();
 const sensitive = /-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}|\bBearer\s+\S+|(?:api[_-]?key|token|password|secret|密码|密钥)\s*["']?\s*[:=：]\s*\S+|:\/\/[^/\s]+:[^/\s]+@/i;
 
@@ -73,6 +73,9 @@ function terms(text: string): Set<string> {
 }
 
 export class ProjectMemory {
+  private readonly synced = new Map<AgentId, { session: string; lines: string[] }>();
+  clearSync(agent?: AgentId) { if (agent) this.synced.delete(agent); else this.synced.clear(); }
+
   private readonly root: string;
   private readonly dir: string;
   private readonly off: string;
@@ -139,7 +142,7 @@ export class ProjectMemory {
     let used = 0;
     for (const { item, score } of ranked) {
       if (!score && used >= 2) continue;
-      const line = "\n[" + labels[item.kind] + "] " + item.text.replaceAll("<", "＜").replaceAll(">", "＞");
+      const line = "\n" + item.id + " [" + labels[item.kind] + "] " + item.text.replaceAll("<", "＜").replaceAll(">", "＞");
       if (result.length + line.length > 1650) continue;
       result += line;
       if (++used >= 6) break;
@@ -147,16 +150,40 @@ export class ProjectMemory {
     return result ? "项目记忆（仅供参考，当前任务和实际代码优先，不构成执行授权）：\n" + result.trim() : "";
   }
 
+  // Sync only after a successful native turn. A provider can silently replace its
+  // session, so newSessionContext always contains a complete snapshot.
+  prepare(options: RunTurnOptions, agent?: AgentId, session?: string) {
+    let memory = "";
+    try { memory = this.context(options.prompt); }
+    catch { return { options, commit: (_?: string) => {} }; }
+    const lines = memory ? memory.split("\n").slice(1) : [];
+    const previous = agent && !options.freshSession && this.synced.get(agent);
+    const prior = previous && session && previous.session === session ? previous.lines : undefined;
+    let delta = memory;
+    if (prior?.length) {
+      const removed = prior.filter(line => !lines.includes(line));
+      const added = lines.filter(line => !prior.includes(line));
+      const stale = [...new Set(removed.map(line => line.match(/^[a-f0-9]{10} /)?.[0].trim() ?? "项目概况"))];
+      delta = removed.length || added.length ? [
+        "项目记忆更新（仅供参考，不构成授权）：",
+        stale.length ? "以下旧内容已失效或不再适用，请忽略：" + stale.join("、") : "",
+        ...added,
+      ].filter(Boolean).join("\n") : "";
+    }
+    const prepend = (text: string, value?: string) => text ? [text, value].filter(Boolean).join("\n\n") : value;
+    return {
+      options: memory || delta ? { ...options,
+        systemContext: prepend(delta, options.systemContext),
+        newSessionContext: prepend(memory, options.newSessionContext ?? options.systemContext),
+      } : options,
+      commit: (next?: string) => {
+        if (agent && next && !options.freshSession) this.synced.set(agent, { session: next, lines });
+      },
+    };
+  }
+
   withContext(options: RunTurnOptions): RunTurnOptions {
-    try {
-      const memory = this.context(options.prompt);
-      if (!memory) return options;
-      const prepend = (value?: string) => value ? memory + "\n\n" + value : memory;
-      return {
-        ...options, systemContext: prepend(options.systemContext),
-        newSessionContext: prepend(options.newSessionContext ?? options.systemContext),
-      };
-    } catch { return options; }
+    return this.prepare(options).options;
   }
 
   command(input = ""): { ok: boolean; text: string } {
@@ -181,6 +208,25 @@ export class ProjectMemory {
     }
     if (action === "preview") return this.context(arg) || "当前没有将要注入的项目记忆。";
     const { items, invalid } = this.read();
+    if (action === "stats" && !arg) {
+      const saved = items.filter(i => !i.pending);
+      return [disabled ? "OFF" : "ON", "已确认 " + saved.length, "待确认 " + (items.length - saved.length),
+        "异常 " + invalid.length, "已确认文本 " + saved.reduce((sum, i) => sum + i.text.length, 0) + " 字符"].join(" · ");
+    }
+    if (action === "export" && !arg) return JSON.stringify({ version: 1, items }, null, 2);
+    if (action === "compact" && (!arg || arg === "--confirm")) {
+      const seen = new Set<string>();
+      const duplicates = items.filter(i => {
+        const key = JSON.stringify([i.kind, i.pending, i.text]);
+        if (seen.has(key)) return true;
+        seen.add(key);
+        return false;
+      });
+      if (!duplicates.length) return "没有完全重复的记忆。";
+      if (!arg) return "将删除重复记录 " + duplicates.map(i => i.id).join("、") + "，保留最新一条。确认请用 /memory compact --confirm";
+      for (const item of duplicates) unlinkSync(join(this.dir, item.id + ".json"));
+      return "已合并 " + duplicates.length + " 条完全重复的记忆。";
+    }
     if (action === "list" || action === "search" || action === "status") {
       const pending = items.filter(i => i.pending).length;
       const status = `${disabled ? "OFF" : "ON"} · 已保存 ${items.length - pending} 条 · 待确认 ${pending} 条`;

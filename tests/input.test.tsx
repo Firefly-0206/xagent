@@ -66,11 +66,21 @@ it("App treats a Unix path as a prompt and rejects an empty council mention", as
     getMode: () => "readonly", getLeadAgent: () => "claude", getUseWorktree: () => true,
     getEnableSubagents: () => false, getAllModels: () => blank, getAllEfforts: () => blank,
     checkAllHealth: async () => ({ claude: available, codex: available, agy: available }),
+    withAgents: (_:unknown, fn:()=>string) => fn(), previewTeam:vi.fn(() => "preview"),
+    runTeamWorkflow: vi.fn(),
     runSingleTurn: vi.fn(async () => ({})), runCouncil: vi.fn(async () => []),
   };
   const cwd = process.cwd();
   const { app, send } = terminal(<App cwd={cwd} engine={engine as unknown as OrchestratorEngine} access={new ProjectAccess(cwd)} />);
   try {
+    await send("/team --preview test", "\r", "\x1b");
+    expect(engine.previewTeam).toHaveBeenCalledWith("test");
+    expect(engine.runTeamWorkflow).not.toHaveBeenCalled();
+    await send("/team --preview update", "\r", "e", " tests", "\r");
+    expect(engine.runTeamWorkflow).toHaveBeenCalledTimes(1);
+    expect(engine.runTeamWorkflow.mock.calls[0][0]).toBe("update tests");
+    await send("/team --preview next", "\r", "\r");
+    expect(engine.runTeamWorkflow).toHaveBeenCalledTimes(2);
     await send("@all", "\r", "/home/a.log 帮我分析", "\r");
     expect(engine.runCouncil).not.toHaveBeenCalled();
     expect(engine.runSingleTurn.mock.calls[0]).toEqual(expect.arrayContaining(["/home/a.log 帮我分析"]));

@@ -29,12 +29,12 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
   },
   {
     command: "/model",
-    usage: "/model [模型名或 <agent> <模型名>]",
+    usage: "/model [auto|模型名或 <agent> <模型名>]",
     description: "打开可视化模型选择器，或直接切换如 Opus 5.5 / Gemini 4 Carbon / GPT-6 Astra",
   },
   {
     command: "/effort",
-    usage: "/effort [low|medium|high|xhigh|max|default]",
+    usage: "/effort [auto|low|medium|high|xhigh|max|default]",
     description: "设置模型思考推理强度（也可写 /effort agy medium 单独指定某端）",
   },
   {
@@ -59,12 +59,12 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
   },
   {
     command: "/team",
-    usage: "/team <复杂开发任务> 或 /team clean [--confirm 清理码]",
+    usage: "/team [--preview] <复杂开发任务> 或 /team clean [--confirm 清理码]",
     description: "多 Agent 流水线：架构拆解 → Worktree/分步编码 → 异构模型交叉验收 → 按验收意见修复并复验",
   },
   {
     command: "/memory",
-    usage: "/memory [操作]",
+    usage: "/memory [stats|compact|export|search|其他操作]",
     description: "查看、添加、编辑或删除项目长期记忆，确认修复经验与预览上下文",
   },
   {
@@ -103,8 +103,12 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     description: "查看各端活跃 Session ID、共享上下文黑板统计与工作区状态",
   },
   {
+    command: "/budget", usage: "/budget [eco|balanced|quality|calls|tokens|parallel|fixes|reset]", description: "查看或调整每次任务的预算",
+  },
+  { command: "/expand", usage: "/expand", description: "展开最近一条折叠回复" },
+  {
     command: "/usage",
-    usage: "/usage",
+    usage: "/usage [today|week|month|project]",
     description: "查看本次启动以来各端的调用轮数与 token 用量，以及 agy 剩余额度",
   },
   {
@@ -136,7 +140,12 @@ export const MENTION_SUGGESTIONS = [
 export function matchSuggestions(input: string, enabled?: readonly string[]): Array<{ label: string; desc: string }> {
   if (input.startsWith("/") && !input.includes(" ")) {
     const q = input.toLowerCase();
-    return SLASH_COMMANDS.filter((c) => c.command.startsWith(q)).map((c) => ({
+    const exact = SLASH_COMMANDS.filter(c => c.command.startsWith(q));
+    return (exact.length ? exact : SLASH_COMMANDS.filter(c => {
+      let index = 0;
+      for (const ch of c.command) if (ch === q[index]) index++;
+      return index === q.length;
+    })).map((c) => ({
       label: c.usage,
       desc: c.description,
     }));

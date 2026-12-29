@@ -155,6 +155,7 @@ export interface PermissionDenial {
 }
 
 export interface RunTurnResult {
+  notDispatched?: boolean;
   agent: AgentId;
   modelUsed?: string;
   ok: boolean;

@@ -82,14 +82,14 @@ export class SharedBlackboard {
     }
   }
 
-  public buildDeltaHandoff(targetAgent: AgentId): string | undefined {
+  public buildDeltaHandoff(targetAgent: AgentId, limit = this.maxChars): string | undefined {
     const lastSeen = this.agentCursor[targetAgent] ?? 0;
     const unseen = this.entries.filter(
       (e) => e.seq > lastSeen && !(e.agent === targetAgent && e.inNativeSession)
     );
     return this.formatHandoff(
       unseen,
-      "以下是当前会话中其他协作 Agent 刚刚完成的对话摘要（供你衔接上下文，无需重复执行已完成操作）："
+      "以下是当前会话中其他协作 Agent 刚刚完成的对话摘要（供你衔接上下文，无需重复执行已完成操作）：", limit
     );
   }
 
@@ -97,29 +97,37 @@ export class SharedBlackboard {
    * Everything recorded so far, including the target's own turns: for when the target's
    * native session was lost or replaced and it remembers nothing of this conversation.
    */
-  public buildFullHandoff(): string | undefined {
+  public buildFullHandoff(limit = this.maxChars): string | undefined {
     return this.formatHandoff(
       this.entries,
-      "以下是本次多 Agent 会话此前的完整对话摘要（你的原生会话已重新开始，供你恢复上下文，无需重复执行已完成操作）："
+      "以下是本次多 Agent 会话此前的完整对话摘要（你的原生会话已重新开始，供你恢复上下文，无需重复执行已完成操作）：", limit
     );
   }
 
-  private formatHandoff(items: BlackboardEntry[], header: string): string | undefined {
+  private formatHandoff(items: BlackboardEntry[], header: string, limit: number): string | undefined {
     if (items.length === 0) {
       return undefined;
     }
 
     const lines: string[] = [header];
 
+    const unique = new Map<string, BlackboardEntry>();
     for (const item of items) {
+      const key = JSON.stringify([item.agent, item.userPrompt, item.responseSummary]);
+      unique.delete(key);
+      unique.set(key, item);
+    }
+    for (const item of unique.values()) {
       const label = AGENT_META[item.agent].name;
       lines.push(`\n[Turn #${item.seq}] 用户: ${item.userPrompt}`);
       lines.push(`[${label}]: ${item.responseSummary}`);
     }
 
     let joined = lines.join("\n");
-    if (joined.length > this.maxChars) {
-      joined = "...(早期上下文已省略)\n" + joined.slice(joined.length - this.maxChars);
+    if (joined.length > limit) {
+      const marker = "...(早期上下文已省略)\n";
+      const keep = Math.min(160, Math.floor(limit / 5));
+      joined = (joined.slice(0, keep) + marker + joined.slice(keep + marker.length - limit)).slice(0,limit);
     }
 
     return joined;

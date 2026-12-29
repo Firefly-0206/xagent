@@ -1,3 +1,6 @@
+import { TaskBudget } from "./budget.js";
+import { chooseEffort, discoverDefault, previewTeam } from "./adaptive.js";
+import { saveUsage, usageHistory } from "./usage-history.js";
 import { turnAgents } from "../agents.js";
 import { refreshModels } from "../model-discovery.js";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -6,7 +9,7 @@ import { orderedTasks, overlaps, extractTeamPlanJson, normalizeTeamPlan, renderT
 export * from "./team-plan.js";
 import { describeStats, TeamStore, type TeamState } from "./team-state.js";
 import { observeTeamTurn, type TeamEvent } from "./team-events.js";
-import { classifyTask, handoffReason, summarizeAttempts, TeamScheduler, type Candidate } from "./scheduler.js";
+import { rankAgents, classifyTask, handoffReason, summarizeAttempts, TeamScheduler, type Candidate } from "./scheduler.js";
 import { ProjectMemory } from "./project-memory.js";
 import { checkIntegration } from "./team-checks.js";
 import type { XAgentConfig } from "../config.js";
@@ -126,7 +129,7 @@ function teamSubtaskSection(sub: TeamSubtask, res: RunTurnResult, problem?: stri
   return [
     `### 子任务 ${sub.id}: ${sub.title} (${AGENT_META[sub.assignee].name})`,
     ...(problem ? [`⚠ 未完成：${problem}`] : []),
-    `执行结果:\n${res.text.slice(0, 2000)}`,
+    `执行结果:\n${headAndTail(res.text, 2000)}`,
   ];
 }
 
@@ -242,7 +245,42 @@ export class OrchestratorEngine {
   /** Turns and tokens per agent since this engine started (every run, workflows included). */
   private readonly usageTotals = new Map<AgentId, { turns: number; usage?: TurnUsage }>();
   /** How many times /team hands verifier findings back to the subtask's agent before stopping. */
-  private readonly teamFixRounds: number;
+  readonly budget: TaskBudget;
+  private readonly automatic = { model: new Set<AgentId>(), effort: new Set<AgentId>() };
+  private usageWarning = false;
+  private get teamFixRounds() { return this.budget.fixes; }
+  history(range: string) {
+    return usageHistory(this.cwd,range) + (this.usageWarning ? "\n部分用量无法写入本机。" : "");
+  }
+  setAuto(kind: "model" | "effort", id: AgentId, on = true) {
+    this.assertAvailable(id);
+    if (on) this.automatic[kind].add(id);
+    else this.automatic[kind].delete(id);
+  }
+  private rank(prompt: string, choices: Candidate[]) {
+    const fallback = choices.find(c => c.id === this.leadAgent)?.id ?? choices[0]?.id;
+    if (!fallback) throw Error("没有可参与的助手，请检查 /agents 和额度。");
+    if (!this.smartScheduling) return fallback;
+    let history: ReturnType<TeamStore["recentAttempts"]> = [];
+    try { history = new TeamStore(this.cwd).recentAttempts(); } catch { /* no local history */ }
+    const ranks = rankAgents({title:prompt,id:"auto",prompt,assignee:fallback},choices,history,new Map(),this.preferences);
+    // No planner nomination on a single turn.
+    for (const item of ranks) if (item.id === fallback) item.score -= 4;
+    return ranks.sort((a,b) => b.score-a.score)[0]?.id ?? fallback;
+  }
+  async autoAgent(prompt: string, signal?: AbortSignal) {
+    const ready = await this.getAvailableAgents();
+    const choices = (await Promise.all(ready.map(id => this.teamCandidate(id)))).filter(c => c.remaining !== 0);
+    signal?.throwIfAborted();
+    return this.rank(prompt,choices);
+  }
+  previewTeam(prompt: string) {
+    const ids = this.participants().filter(id => !this.getQuotaBlocks().some(b => b.agent === id));
+    if (!ids.length) throw Error("没有可参与的助手，请检查 /agents 和额度。");
+    const roles = this.config.roles;
+    return previewTeam(prompt,ids,roles?.planner ?? this.leadAgent,roles?.reviewer === "auto" ? undefined : roles?.reviewer,
+      this.useWorktree,this.budget,part => this.rank(part,ids.map(id => ({id,model:this.providers[id].getModel() ?? "default"}))));
+  }
   private smartScheduling: boolean;
   private readonly preferences: NonNullable<XAgentConfig["teamPreferences"]>;
 
@@ -266,7 +304,11 @@ export class OrchestratorEngine {
     this.preferences = { ...options.config.teamPreferences, ...roles };
     this.enableSubagents = options.config.enableSubagents;
     const rounds = Number(options.config.teamFixRounds ?? 1);
-    this.teamFixRounds = Number.isFinite(rounds) ? Math.max(0, Math.min(3, Math.floor(rounds))) : 1;
+    this.budget = new TaskBudget(options.config.budget, Number.isFinite(rounds) ? Math.max(0, Math.min(3, Math.floor(rounds))) : 1);
+    for (const id of AGENTS) {
+      if (options.config.autoEffort && !options.config.efforts?.[id]) this.automatic.effort.add(id);
+      if (options.config.autoModel && !options.config.models?.[id]) this.automatic.model.add(id);
+    }
     this.blackboard = new SharedBlackboard(options.config.maxContextHandoffChars);
     this.worktrees = new WorktreeManager(options.cwd);
   }
@@ -278,13 +320,21 @@ export class OrchestratorEngine {
     const wrapped = {} as Record<AgentId, ProviderAdapter>;
     for (const id of Object.keys(providers) as AgentId[]) {
       const inner = providers[id];
-      const runTurn = async (opts: RunTurnOptions): Promise<RunTurnResult> => {
+      const runTurn = (opts: RunTurnOptions) => this.budget.dispatch(id, opts, async (): Promise<RunTurnResult> => {
+        if (this.automatic.model.has(id) && !opts.modelOverride) opts = { ...opts, modelOverride: discoverDefault(id) };
+        if (this.automatic.effort.has(id) && !opts.effortOverride) opts = { ...opts,
+          effortOverride: chooseEffort(id,opts.modelOverride ?? inner.getModel(),opts.prompt,this.budget.strategy) };
         this.assertAvailable(id, opts.modelOverride ?? (id === "agy" && this.config.disableAgyClaude ? inner.getModel() : undefined));
         // Keep the original project's memory even when this turn uses a temporary checkout.
+        const started = Date.now();
+        const prepared = this.memory.prepare(opts,id,inner.getSessionId?.());
         let res: RunTurnResult;
-        try { res = await turnAgents.run(this.participants(), () => inner.runTurn(this.memory.withContext(opts))); }
+        try { res = await turnAgents.run(this.participants(), () => inner.runTurn(prepared.options)); }
         catch (err) {
-          if (!accountFailure(String(err)) && (opts.mode !== "readonly" || !opts.freshSession)) throw err;
+          if (!accountFailure(String(err)) && (opts.mode !== "readonly" || !opts.freshSession)) {
+            this.recordUsage(id, { agent:id, text:"", thinking:"", ok:false, toolCalls:[], durationMs:Date.now()-started });
+            throw err;
+          }
           res = { agent: id, text: "", thinking: "", ok: false, toolCalls: [], durationMs: 0,
             error: err instanceof Error ? err.message : String(err) };
         }
@@ -296,10 +346,11 @@ export class OrchestratorEngine {
           if (this.leadAgent === id) this.leadAgent = this.enabled.find(a => !this.paused.has(a)) ?? id;
           res = { ...res, error: reason + "，本次会话暂停 " + id + "。恢复后执行 /agents resume " + id + "。" };
         }
+        if (res.ok && (res.text.trim() || res.structured) && !opts.signal?.aborted) prepared.commit(inner.getSessionId?.());
         this.recordQuotaOutcome(id, res);
         this.recordUsage(id, res);
         return res;
-      };
+      });
       // Everything else goes straight to the adapter, with `this` bound to it, so state such as
       // setModel() lands on the object that runs the turns.
       wrapped[id] = new Proxy(inner, {
@@ -324,6 +375,9 @@ export class OrchestratorEngine {
   }
 
   private recordUsage(agent: AgentId, res: RunTurnResult): void {
+    if (this.config.usageHistory !== false) {
+      try { saveUsage(this.cwd,res); } catch { this.usageWarning = true; }
+    }
     const prev = this.usageTotals.get(agent) ?? { turns: 0 };
     this.usageTotals.set(agent, { turns: prev.turns + 1, usage: addUsage(prev.usage, res.usage) });
   }
@@ -487,6 +541,7 @@ export class OrchestratorEngine {
   }
 
   public async resetAllSessions(): Promise<void> {
+    this.memory.clearSync();
     this.blackboard.clear();
     await Promise.all(this.enabled.map(id => this.providers[id].resetSession()));
   }
@@ -508,6 +563,7 @@ export class OrchestratorEngine {
   }
 
   public setAgentModel(agent: AgentId, model: string | undefined): void {
+    this.automatic.model.delete(agent);
     this.assertAvailable(agent, model);
     this.providers[agent].setModel(model);
   }
@@ -521,6 +577,7 @@ export class OrchestratorEngine {
   }
 
   public setAgentEffort(agent: AgentId, effort: EffortLevel | undefined): void {
+    this.automatic.effort.delete(agent);
     this.assertAvailable(agent);
     this.providers[agent].setEffort(effort);
   }
@@ -535,13 +592,16 @@ export class OrchestratorEngine {
     signal?: AbortSignal,
     overrides?: { readonly?: boolean; modelOverride?: string; effortOverride?: EffortLevel }
   ): Promise<RunTurnResult> {
+    if (!this.budget.active) return this.budget.run(() => this.runSingleTurn(agent,prompt,callbacks,signal,overrides));
     this.assertAvailable(agent, overrides?.modelOverride ?? (agent === "agy" && this.config.disableAgyClaude ? this.providers.agy.getModel() : undefined));
-    const handoff = this.blackboard.buildDeltaHandoff(agent);
-    const allowSubagents = !overrides?.readonly && this.enableSubagents && (!this.access || (this.access.trusted && !this.access.singleUse));
+    const limit = Math.min(this.config.contextLimits?.[agent] ?? this.config.maxContextHandoffChars,
+      this.config.maxContextHandoffChars);
+    const handoff = this.blackboard.buildDeltaHandoff(agent,limit);
+    const allowSubagents = !this.budget.limited && !overrides?.readonly && this.enableSubagents && (!this.access || (this.access.trusted && !this.access.singleUse));
     const run = () => this.providers[agent].runTurn({
       prompt,
       systemContext: handoff,
-      newSessionContext: this.blackboard.buildFullHandoff(),
+      newSessionContext: this.blackboard.buildFullHandoff(limit),
       cwd: this.cwd,
       mode: overrides?.readonly ? "readonly" : this.mode,
       allowSubagents,
@@ -578,6 +638,7 @@ export class OrchestratorEngine {
     callbacks?: OrchestratorCallbacks,
     signal?: AbortSignal
   ): Promise<RunTurnResult[]> {
+    if (!this.budget.active) return this.budget.run(() => this.runCouncil(prompt,callbacks,signal));
     const available = await this.getAvailableAgents(callbacks, "council");
     if (available.length === 0) {
       callbacks?.onSystemNote?.(
@@ -612,6 +673,11 @@ export class OrchestratorEngine {
     );
 
     const succeeded = results.filter((r) => r.ok && r.text.trim().length > 0);
+    if (succeeded.length >= 2 && !signal?.aborted && (this.budget.strategy === "eco" || !this.budget.canStart())) {
+      for (const r of succeeded) this.blackboard.recordTurn(r.agent, "[Council] " + prompt, r.text, { inNativeSession:false });
+      callbacks?.onSystemNote?.("按预算保留各助手原文，跳过额外汇总调用。", "council");
+      return results;
+    }
     if (succeeded.length >= 2 && !signal?.aborted) {
       const synthesizer: AgentId = succeeded.some(r => r.agent === this.leadAgent)
         ? this.leadAgent
@@ -676,6 +742,7 @@ export class OrchestratorEngine {
     callbacks?: OrchestratorCallbacks,
     signal?: AbortSignal
   ): Promise<RunTurnResult[]> {
+    if (!this.budget.active) return this.budget.run(() => this.runCrossReview(scopeArg,callbacks,signal));
     const available = await this.getAvailableAgents(callbacks, "review");
     if (available.length === 0) {
       callbacks?.onSystemNote?.(
@@ -776,6 +843,11 @@ export class OrchestratorEngine {
       return results;
     }
 
+    if (succeeded.length >= 2 && !signal?.aborted && (this.budget.strategy === "eco" || !this.budget.canStart())) {
+      for (const r of succeeded) this.blackboard.recordTurn(r.agent, "[Review] " + scopeDesc, r.text, { inNativeSession:false });
+      callbacks?.onSystemNote?.("按预算保留各助手原文，跳过额外汇总调用。", "review");
+      return results;
+    }
     if (succeeded.length >= 2 && !signal?.aborted) {
       const unstructured = succeeded
         .filter((r) => !structuredReports.some((sr) => sr.res === r))
@@ -846,6 +918,7 @@ export class OrchestratorEngine {
     signal?: AbortSignal,
     restore?: { action: "resume" | "retry"; id: string }
   ): Promise<boolean> {
+    if (!this.budget.active) return this.budget.run(() => this.runTeamWorkflow(task,callbacks,signal,restore));
     if (this.mode === "readonly") {
       // /team writes code in phase 2; never silently escalate past the user's READONLY choice.
       callbacks?.onSystemNote?.(
@@ -924,7 +997,8 @@ export class OrchestratorEngine {
           tick();
           callbacks?.onSystemNote?.(describeStats(stats), "team");
         }
-      }, signal);
+      }, signal, () => this.budget.blocked ? "任务达到预算上限，请调整 /budget 后恢复。" : undefined);
+      if (!ok && this.budget.blocked) callbacks?.onSystemNote?.("已暂停，请调整 /budget 后恢复。", "team");
       callbacks?.onSystemNote?.(ok ? "任务已完成 " + state.id : "已保存进度，可执行 /resume " + state.id, "team");
       if (state.isolated && state.branches.length) {
         callbacks?.onSystemNote?.(`查看隔离分支：/diff ${state.id}。/undo 不会删除分支。`, "team");
@@ -1322,20 +1396,20 @@ export class OrchestratorEngine {
       if (scheduler && !options.signal?.aborted && !result.permissionDenials?.length && !isQuotaError(result.error) && !accountFailure(result.error) &&
           !/permission denied|not authorized|forbidden|cancelled|canceled|已取消|权限不足|拒绝访问/i.test(result.error ?? "")) {
         state.attempts ??= [];
-        state.attempts.push({ agent, model, kind: classifyTask(sub), ok: result.ok });
+        if (!result.notDispatched) state.attempts.push({ agent, model, kind: classifyTask(sub), ok: result.ok });
         state.attempts = state.attempts.slice(-100);
       }
       return result;
     };
     let result = await attempt();
-    if (scheduler && state.isolated && !options.signal?.aborted) {
+    if (scheduler && state.isolated && !result.notDispatched && this.budget.canStart() && !options.signal?.aborted) {
       const reason = handoffReason(result);
       if (reason && replace(reason)) result = await attempt();
     }
     const problem = describeTurnProblem(result);
     if (problem) state.reason = sub.title + " · " + problem;
     if (!state.isolated && !options.signal?.aborted && !problem) {
-      state.replies[key] = result.text.slice(0, 2000);
+      state.replies[key] = headAndTail(result.text, 2000);
       if (kind === "fix") state.replies["exec:" + sub.id] = state.replies[key];
       store.save(state);
     }
@@ -1479,7 +1553,7 @@ export class OrchestratorEngine {
         record.tip = fin.tip;
         record.finalized = true;
         if (res && !signal?.aborted && !describeTurnProblem(res)) {
-          state.replies[key] = res.text.slice(0, 2000);
+          state.replies[key] = headAndTail(res.text, 2000);
           if (fix) state.replies["exec:" + sub.id] = state.replies[key];
         }
       }
@@ -1553,7 +1627,7 @@ export class OrchestratorEngine {
           header,
           `隔离分支: \`${fin.lease.branchName}\` (目录: \`${fin.lease.path}\`)`,
           ...rest,
-          ...(fixReply ? [`修复轮回复:\n${fixReply.text.slice(0, 2000)}`] : []),
+          ...(fixReply ? [`修复轮回复:\n${headAndTail(fixReply.text, 2000)}`] : []),
           changeInfo,
         ].join("\n");
       });

@@ -32,7 +32,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
     if (activeAgents.length === 0) return;
     const timer = setInterval(() => {
       setFrameIdx((prev) => (prev + 1) % SPINNER_FRAMES.length);
-    }, 90);
+    }, 150);
     return () => clearInterval(timer);
   }, [activeAgents.length]);
 

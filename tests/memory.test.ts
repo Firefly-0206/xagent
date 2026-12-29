@@ -105,3 +105,17 @@ it("rejects unsupported mutation flags and duplicate edits", () => {
   expect(memory.command("list").text).toContain("important");
   expect(memory.command("list").text).toContain("different");
 });
+
+it("only acknowledges delivered memory and invalidates deleted items", () => {
+  const id = add("preference prefer typed interfaces");
+  const turn = (session = "A") => memory.prepare({ prompt:"hello", cwd:root, mode:"readonly" }, "codex",session);
+  expect(turn().options.systemContext).toContain("typed interfaces");
+  const retry = turn();
+  expect(retry.options.systemContext).toContain("typed interfaces");
+  retry.commit("A");
+  expect(turn().options.systemContext).toBeUndefined();
+  expect(turn().options.newSessionContext).toContain("typed interfaces");
+  expect(turn("B").options.systemContext).toContain("typed interfaces");
+  memory.command("forget " + id);
+  expect(turn().options.systemContext).toContain(id);
+});

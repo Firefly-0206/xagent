@@ -79,3 +79,9 @@ it("keeps personal disabled providers and families out of trusted project overri
   expect(loadConfig(paths.home, false).enabledAgents).toEqual(["codex", "agy"]);
   expect(() => saveUserPreferences({ enabledAgents: [] })).toThrow();
 });
+
+it("merges budgets by field and preserves a global history opt-out", () => {
+  writeFileSync(globalFile, JSON.stringify({usageHistory:false,budget:{calls:4}}));
+  writeFileSync(projectFile, JSON.stringify({usageHistory:true,budget:{parallel:1}}));
+  expect(loadConfig(paths.home)).toMatchObject({usageHistory:false,budget:{calls:4,parallel:1}});
+});

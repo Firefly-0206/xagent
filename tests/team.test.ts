@@ -451,6 +451,21 @@ describe("agent selection", () => {
     return { engine, claude, codex, agy };
   }
 
+  it("pauses at the budget boundary and resumes without replaying the write", async () => {
+    const {engine, agy, codex} = setup();
+    engine.budget.command("calls 2");
+    vi.mocked(codex.runTurn).mockResolvedValue({ agent:"codex", ok:true, text:JSON.stringify({ summary:"ok", notes:"", issues:[] }),
+      durationMs:1, toolCalls:[], thinking:"" });
+    expect(await engine.runTeamWorkflow("budget pause")).toBe(false);
+    const id = engine.listTeamTasks().slice(0,12);
+    expect(engine.listTeamTasks(id)).toContain("预算上限");
+    expect(agy.runTurn).toHaveBeenCalledTimes(2);
+    expect(codex.runTurn).not.toHaveBeenCalled();
+    expect(await engine.resumeTeamWorkflow("resume",id)).toBe(true);
+    expect(agy.runTurn).toHaveBeenCalledTimes(2);
+    expect(codex.runTurn).toHaveBeenCalledTimes(1);
+  });
+
   it("scopes a council, restores the roster, and skips disabled providers even during cleanup", async () => {
     const { engine, claude, codex, agy } = setup();
     expect(engine.getLeadAgent()).toBe("codex");
@@ -493,4 +508,20 @@ describe("agent selection", () => {
     expect(codex.runTurn).toHaveBeenCalledWith(expect.objectContaining({ mode: "readonly" }));
     expect(claude.runTurn).not.toHaveBeenCalled();
   });
+});
+
+it("previews offline, routes within the roster and avoids eco synthesis", async () => {
+  const calls: RunTurnOptions[] = [];
+  const answer = (opts: RunTurnOptions) => { calls.push(opts); return "ok"; };
+  const engine = new OrchestratorEngine({ cwd:process.cwd(), config:config({
+    enabledAgents:["codex","agy"], defaultAgent:"codex", budget:{ strategy:"eco" }, defaultMode:"readonly"
+  }),providers:{claude:mockProvider("claude",answer),codex:mockProvider("codex",answer),agy:mockProvider("agy",answer)} });
+  expect(engine.previewTeam("开发前端界面，以及完善后端接口")).toContain("agy →");
+  expect(calls).toHaveLength(0);
+  expect(await engine.autoAgent("前端界面")).toBe("agy");
+  await engine.runCouncil("意见");
+  expect(calls).toHaveLength(2);
+  engine.setAuto("effort","codex");
+  await engine.runSingleTurn("codex","解释");
+  expect(calls.at(-1)?.effortOverride).toBe("low");
 });

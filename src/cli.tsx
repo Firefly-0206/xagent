@@ -46,6 +46,9 @@ ${chalk.bold("用法:")}
     --json                         输出单个 JSON 对象
   xagent council "<prompt>"        已启用助手并行会诊并输出首席架构师汇总共识
   xagent review [scope]            启动多模型异构交叉 Code Review
+  xagent budget | usage [today|week|month|project]
+  --budget eco|balanced|quality --max-calls N --max-tokens N --parallel N --fixes N
+  xagent team --preview "<task>"    本地预览分工和调用次数
   xagent team "<task>"             执行 拆解 -> 协作编码 -> 异构验收 全流程
   xagent scheduler                 查看 /team 调度偏好与同类任务执行记录
   xagent memory [操作]             管理当前项目的长期记忆，查看候选和注入预览
@@ -183,6 +186,7 @@ async function main(): Promise<void> {
     saveUserPreferences({ enabledAgents, defaultAgent });
   }
   const config = loadConfig(cwd, access.trusted);
+  config.budget = { ...config.budget, ...parsed.budget };
   if (sub === "team-clean") {
     if (once) access.change("once");
     console.log(terminalText(cleanTeam(access, once || config.defaultMode === "write", args[2])));
@@ -194,7 +198,7 @@ async function main(): Promise<void> {
     config.enableSubagents = false;
   }
   if (auto?.mode === "write" && config.defaultMode !== "write") throw new Error("当前只读，确认后可使用 --allow-once。");
-  if (!access.canWrite && (ask?.mode === "write" || ["team", "resume", "retry"].includes(sub))) {
+  if (!parsed.preview && !access.canWrite && (ask?.mode === "write" || ["team", "resume", "retry"].includes(sub))) {
     throw new Error("项目未授权写入，请使用 --allow-once，或确认可信后运行 xagent trust allow。");
   }
   if (sub === "models" && (args.length > 1 || (args.length && !["list", "refresh"].includes(args[0])))) {
@@ -203,6 +207,14 @@ async function main(): Promise<void> {
   if (["team", "review", "council"].includes(sub)) selectAgents(config.enabledAgents ?? AGENTS, config, parsed.selection);
   const providers = createProviders(config);
   const engine = new OrchestratorEngine({ cwd, config, providers, access });
+  if (sub === "team" && parsed.preview) {
+    console.log(terminalText(engine.withAgents(parsed.selection, () => engine.previewTeam(args.join(" ")))));
+    return;
+  }
+  if (sub === "usage" || sub === "budget") {
+    console.log(terminalText(sub === "usage" ? engine.history(args[0] ?? "today") : engine.budget.command()));
+    return;
+  }
   if (sub === "agents") {
     console.log(terminalText(engine.agentReport()));
     return;
@@ -257,7 +269,7 @@ async function main(): Promise<void> {
       let passed: boolean;
       if (ask) {
         if (ask.mode) engine.setMode(ask.mode);
-        const target = ask.agent ?? engine.getLeadAgent();
+        const target = ask.agent ?? (auto ? await engine.autoAgent(ask.prompt, controller.signal) : engine.getLeadAgent());
         if (ask.resetModel) engine.setAgentModel(target, undefined);
         if (ask.resetEffort) engine.setAgentEffort(target, undefined);
         const notes: string[] = [];
