@@ -40,7 +40,7 @@ const FindingSchema = z.object({
   title: z.string(),
   detail: z.string(),
   suggestion: z.string(),
-});
+}).refine(f => !!(f.title.trim() || f.detail.trim() || f.suggestion.trim()));
 
 const ReviewSchema = z.object({
   summary: z.string().trim().min(1),

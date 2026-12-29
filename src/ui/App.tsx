@@ -1,7 +1,7 @@
 import { AgentPicker } from "./AgentPicker.js";
 import { AGENTS, editRoster, splitSelection, type Selection } from "../agents.js";
 import { routeAuto, describeRoute } from "../orchestrator/auto.js";
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Box, Text, useInput, useApp } from "ink";
 import { SLASH_COMMANDS } from "../commands.js";
 import type { ProjectAccess } from "../project-access.js";
@@ -123,6 +123,10 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
     const timer = setInterval(update, 500);
     return () => clearInterval(timer);
   }, [engine,isBusy]);
+  // Ink Static indexes into an append-only list. Rotate only past a rendered item
+  // and remount Static with the new first key so queued messages are never dropped.
+  const printed = useRef<string>();
+  useLayoutEffect(() => { printed.current = timeline.at(-1)?.id; }, [timeline]);
   const appendTimeline = useCallback((item: Omit<TimelineItem, "id" | "timestamp">) => {
     if (item.role === "assistant" && !item.isError && item.content.length > 3000) {
       expanded.current = item.content;
@@ -130,8 +134,9 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
     }
     const id = "msg-" + ++idCounter.current;
     const timestamp = Date.now();
+    const lastPrinted = printed.current;
     setTimeline((prev) => [
-      ...prev,
+      ...(prev.length >= 64 ? prev.slice(prev.findIndex(i => i.id === lastPrinted) + 1) : prev),
       {
         ...item,
         id, timestamp,
@@ -268,8 +273,11 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         modelUsed: res.modelUsed,
         workflowTag,
         content: res.ok ? res.text : [res.text, res.error || "执行失败"].filter(Boolean).join("\n\n"),
-        thinking: res.thinking,
-        toolCalls: res.toolCalls,
+        toolCount: res.toolCalls?.length,
+        toolErrors: res.toolCalls?.filter(t => t.isError).length,
+        toolCalls: res.toolCalls?.slice(-5).map(({ toolName, summary, isError }) => ({
+          toolName, summary: summary.slice(0, 500), isError,
+        })),
         durationMs: res.durationMs,
         usage: res.usage,
         isError: !res.ok,
@@ -361,6 +369,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         const offset = 1 + restTokens.length - group.rest.length + Number(group.rest[0] === "--");
         const start = [...raw.matchAll(/\S+/g)][offset]?.index;
         argText = start === undefined ? "" : raw.slice(start).trimEnd();
+        if (stop > 0) argText = argText.replace(/(^|\s)--(?:[ \t]|$|(?=\s))/, "$1").trimEnd();
       }
       if (previewTeam) {
         const content = engine.withAgents(selection, () => engine.previewTeam(argText));
@@ -376,9 +385,11 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         appendTimeline({ role: "system", content: cmd === "/budget" ? engine.budget.command(argText) : engine.history(argText) });
         return;
       }
-      if ((cmd === "/model" || cmd === "/effort") && argText === "auto") {
-        engine.setAuto(cmd === "/model" ? "model" : "effort", leadAgent);
-        appendTimeline({ role: "system", content: leadAgent + " 已启用 " + cmd + " auto（本次会话）。" });
+      const auto = /^(?:(claude|codex|agy|antigravity) )?auto$/i.exec(argText);
+      if ((cmd === "/model" || cmd === "/effort") && auto) {
+        const target = (auto[1]?.toLowerCase().replace("antigravity","agy") ?? leadAgent) as AgentId;
+        engine.setAuto(cmd === "/model" ? "model" : "effort", target);
+        appendTimeline({ role: "system", content: target + " 已启用 " + cmd + " auto（本次会话）。" });
         return;
       }
       if (cmd === "/agents") {
@@ -508,6 +519,8 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
 
       if (cmd === "/clear") {
         await engine.resetAllSessions();
+        expanded.current = undefined;
+        setTimeline([]);
         appendTimeline({
           role: "system",
           content: "已清空共享上下文黑板，并重置可用助手的会话。",

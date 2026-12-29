@@ -1,3 +1,4 @@
+import { matchSuggestions } from "../src/commands.js";
 import { AgentPicker } from "../src/ui/AgentPicker.js";
 import { App } from "../src/ui/App.js";
 import { ProjectAccess } from "../src/project-access.js";
@@ -67,19 +68,22 @@ it("App treats a Unix path as a prompt and rejects an empty council mention", as
     getEnableSubagents: () => false, getAllModels: () => blank, getAllEfforts: () => blank,
     checkAllHealth: async () => ({ claude: available, codex: available, agy: available }),
     withAgents: (_:unknown, fn:()=>string) => fn(), previewTeam:vi.fn(() => "preview"),
-    runTeamWorkflow: vi.fn(),
+    runTeamWorkflow: vi.fn(), setAuto:vi.fn(),
     runSingleTurn: vi.fn(async () => ({})), runCouncil: vi.fn(async () => []),
   };
   const cwd = process.cwd();
   const { app, send } = terminal(<App cwd={cwd} engine={engine as unknown as OrchestratorEngine} access={new ProjectAccess(cwd)} />);
   try {
+    await send("/model codex auto","\r","/effort codex auto","\r");
+    expect(engine.setAuto.mock.calls).toEqual([["model","codex"],["effort","codex"]]);
     await send("/team --preview test", "\r", "\x1b");
     expect(engine.previewTeam).toHaveBeenCalledWith("test");
     expect(engine.runTeamWorkflow).not.toHaveBeenCalled();
     await send("/team --preview update", "\r", "e", " tests", "\r");
     expect(engine.runTeamWorkflow).toHaveBeenCalledTimes(1);
     expect(engine.runTeamWorkflow.mock.calls[0][0]).toBe("update tests");
-    await send("/team --preview next", "\r", "\r");
+    await send("/team --preview next -- --literal", "\r", "\r");
+    expect(engine.runTeamWorkflow.mock.calls[1][0]).toBe("next --literal");
     expect(engine.runTeamWorkflow).toHaveBeenCalledTimes(2);
     await send("@all", "\r", "/home/a.log 帮我分析", "\r");
     expect(engine.runCouncil).not.toHaveBeenCalled();
@@ -95,4 +99,9 @@ it("uses space and enter to save a two-agent roster", async () => {
     await send(" ", "\r");
     expect(save).toHaveBeenCalledWith(["codex", "agy"]);
   } finally { app.unmount(); }
+});
+
+it("completes exact slash commands and labels Astra consistently",()=>{
+  expect(matchSuggestions("/agent")[0].label.split(" ")[0]).toBe("/agent");
+  expect(matchSuggestions("@codex:astra")[0].desc).toContain("6.2");
 });

@@ -80,3 +80,9 @@ it("does not emit terminal control bytes from split model output, notes or tools
   expect(plain(out)).toContain("中文");
   expect(plain(out)).not.toMatch(/[\x07\x1b\x9b\r]/);
 });
+
+it("includes the reason for a failed nonstreamed review",()=>{
+  const error=vi.spyOn(console,"error").mockImplementation(()=>{});
+  createHeadlessPrinter().onAgentResult?.({agent:"codex",ok:false,text:"",thinking:"",durationMs:1,toolCalls:[],notStreamed:true,error:"审查结果不完整"},"review");
+  expect(error).toHaveBeenCalledWith(expect.stringContaining("审查结果不完整"));
+});

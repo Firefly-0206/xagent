@@ -170,3 +170,11 @@ it("scopes collaboration switches without changing literal prompts", () => {
   expect(() => parseCli(["team", "--agents", "codex,codex", "build"])).toThrow();
   expect(() => parseCli(["review", "--preset=daily", "--agents=agy"])).toThrow();
 });
+
+it.each(["ask --json --model --budget eco actual prompt","ask -a --allow-once claude hello",
+  "team --agents --preview codex hello","usage yesterday","ask --budget --allow-once eco hi"])("rejects invalid option order or value: %s",args=>{
+  expect(()=>parseCli(args.split(" "))).toThrow(UsageError);
+});
+it("allows clean as a verb with an explicit team",()=>{
+  expect(parseCli(["team","--agents","codex","clean","up","docs"]).args).toEqual(["clean","up","docs"]);
+});

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import "../model-discovery.js";
 import { saveUsage } from "../orchestrator/usage-history.js";
 import { AGENTS, accountFailure, claudeModel } from "../agents.js";
 import { acquireProjectLock } from "../project-lock.js";
@@ -75,7 +76,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
   };
   const guarded = async (id: AgentId, opts: Parameters<ProviderAdapter["runTurn"]>[0]) => {
     check(id, opts.modelOverride);
-    const result = await ctx.providers[id].runTurn(opts);
+    const result = checkResult(opts.mode, await ctx.providers[id].runTurn(opts));
     if (ctx.usageHistory !== false) {
       try { saveUsage(ctx.cwd, result); } catch { /* A logging error must never cause a write retry. */ }
     }
@@ -169,7 +170,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
           .describe("目标子代理客户端: claude | codex | agy"),
         task: z
           .string()
-          .min(1)
+          .refine(text => text.trim().length > 0, "任务不能为空")
           .describe("给子代理的完整任务说明、相关文件路径与输出格式要求"),
         model: z
           .string()
@@ -225,7 +226,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
       const rolePrefix = args.role ? `你的角色定位: ${args.role}\n\n` : "";
 
       signal.throwIfAborted();
-      const res = checkResult(effectiveMode, await dispatch(effectiveMode, signal, () => guarded(args.agent, {
+      const res = await dispatch(effectiveMode, signal, () => guarded(args.agent, {
         signal,
         systemContext: contextFor(args.task, args.cwd),
         prompt: `${rolePrefix}${args.task}`,
@@ -235,7 +236,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
         allowSubagents: false,
         modelOverride,
         effortOverride,
-      })));
+      }));
 
       return {
         isError: !res.ok,
@@ -266,7 +267,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
               mode: z.enum(["readonly", "write"]).optional(),
               cwd: z.string().optional(),
               addDirs: z.array(z.string()).optional(),
-              task: z.string().min(1),
+              task: z.string().refine(text => text.trim().length > 0, "任务不能为空"),
             })
           )
           .min(1)
@@ -303,7 +304,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
         const rolePrefix = item.role ? `你的角色定位: ${item.role}\n\n` : "";
 
         signal.throwIfAborted();
-        const res = checkResult(effectiveMode, await dispatch(effectiveMode, signal, () => guarded(item.agent, {
+        const res = await dispatch(effectiveMode, signal, () => guarded(item.agent, {
           signal,
           systemContext: contextFor(item.task, item.cwd),
           prompt: `${rolePrefix}${item.task}`,
@@ -313,7 +314,7 @@ export function createSubagentMcpServer(ctx: SubagentServerContext): McpServer {
           allowSubagents: false,
           modelOverride,
           effortOverride,
-        })));
+        }));
         if (!res.ok) failed = true;
 
         return formatSubagentReport(item.role, res);

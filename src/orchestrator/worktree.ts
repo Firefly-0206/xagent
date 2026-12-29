@@ -58,19 +58,21 @@ function hooksPath(): string {
   return emptyHooks;
 }
 
-export function runGit(cwd: string, args: string[]): { ok: boolean; stdout: string; stderr: string } {
+export function runGit(cwd: string, args: string[], patch = false): { ok: boolean; stdout: string; stderr: string } {
   try {
     const res = spawnSync("git", ["-c", "core.hooksPath=" + hooksPath(), ...args], {
       cwd,
-      encoding: "utf8",
+      encoding: "buffer",
       timeout: 30000,
       maxBuffer: 16 * 1024 * 1024,
       windowsHide: true,
     });
     return {
-      ok: res.status === 0,
-      stdout: (res.stdout || "").trim(),
-      stderr: (res.stderr || "").trim(),
+      ok: !res.error && res.status === 0,
+      stdout: patch ? new TextDecoder("utf-8", { fatal: true }).decode(res.stdout ?? undefined)
+        : (res.stdout?.toString("utf8") ?? "").trim(),
+      stderr: res.error?.message || res.stderr?.toString("utf8").trim() ||
+        (res.status === 0 ? "" : "git " + (res.signal ?? "exit " + res.status)),
     };
   } catch (err) {
     return {
@@ -318,8 +320,8 @@ export class WorktreeManager {
     }
     // Explicit revision arguments keep Git from probing a long SHA..SHA as a Windows path.
     const stat = runGit(lease.path, ["diff", "--stat", baseline, tip.stdout, "--"]);
-    const patch = runGit(lease.path, ["diff", "--no-ext-diff", "--no-textconv", baseline, tip.stdout, "--"]);
-    let patchText = patch.ok ? patch.stdout : "";
+    const patch = runGit(lease.path, ["diff", "--no-ext-diff", "--no-textconv", baseline, tip.stdout, "--"], true);
+    let patchText = patch.ok ? patch.stdout : "无法完整读取 UTF-8 差异：" + patch.stderr;
     if (patchText.length > maxDiffChars) {
       patchText = `${patchText.slice(0, maxDiffChars)}\n...(diff 过长已截断，完整内容请查看分支 ${lease.branchName})`;
     }

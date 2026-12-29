@@ -69,8 +69,22 @@ function parseAsk(args: string[], piped: boolean) {
     modelOverride: resolved?.modelId, effortOverride };
 }
 
+function cleanCommand(args: string[]) {
+  return args[0] === "clean" && (args.length === 1 || args[1].startsWith("-"));
+}
+
 export function parseCli(argv: string[], piped = false) {
   const end = argv.indexOf("--");
+  // Validate adjacency before removing cross-command options.
+  const valueFlags = new Set(["--budget","--max-calls","--max-tokens","--parallel","--fixes","--agents","--preset","--confirm"]);
+  if (argv[0] === "ask") for (const f of ["--model","--effort","--agent","-a","--mode","-m"]) valueFlags.add(f);
+  if (["ask","auto","team","council","review","resume","retry","undo"].includes(argv[0])) {
+    for (let i = 1; i < (end < 0 ? argv.length : end); i++) {
+      if (valueFlags.has(argv[i]) && (!argv[i+1]?.trim() || argv[i+1].startsWith("-"))) {
+        throw new UsageError(argv[i] + " 缺少有效参数。");
+      }
+    }
+  }
   const once = ["ask", "auto", "team", "resume", "retry", "undo"].includes(argv[0]) &&
     argv.slice(0, end < 0 ? argv.length : end).includes("--allow-once");
   const input = [...argv];
@@ -98,7 +112,7 @@ export function parseCli(argv: string[], piped = false) {
       const parsed = splitSelection(input.slice(1));
       selection = parsed.selection;
       if (Object.keys(selection).length) {
-        if (input[0] === "team" && parsed.rest[0] === "clean") throw Error("清理不支持助手选择。");
+        if (input[0] === "team" && cleanCommand(parsed.rest)) throw Error("清理不支持助手选择。");
         input.splice(1, input.length - 1, ...parsed.rest);
       }
     } catch (e) { throw new UsageError((e as Error).message); }
@@ -109,7 +123,7 @@ export function parseCli(argv: string[], piped = false) {
   }
   if (once && parsed.ask?.mode === "readonly") throw new UsageError("只读模式不能与 --allow-once 同时使用。");
   if (parsed.sub === "team-clean" && (preview || Object.keys(overrides).length)) throw new UsageError("清理不支持预览任务或预算选项。");
-  if ((parsed.sub === "usage" && parsed.args.length > 1) || (parsed.sub === "budget" && parsed.args.length)) throw new UsageError("用法：xagent usage [today|week|month|project] 或 xagent budget");
+  if ((parsed.sub === "usage" && (parsed.args.length > 1 || parsed.args.some(v => !["today","week","month","project"].includes(v)))) || (parsed.sub === "budget" && parsed.args.length)) throw new UsageError("用法：xagent usage [today|week|month|project] 或 xagent budget");
   return { ...parsed, once, preview, selection, budget: budget.data };
 }
 
@@ -117,7 +131,7 @@ function parseCommand(argv: string[], piped: boolean) {
   const [sub, ...args] = argv;
   if (sub !== undefined && !commands.includes(sub)) throw new UsageError(`未知命令 ${sub}，请运行 xagent --help。`);
   if (sub === "ask") return { sub, args, ask: parseAsk(args, piped) };
-  if (sub === "team" && args[0] === "clean" && (args.length === 1 || args[1].startsWith("-"))) {
+  if (sub === "team" && cleanCommand(args)) {
     if (args.length !== 1 && (args.length !== 3 || args[1] !== "--confirm" || !/^[a-f0-9]{12}$/.test(args[2]))) {
       throw new UsageError("用法：xagent team clean [--confirm 清理码]");
     }

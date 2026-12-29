@@ -155,13 +155,7 @@ export function parseAgyJsonLine(
     obj = JSON.parse(line) as Record<string, unknown>;
     if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
   } catch {
-    // Fallback if plain text line was emitted
-    state.fullText += (state.fullText ? "\n" : "") + line;
-    emit?.({
-      type: "text",
-      agent: "agy",
-      text: (state.fullText === line ? "" : "\n") + line,
-    });
+    // JSONL stdout can include startup banners. Only protocol events carry answers.
     return;
   }
 
@@ -310,7 +304,8 @@ export function parseAgyJsonLine(
         : undefined;
 
     if (fallbackText?.trim() && fallbackText !== state.fullText) {
-      const delta = fallbackText.startsWith(state.fullText) ? fallbackText.slice(state.fullText.length) : "\n\n" + fallbackText;
+      const delta = state.fullText.trimEnd().endsWith(fallbackText.trimEnd()) ? "" :
+        fallbackText.startsWith(state.fullText) ? fallbackText.slice(state.fullText.length) : "\n\n" + fallbackText;
       state.fullText = fallbackText;
       if (delta) emit?.({ type: "text", agent: "agy", text: delta });
     }

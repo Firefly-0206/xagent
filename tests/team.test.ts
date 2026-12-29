@@ -1,3 +1,5 @@
+import { MODEL_CATALOG } from "../src/models.js";
+import { runGit } from "../src/orchestrator/worktree.js";
 import "./task-env.js";
 import { createHeadlessPrinter } from "../src/headless.js";
 import { spawnSync } from "node:child_process";
@@ -255,10 +257,10 @@ describe("/team workflow", () => {
     expect(git(repo, "worktree", "list").split("\n")).toHaveLength(1);
     expect(readFileSync(join(repo, ".git", "info", "exclude"), "utf8")).toContain("/.xagent/");
     expect(git(repo, "status", "--porcelain")).toBe("");
-    expect(notes.join("\n")).toContain("git merge xagent/");
+    expect(notes.join("\n")).toMatch(/git merge [a-f0-9]{40,64}\b/);
   }, 30000);
 
-  it.each(["no-head", "single", "conflict", "failed-test", "build-output"])("isolated workflow: %s", async (scenario) => {
+  it.each(["no-head", "single", "late-commit", "invalid-encoding", "conflict", "failed-test", "build-output"])("isolated workflow: %s", async (scenario) => {
     const repo = mkdtempSync(join(tmpdir(), "xagent-check-"));
     tempDirs.push(repo);
     git(repo, "init", "-q");
@@ -280,6 +282,7 @@ describe("/team workflow", () => {
     const ids = scenario === "conflict" ? ["a", "b"] : ["a"];
     const subtasks = ids.map((id) => ({ id, title: id, prompt: id, assignee: "codex" }));
     let writes = 0;
+    let worker = "";
     let review = "";
     const engine = new OrchestratorEngine({
       cwd: repo,
@@ -288,12 +291,18 @@ describe("/team workflow", () => {
         claude: mockProvider("claude", (o) => {
           if (!o.prompt.startsWith("原始需求")) return JSON.stringify({ subtasks });
           review = o.prompt;
+          if (scenario === "late-commit") {
+            writeFileSync(join(worker,"late.txt"),"unreviewed");
+            git(worker,"add","late.txt");
+            git(worker,"commit","-qm","late");
+          }
           return JSON.stringify({ summary: "verified", issues: [], notes: "" });
         }),
         codex: mockProvider("codex", (o) => {
           writes++;
           expect(o.cwd).not.toBe(repo);
-          writeFileSync(join(o.cwd, "base.txt"), o.prompt[0] + "\n");
+          worker = o.cwd;
+          writeFileSync(join(o.cwd, "base.txt"), scenario === "invalid-encoding" ? Buffer.from([0xd6,0xd0,10]) : o.prompt[0] + "  \n");
           return "done";
         }),
         agy: mockProvider("agy", () => "unused"),
@@ -305,12 +314,15 @@ describe("/team workflow", () => {
     if (scenario === "build-output") expect(git(repo, "worktree", "list").split("\n")).toHaveLength(1);
     expect(readFileSync(base, "utf8")).toBe("local edits\n");
     expect(writes).toBe(scenario === "no-head" ? 0 : ids.length);
-    expect(notes.join("\n").includes("git merge xagent/")).toBe(passed);
+    expect(/git merge [a-f0-9]{40,64}\b/.test(notes.join("\n"))).toBe(passed);
     if (scenario === "no-head") return;
     expect(git(repo, "worktree", "list").split("\n")).toHaveLength(1);
     expect(git(repo, "branch", "--list", "xagent/*").split("\n")).toHaveLength(ids.length);
     if (scenario === "conflict") expect(review).toContain("冲突文件：\nbase.txt");
     if (scenario === "failed-test") expect(review).toContain("npm run test 失败");
+    if (scenario === "late-commit") expect(notes.join(" ")).toContain("验收期间分支已变化");
+    if (scenario === "invalid-encoding") expect(notes.join(" ")).toContain("差异无法完整展示");
+    if (scenario === "single") expect(review).toMatch(/\+[^\n]+  \r?\n/);
     if (scenario === "single") expect(review).toContain("检查通过：test");
   }, 30000);
 });
@@ -524,4 +536,61 @@ it("previews offline, routes within the roster and avoids eco synthesis", async 
   engine.setAuto("effort","codex");
   await engine.runSingleTurn("codex","解释");
   expect(calls.at(-1)?.effortOverride).toBe("low");
+});
+
+it("reserves the final call for verification when an enqueued worker runs out of quota", async () => {
+  const cwd = mkdtempSync(join(tmpdir(),"xa-queue-"));
+  tempDirs.push(cwd);
+  git(cwd,"init","-q");
+  git(cwd,"-c","user.name=test","-c","user.email=test@example.com","commit","--allow-empty","-qm","init");
+  const plan = { subtasks:["a","b"].map(id => ({id,title:id,prompt:id,assignee:"claude"})) };
+  const calls:string[]=[];
+  const claude = mockProvider("claude",()=>"unused");
+  claude.runTurn = async opts => {
+    calls.push(opts.mode);
+    if (opts.mode === "write") await new Promise(r => setTimeout(r,100));
+    return {agent:"claude",ok:opts.mode==="readonly",thinking:"",durationMs:1,toolCalls:[],
+      text:opts.mode==="readonly" ? JSON.stringify(plan) : "",error:opts.mode==="write"?"quota exceeded":undefined};
+  };
+  const engine = new OrchestratorEngine({cwd,config:config({enabledAgents:["claude","codex"],budget:{parallel:1,calls:5}}),
+    providers:{claude,agy:mockProvider("agy",()=>"unused"),codex:mockProvider("codex",o=>{
+      calls.push("codex-"+o.mode);
+      if(o.mode==="readonly") return JSON.stringify({summary:"ok",notes:"",issues:[]});
+      return "done";
+    })}});
+  const notes:string[]=[];
+  expect(await engine.runTeamWorkflow("demo",{onSystemNote:n=>notes.push(n)}),notes.join("\n")).toBe(true);
+  expect(calls).toEqual(["readonly","write","codex-write","codex-write","codex-readonly"]);
+  expect(engine.budget.label()).toContain("5/5");
+},30000);
+
+it("uses the automatically selected model for task history and counts thrown writes",async ()=>{
+  const cwd=mkdtempSync(join(tmpdir(),"xa-auto-"));
+  tempDirs.push(cwd);
+  const preset=MODEL_CATALOG.codex.find(p=>p.id==="gpt-6.3-astra")!;
+  const source=preset.source;
+  preset.source="Codex";
+  try {
+    let fail=false;
+    const engine=new OrchestratorEngine({cwd,config:config({enabledAgents:["codex"],useWorktreeForTeam:false,autoModel:true}),
+      providers:{claude:mockProvider("claude",()=>"unused"),agy:mockProvider("agy",()=>"unused"),
+        codex:mockProvider("codex",o=>{
+          expect(o.modelOverride).toBe("gpt-6.3-astra");
+          if(o.mode==="write" && fail) throw Error("mock exception");
+          return o.prompt.startsWith("原始需求") ? JSON.stringify({summary:"ok",notes:"",issues:[]}) : "done";
+        })}});
+    expect(await engine.runTeamWorkflow("one")).toBe(true);
+    expect(engine.schedulerReport()).toContain("codex (gpt-6.3-astra)");
+    fail=true;
+    let count=0;
+    expect(await engine.runTeamWorkflow("two",{onTeamEvent:e=>{if(e.type==="usage") count++;}})).toBe(false);
+    expect(count).toBe(2);
+    expect(engine.listTeamTasks(engine.listTeamTasks().slice(0,12))).toContain("2 次调用");
+  } finally {preset.source=source;}
+},15000);
+
+it("reports why a Git process could not start",()=>{
+  const res=runGit(join(tmpdir(),"not-there-"+Date.now()),["status"]);
+  expect(res.ok).toBe(false);
+  expect(res.stderr).toContain("ENOENT");
 });

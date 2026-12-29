@@ -181,6 +181,13 @@ interface TeamRun {
   scheduler?: TeamScheduler;
 }
 
+function readBlocked(result: RunTurnResult, allowWeb = true): boolean {
+  const previous = result.priorPermissionDenials?.length ?? 0;
+  return !!result.permissionDenials?.some(({ toolName }, index) =>
+    !(allowWeb && /^(WebSearch|WebFetch)$/i.test(toolName)) &&
+    (index >= previous || !/^(Bash|PowerShell|run_command|command)$/i.test(toolName)));
+}
+
 export class OrchestratorEngine {
   private readonly access?: ProjectAccess;
   private readonly providers: Record<AgentId, ProviderAdapter>;
@@ -279,7 +286,7 @@ export class OrchestratorEngine {
     if (!ids.length) throw Error("没有可参与的助手，请检查 /agents 和额度。");
     const roles = this.config.roles;
     return previewTeam(prompt,ids,roles?.planner ?? this.leadAgent,roles?.reviewer === "auto" ? undefined : roles?.reviewer,
-      this.useWorktree,this.budget,part => this.rank(part,ids.map(id => ({id,model:this.providers[id].getModel() ?? "default"}))));
+      this.useWorktree,this.budget,part => this.rank(part,ids.map(id => ({id,model:this.selectedModel(id)}))));
   }
   private smartScheduling: boolean;
   private readonly preferences: NonNullable<XAgentConfig["teamPreferences"]>;
@@ -324,7 +331,6 @@ export class OrchestratorEngine {
         if (this.automatic.model.has(id) && !opts.modelOverride) opts = { ...opts, modelOverride: discoverDefault(id) };
         if (this.automatic.effort.has(id) && !opts.effortOverride) opts = { ...opts,
           effortOverride: chooseEffort(id,opts.modelOverride ?? inner.getModel(),opts.prompt,this.budget.strategy) };
-        this.assertAvailable(id, opts.modelOverride ?? (id === "agy" && this.config.disableAgyClaude ? inner.getModel() : undefined));
         // Keep the original project's memory even when this turn uses a temporary checkout.
         const started = Date.now();
         const prepared = this.memory.prepare(opts,id,inner.getSessionId?.());
@@ -350,6 +356,13 @@ export class OrchestratorEngine {
         this.recordQuotaOutcome(id, res);
         this.recordUsage(id, res);
         return res;
+      }, queued => {
+        if (queued && this.getQuotaBlocks().some(b => b.agent === id)) return id + " 排队期间额度耗尽";
+        try {
+          this.assertAvailable(id, opts.modelOverride ?? (id === "agy" && this.config.disableAgyClaude ? this.selectedModel(id) : undefined));
+        }
+        catch (error) { return error instanceof Error ? error.message : String(error); }
+        return undefined;
       });
       // Everything else goes straight to the adapter, with `this` bound to it, so state such as
       // setModel() lands on the object that runs the turns.
@@ -479,9 +492,14 @@ export class OrchestratorEngine {
     }
   }
 
+  private selectedModel(id: AgentId) {
+    const auto = this.automatic.model.has(id) ? discoverDefault(id) : undefined;
+    return auto ?? this.providers[id].getModel() ?? "default";
+  }
+
   private async teamCandidate(id: AgentId): Promise<Candidate> {
     const provider = this.providers[id];
-    const model = provider.getModel() || "default";
+    const model = this.selectedModel(id);
     if (!provider.getRemainingQuotaPct) return { id, model };
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -788,12 +806,12 @@ export class OrchestratorEngine {
             onEvent: withoutAnswerText(callbacks?.onStreamEvent),
           })
           .then((raw) => {
-            if (raw.permissionDenials?.some(d => !/^(WebFetch|WebSearch)$/i.test(d.toolName))) {
+            if (readBlocked(raw)) {
               raw = { ...raw, ok: false, text: "", error: "审查操作被拒绝，无法确认审查范围。" };
             }
             const decoded = raw.ok ? raw.structured ?? parseJsonLoose(raw.text) : undefined;
             const report = parseReviewReport(decoded);
-            if (raw.ok && !report && (decoded != null || /"findings"\s*:/.test(raw.text))) {
+            if (raw.ok && !report && (decoded != null || raw.structured !== undefined || /^\s*\{|```json\b|"(?:summary|findings)"\s*:/i.test(raw.text))) {
               raw = { ...raw, ok: false, error: "审查结果不完整或存在冲突，无法确认结论。" };
             }
             // Show a readable report instead of the raw JSON answer.
@@ -1093,7 +1111,7 @@ export class OrchestratorEngine {
         onEvent: withoutAnswerText(callbacks?.onStreamEvent),
       }, opts => this.providers[planner].runTurn(opts));
 
-      if (!planRes.ok || planRes.permissionDenials?.length || signal?.aborted) {
+      if (!planRes.ok || readBlocked(planRes, false) || signal?.aborted) {
         state.reason = describeTurnProblem(planRes);
         callbacks?.onAgentResult?.({ ...planRes, notStreamed: true }, "team-plan");
         return false;
@@ -1226,7 +1244,14 @@ export class OrchestratorEngine {
     callbacks?: OrchestratorCallbacks,
     signal?: AbortSignal
   ): Promise<boolean> {
-    const limit = state.round + this.teamFixRounds;
+    const pendingFix = state.phase === "修复" && state.issues.some(issue =>
+      !Object.hasOwn(state.replies, "fix:" + state.round + ":" + issue.subtask));
+    if (pendingFix && !this.teamFixRounds) {
+      state.reason = "存在未完成的修复，当前修复预算为 0。请调整 /budget fixes 后恢复。";
+      callbacks?.onSystemNote?.(state.reason, "team-fix");
+      return false;
+    }
+    const limit = state.round + this.teamFixRounds - Number(pendingFix);
     for (;;) {
       if (state.phase === "修复") {
         callbacks?.onTeamEvent?.({ type: "phase", phase: "修复", round: state.round });
@@ -1246,7 +1271,7 @@ export class OrchestratorEngine {
       }
       callbacks?.onTeamEvent?.({ type: "phase", phase: "验收", agent: reviewer, round: state.round });
       if (!ready) state.reason ??= "执行或集成未通过";
-      const verdict = await this.runTeamVerify(task, subtasks, reviewer, body, addDirs, state.round, ready, callbacks, signal);
+      const verdict = await this.runTeamVerify(task, subtasks, reviewer, body, addDirs, state.round, ready, state, callbacks, signal);
       callbacks?.onTeamEvent?.({ type: "verdict", blocked: !ready, issues: verdict ? issuesToFix(verdict).length : undefined });
       if (!verdict || signal?.aborted) {
         state.reason ??= "验收未返回有效结果";
@@ -1379,7 +1404,7 @@ export class OrchestratorEngine {
     const attempt = async () => {
       const agent = sub.assignee;
       const provider = this.providers[agent];
-      const model = provider.getModel() || "default";
+      const model = this.selectedModel(agent);
       const emit = callbacks?.onTeamEvent;
       emit?.({ type: "step", id: sub.id, agent, state: kind === "fix" ? "修复" : "开发" });
       let result: RunTurnResult;
@@ -1393,17 +1418,18 @@ export class OrchestratorEngine {
         throw error;
       }
       emit?.({ type: "step", id: sub.id, agent, state: options.signal?.aborted ? "中断" : describeTurnProblem(result) ? "失败" : "完成" });
-      if (scheduler && !options.signal?.aborted && !result.permissionDenials?.length && !isQuotaError(result.error) && !accountFailure(result.error) &&
+      if (scheduler && !result.notDispatched && !options.signal?.aborted && !result.permissionDenials?.length && !isQuotaError(result.error) && !accountFailure(result.error) &&
           !/permission denied|not authorized|forbidden|cancelled|canceled|已取消|权限不足|拒绝访问/i.test(result.error ?? "")) {
         state.attempts ??= [];
-        if (!result.notDispatched) state.attempts.push({ agent, model, kind: classifyTask(sub), ok: result.ok });
+        state.attempts.push({ agent, model: result.modelUsed || model, kind: classifyTask(sub), ok: result.ok });
         state.attempts = state.attempts.slice(-100);
       }
       return result;
     };
     let result = await attempt();
-    if (scheduler && state.isolated && !result.notDispatched && this.budget.canStart() && !options.signal?.aborted) {
-      const reason = handoffReason(result);
+    if (scheduler && this.budget.canStart() && !options.signal?.aborted) {
+      const reason = result.notDispatched && blocked().has(sub.assignee) ? "排队期间执行端不可用"
+        : state.isolated && !result.notDispatched ? handoffReason(result) : undefined;
       if (reason && replace(reason)) result = await attempt();
     }
     const problem = describeTurnProblem(result);
@@ -1727,7 +1753,7 @@ export class OrchestratorEngine {
       if (!this.worktrees.removeLease(lease, passed && !fin.hasChanges, false, message => { reason = message; })) {
         leftOnDisk.push(`\`${lease.path}\`（分支 \`${lease.branchName}\`）${reason}`);
       }
-      if (fin.hasChanges) kept.push(lease.branchName);
+      if (fin.hasChanges && fin.tip) kept.push(fin.tip);
     }
 
     const lines: string[] = [];
@@ -1735,7 +1761,7 @@ export class OrchestratorEngine {
       lines.push("验证未通过或未完成，已保留任务分支，请先核查：", ...Array.from(leases.values(), l => l.branchName));
     } else if (kept.length > 0) {
       lines.push(
-        "子任务改动已提交到以下分支，确认无误后可在当前工作区合并：",
+        "以下提交已通过验收，确认无误后可在当前工作区合并：",
         ...kept.map((b) => `  git merge ${b}`)
       );
     } else {
@@ -1756,6 +1782,7 @@ export class OrchestratorEngine {
     addDirs: string[],
     round: number,
     ready: boolean,
+    state: TeamState,
     callbacks?: OrchestratorCallbacks,
     signal?: AbortSignal
   ): Promise<TeamVerdict | undefined> {
@@ -1780,13 +1807,22 @@ export class OrchestratorEngine {
       onEvent: withoutAnswerText(callbacks?.onStreamEvent),
     }, opts => this.providers[reviewer].runTurn(opts));
 
+    if (ready && state.isolated) {
+      for (const branch of state.branches) {
+        const ref = runGit(this.cwd, ["rev-parse", "--verify", "refs/heads/xagent/" + branch.id]);
+        if (!ref.ok || ref.stdout !== (branch.tip ?? branch.baseSha)) {
+          state.reason = "验收期间分支已变化，停止验收：xagent/" + branch.id;
+          callbacks?.onSystemNote?.(state.reason, "team-verify");
+          callbacks?.onAgentResult?.({ ...verifyRes, ok:false, error:state.reason, text:"", notStreamed:true }, "team-verify");
+          return undefined;
+        }
+      }
+    }
     const denied = verifyRes.permissionDenials ?? [];
-    const previous = verifyRes.priorPermissionDenials?.length ?? 0;
+
     // A refused optional web lookup need not invalidate a complete local review.
     // Never discount a denied read, or an unknown tool in the final attempt.
-    const blocked = denied.some(({ toolName }, index) =>
-      !/^(WebSearch|WebFetch)$/i.test(toolName) &&
-      (index >= previous || !/^(Bash|PowerShell|run_command|command)$/i.test(toolName)));
+    const blocked = readBlocked(verifyRes);
     if (denied.length && !blocked) callbacks?.onSystemNote?.("验收存在早期命令或可选联网操作被拒，已保留记录。", "team-verify");
     if (blocked) {
       callbacks?.onSystemNote?.("验收时有操作被拒绝，无法确认通过。", "team-verify");

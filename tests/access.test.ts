@@ -589,3 +589,34 @@ it.each(["--assume-unchanged", "--skip-worktree"])("keeps edits hidden behind %s
   expect(manager.removeLease(lease, true)).toBe(false);
   expect(readFileSync(join(lease.path, "a"), "utf8")).toBe("private edit");
 }, 20000);
+
+it.each(["a","ignored",".env.local"])("keeps a moved draft when %s is replaced", async source => {
+  init();
+  write(source,"user draft");
+  await record(() => {
+    renameSync(path(source),path("backup.txt"));
+    write(source,source === "a" ? "z".repeat(4194305) : "new draft");
+  });
+  expect(history.list()).toContain("没有可用");
+  expect(read("backup.txt")).toBe("user draft");
+},15000);
+
+it("creates a private journal for the first temporary grant in a subdirectory", async () => {
+  init();
+  mkdirSync(path("sub"));
+  write("sub/test","old");
+  const sub = new ProjectAccess(path("sub"),state);
+  sub.change("once");
+  const journal = new WorkspaceHistory(sub);
+  await journal.record(async () => write("sub/test","new"),() => {});
+  expect(journal.undo()).toContain("test");
+},15000);
+
+it.runIf(process.platform === "win32")("rejects a case change after preview", async () => {
+  init();
+  await record(() => write("new.txt","new"));
+  const token = id();
+  renameSync(path("new.txt"),path("NEW.txt"));
+  expect(() => history.undo(token)).toThrow("再次修改");
+  expect(read("NEW.txt")).toBe("new");
+},15000);

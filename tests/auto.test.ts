@@ -31,3 +31,7 @@ it("rejects ambiguous, missing or cyclic dependencies and normalizes references"
 it.each(["不进行任何修改，给出分析报告", "请审查这次修改", "检查刚才的修复", "Please review this fix", "Review the update and report issues"])("keeps review requests read-only: %s", text => {
   expect(routeAuto(text).mode).toBe("readonly");
 });
+
+it.each(["只讨论实现方案","先分析修复方案","Compare ways to implement caching","Discuss fixing this issue"])("keeps consultation read-only: %s",prompt=>{
+  expect(routeAuto(prompt).mode).toBe("readonly");
+});

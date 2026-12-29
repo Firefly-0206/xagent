@@ -213,7 +213,8 @@ export interface TimelineItem {
   modelUsed?: string;
   workflowTag?: string;
   content: string;
-  thinking?: string;
+  toolCount?: number;
+  toolErrors?: number;
   toolCalls?: ToolCallRecord[];
   durationMs?: number;
   usage?: TurnUsage;

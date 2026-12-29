@@ -22,11 +22,12 @@ const journal = z.object({
   changes: z.array(z.object({ path: z.string(), original: z.string().optional(), before: file, after: file })),
   checkedShape: z.boolean().optional(),
   checkedVisibility: z.boolean().optional(),
+  checkedIdentities: z.boolean().optional(),
   checkedOrigins: z.boolean().optional(),
 });
 type Entry = z.infer<typeof journal>;
 const historySchema = journal.extend({ previous: z.array(journal).max(9).default([]) });
-type Snapshot = { base: string; files: Map<string, FileState>; skipped: Set<string>; excluded: Set<string>; ignored: Set<string> };
+type Snapshot = { opaque: Set<string>; base: string; files: Map<string, FileState>; skipped: Set<string>; excluded: Set<string>; ignored: Set<string> };
 
 function git(cwd: string, args: string[], diff = false): string {
   const result = spawnSync("git", ["--no-pager", "-c", "core.fsmonitor=false", ...args], {
@@ -73,7 +74,13 @@ function readFile(root: string, path: string): FileState {
   return { bytes: readFileSync(full).toString("base64"), mode: info.mode & 0o777 };
 }
 
-async function snapshot(root: string): Promise<Snapshot> {
+// Compare file identities only. Never load contents from ignored paths.
+function identity(path: string) {
+  const st = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  return st && [st.dev, st.ino].join(":");
+}
+
+async function snapshot(root: string, captureOrigins = false): Promise<Snapshot> {
   const run = async (...args: string[]) => (await promisify(execFile)("git",
     ["--no-pager", "-c", "core.fsmonitor=false", ...args],
     { cwd: root, encoding: "utf8", windowsHide: true, timeout: 15000, maxBuffer: 16 * 1024 * 1024 })).stdout;
@@ -117,7 +124,16 @@ async function snapshot(root: string): Promise<Snapshot> {
       ? relative(root, realpathSync.native(safePath(root, path))).split(sep).join("/") : path;
     files.set(actual, state);
   }
-  return { base, files, skipped, excluded, ignored: new Set(ignored.split("\0").map(key)) };
+  const opaque = new Set<string>();
+  const ignoredPaths = ignored.split("\0").filter(Boolean);
+  if (captureOrigins) {
+    for (const path of [...ignoredPaths, ...paths.split("\0").filter(p => excluded.has(key(p)) || skipped.has(key(p)))]) {
+      if (Date.now() >= nextYield) { await setImmediate(); nextYield = Date.now() + 8; }
+      const id = identity(resolve(root, path));
+      if (id) opaque.add(id);
+    }
+  }
+  return { base, files, skipped, excluded, opaque, ignored: new Set(ignoredPaths.map(key)) };
 }
 
 const key = (path: string) => process.platform === "linux" ? path : path.toLowerCase();
@@ -134,11 +150,17 @@ function same(a: FileState, b: FileState): boolean {
   return a?.bytes === b?.bytes && a?.mode === b?.mode;
 }
 
+function unchanged(root: string, path: string, expected: FileState) {
+  if (!same(readFile(root, path), expected)) return false;
+  return !expected || process.platform !== "win32" ||
+    relative(root, realpathSync.native(safePath(root, path))).split(sep).join("/") === path;
+}
+
 function restoreFile(root: string, path: string, expected: FileState, target: FileState, dest = path): void {
   const full = safePath(root, path);
   const destination = safePath(root, dest);
   const verify = () => {
-    if (!same(readFile(root, path), expected)) throw new Error(`${path} 已再次修改，停止撤销。`);
+    if (!unchanged(root, path, expected)) throw new Error(`${path} 已再次修改，停止撤销。`);
     if (path !== dest && (key(path) !== key(dest) || realpathSync.native(full) !== realpathSync.native(destination))) {
       throw new Error("文件名大小写映射已变化，停止撤销。");
     }
@@ -174,7 +196,7 @@ export class WorkspaceHistory {
     const { root } = this.access;
     try {
       let before: Snapshot | undefined;
-      try { before = await snapshot(root); }
+      try { before = await snapshot(root, true); }
       catch (err) { note(`本轮无法使用 /undo（需要已有提交的 Git 工作区）。${String(err)}`); }
       try {
         return await writeOwner.run(release.token, run);
@@ -223,6 +245,16 @@ export class WorkspaceHistory {
               if (dest || !same(a, b)) changes.push({ path: dest ?? path, original: dest ? path : undefined, before: a, after: b });
             }
             if (changes.length) {
+              if (changes.some(c => c.after) && [...before.files].some(([p,old]) => old && after.skipped.has(key(p)))) {
+                throw Error("原文件已超出快照范围，无法安全恢复，请保留备份并手动核查。");
+              }
+              for (const c of changes) {
+                if (!c.after) continue;
+                const origin = identity(safePath(root,c.path));
+                if (!origin || before.opaque.has(origin)) {
+                  throw Error("文件可能来自忽略或跳过的路径，无法安全撤销。");
+                }
+              }
               // A large file may shrink in place. Its path still exists and is skipped on both sides.
               const present = new Set([...after.files].filter(([, state]) => state).map(([path]) => key(path)));
               if (changes.some(c => c.after) && (
@@ -237,7 +269,7 @@ export class WorkspaceHistory {
                 throw new Error("忽略规则和文件集合同时变化，无法识别新增文件。");
               }
               const id = randomBytes(6).toString("hex");
-              const entry = { id, root, base: before.base, changes, created: Date.now(), skipped: skipped.size, checkedShape: true, checkedVisibility: true, checkedOrigins: true };
+              const entry = { id, root, base: before.base, changes, created: Date.now(), skipped: skipped.size, checkedShape: true, checkedVisibility: true, checkedOrigins: true, checkedIdentities: true };
               const previous: Entry[] = [];
               if (existsSync(this.path)) {
                 const { previous: older, ...last } = this.read();
@@ -248,6 +280,7 @@ export class WorkspaceHistory {
                   previous.push(item);
                 }
               }
+              mkdirSync(this.access.dir, { recursive: true, mode: 0o700 });
               savePrivate(this.path, { ...entry, previous });
               note(`已记录 ${changes.length} 个文件的改动，可用 /diff 查看，/undo 预览回退。`);
             }
@@ -316,11 +349,11 @@ export class WorkspaceHistory {
 
   undo(confirm = ""): string {
     const { root } = this.access;
-    const { id, base, changes, previous, skipped, checkedVisibility, checkedShape, checkedOrigins } = this.read();
+    const { id, base, changes, previous, skipped, checkedVisibility, checkedShape, checkedOrigins, checkedIdentities } = this.read();
     if (skipped && !checkedShape && changes.some(c => !c.before && c.path.includes("/"))) {
       throw Error("旧回退点含跳过的路径，无法排除文件与目录互换。请手动核对 /diff。");
     }
-    if ((!checkedVisibility || !checkedOrigins) && changes.some(c => !c.before)) {
+    if ((!checkedVisibility || !checkedOrigins || !checkedIdentities) && changes.some(c => !c.before)) {
       throw new Error("旧版回退点无法确认新增文件的来源，已禁止自动删除。请通过 /diff 核对后手动处理。");
     }
     if (!confirm) {
@@ -335,7 +368,7 @@ export class WorkspaceHistory {
     try {
       if (this.read().id !== id || baseState(root) !== base) throw new Error("回退点、分支或暂存区已变化，停止撤销。");
       for (const c of changes) {
-        if (!same(readFile(root, c.path), c.after)) throw new Error(`${c.path} 已再次修改，停止撤销。`);
+        if (!unchanged(root, c.path, c.after)) throw new Error(`${c.path} 已再次修改，停止撤销。`);
       }
       const additions = changes.filter(c => !c.before);
       if (additions.length) {

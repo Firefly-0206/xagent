@@ -20,9 +20,9 @@ xagent usage week
 交互终端用 `/team --preview 任务` 预览，Enter 执行，E 编辑，Esc 取消。预览在本机按文本分段估算分工和调用次数，不探测客户端，不写入任务，不消耗一次性授权。实际执行仍检查权限、隔离环境和助手状态。命令行预览后直接退出，不能同时传 `--allow-once`。要把选项作为正文发送，请放在 `--` 后。
 
 - `/budget` 查看最近一次任务，`/budget eco` 默认串行、不自动修复，跳过额外模型汇总，仍保留团队验收和本地结构化审查合并。`balanced` 是默认值，`quality` 在自动强度模式下提高推理强度。手动数值优先，`/budget reset` 恢复内置默认。
-- `/budget calls 6`、`/budget tokens 50000`、`/budget parallel 2`、`/budget fixes 1` 分别控制助手调用次数、已上报的输入与输出 Token 总数、最大并发和修复轮数。命令行对应 `--max-calls`、`--max-tokens`、`--parallel`、`--fixes`，策略用 `--budget`。调用及 Token 限额为 0 时不限。每个新任务或恢复操作独立计数。
+- `/budget calls 6`、`/budget tokens 50000`、`/budget parallel 2`、`/budget fixes 1` 分别控制助手调用次数、已上报的输入与输出 Token 总数、最大并发和修复轮数。命令行对应 `--max-calls`、`--max-tokens`、`--parallel`、`--fixes`，策略用 `--budget`。调用及 Token 限额为 0 时不限。每个新任务或恢复操作独立计数。恢复时，尚未完成的修复轮会占用一轮预算。设置 `/budget fixes 0` 会阻止这类修复继续写入。
 - 计数单位是 XAgent 调用一次助手适配器，客户端内部工具与重试无法单独限制。设置调用或 Token 上限后不主动挂载 XAgent 子代理。Token 在返回后统计，包含缓存输入，未知用量单列。达到上限后停止新调用，在途调用仍可能超额。团队任务可用 `/tasks` 查看进度，调整预算后按提示恢复。
-- `/auto` 在单助手任务中按可用性、已知额度、任务类别及历史表现选择。普通对话仍由主控负责。`/model auto` 在当前主控的本地目录已报告支持时优先选择 GPT-6.3 Astra 或 Gemini Helium，否则保留原配置。`/effort auto` 按任务和预算选强度。手动设置对应项可退出自动模式。交互调整仅当前会话有效，配置文件可设 `autoModel`、`autoEffort`，已有明确配置优先。
+- `/auto` 在单助手任务中按可用性、已知额度、任务类别及历史表现选择。普通对话仍由主控负责。`/model auto` 在当前主控的本地目录已报告支持时优先选择 GPT-6.3 Astra 或 Gemini Helium，否则保留原配置。`/effort auto` 按任务和预算选强度。也可以用 `/model codex auto` 或 `/effort agy auto` 对指定助手启用自动模式，不改动已保存的偏好。手动设置对应项可退出自动模式。交互调整仅当前会话有效，配置文件可设 `autoModel`、`autoEffort`，已有明确配置优先。
 - `/usage` 查看当前进程，`/usage today|week|month` 按本地日历统计所有项目（周一开始），`/usage project` 查看本项目累计。默认在 `~/.xagent/usage` 保存时间、项目标识、助手、耗时、成功状态和 Token 数，不含提示词、回答和文件内容。设置 `usageHistory: false` 停止后续记录，已有日志需自行清理。
 - 同一原生会话只同步相关记忆的变化，新会话保留完整相关记忆。用 `/memory stats` 查看统计，`/memory compact` 预览完全重复项，追加 `--confirm` 删除重复项。用 `xagent memory export` 向标准输出导出 JSON，注意其中包含项目资料。`contextLimits` 可设为 `{"codex":4000,"agy":3000}`，单独限制交接摘要字符数，上限为 `maxContextHandoffChars`。长回复可用 `/expand` 查看最近一次折叠的原文。
 
@@ -56,9 +56,9 @@ xagent models refresh
 
 ### 写入和恢复的安全限制
 
-同一 Git 工作区的根目录和子目录共用写锁，信任和历史仍按启动目录分别保存。若忽略、敏感或超限文件消失，同时出现来源不明的文件，XAgent 会保留之前的回退点。Windows 上只改变目录名大小写时，请手动核对并恢复目录名。旧版回退点如果包含无法核实来源的新增文件，仍可用 `/diff` 查看，但不会自动移除文件。
+同一 Git 工作区的根目录和子目录共用写锁，信任和历史仍按启动目录分别保存。若忽略、敏感或超限文件移入可撤销范围，或者原文件变为不可记录的文件而本轮还需覆盖或删除其他文件，XAgent 会保留之前的回退点并提示手动核查。只比对被排除文件的身份信息，不读取其正文。Windows 上只改变目录名大小写时，请手动核对并恢复目录名。旧版回退点如果包含无法核实来源的新增文件，仍可用 `/diff` 查看，但不会自动移除文件。
 
-团队任务会保留带有 `assume-unchanged` 或 `skip-worktree` 标记的检出目录。试合并使用已记录的提交，分支变化或差异内容无法完整展示时不自动通过验收。AGY Python 只读模式仅允许查看和搜索文件，不兼容该限制的 SDK 会停止运行。
+团队任务会保留带有 `assume-unchanged` 或 `skip-worktree` 标记的检出目录。试合并与验收结束时都会核对提交。分支变化、补丁含非 UTF-8 字节或差异无法完整展示时不自动通过验收。通过后建议的 `git merge` 使用已验收的提交哈希。AGY Python 只读模式仅允许查看和搜索文件，不兼容该限制的 SDK 会停止运行。若 Python SDK 不支持单独设置推理强度，请指定支持分档的模型，或使用 `/effort agy default`。
 
 ## 工作方式
 
@@ -88,12 +88,12 @@ xagent doctor
 - 卸载请运行 `npm uninstall -g @firefly26/xagent-cli`。
 - `xagent update --check` 查询 [GitHub 正式版](https://github.com/Firefly-0206/xagent/releases)，不会自动安装。
 
-### 从 GitHub 附件安装 v1.5.0（可选）
+### 从 GitHub 附件安装 v1.5.1（可选）
 
-从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.5.0) 下载 `firefly26-xagent-cli-1.5.0.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
+从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.5.1) 下载 `firefly26-xagent-cli-1.5.1.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
 
 ```bash
-npm install -g ./firefly26-xagent-cli-1.5.0.tgz
+npm install -g ./firefly26-xagent-cli-1.5.1.tgz
 xagent --version
 xagent --help
 xagent doctor

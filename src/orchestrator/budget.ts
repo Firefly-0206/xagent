@@ -57,10 +57,11 @@ export class TaskBudget {
     return !meter || ((!this.settings.calls || meter.calls < this.settings.calls) &&
       (!this.settings.tokens || meter.tokens < this.settings.tokens));
   }
-  async dispatch(id: AgentId, opts: RunTurnOptions, fn: () => Promise<RunTurnResult>): Promise<RunTurnResult> {
+  async dispatch(id: AgentId, opts: RunTurnOptions, fn: () => Promise<RunTurnResult>, preflight?: (queued: boolean) => string | undefined): Promise<RunTurnResult> {
     const meter = this.scope.getStore();
     if (!meter) return fn();
-    if (meter.active >= this.parallel) await new Promise<void>(resolve => meter.queue.push(resolve));
+    const queued = meter.active >= this.parallel;
+    if (queued) await new Promise<void>(resolve => meter.queue.push(resolve));
     else meter.active++;
     try {
       if (opts.signal?.aborted || !this.canStart()) {
@@ -69,6 +70,9 @@ export class TaskBudget {
         opts.onEvent?.({ type: "error", agent: id, message });
         return { agent: id, ok: false, notDispatched: true, error: message, text: "", thinking: "", toolCalls: [], durationMs: 0 };
       }
+      const unavailable = preflight?.(queued);
+      if (unavailable) return { agent:id, ok:false, notDispatched:true, error:unavailable,
+        text:"", thinking:"", toolCalls:[], durationMs:0 };
       meter.calls++;
       let result: RunTurnResult | undefined;
       try { result = await fn(); return result; }

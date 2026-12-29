@@ -127,6 +127,13 @@ async def run_daemon(
         elif resolved_model in ("gemini-helium", "gemini-4-neon", "gemini-4-hydrogen"):
             resolved_model += "-" + ("xhigh" if effort_level == "max" else effort_level)
 
+    if effort_level and not resolved_model.endswith(("-low", "-medium", "-high", "-xhigh")):
+        if "effort" in getattr(LocalAgentConfig, "model_fields", {}):
+            kwargs["effort"] = effort_level
+        else:
+            emit({"type": "error", "message": "当前 Python SDK 无法为默认或未分档模型设置推理强度，请指定分档模型或使用 /effort agy default。"})
+            return 1
+
     if resolved_model:
         kwargs["model"] = resolved_model
 

@@ -73,8 +73,8 @@ export function createHeadlessPrinter() {
         const label = res.modelUsed?.startsWith("xagent") ? res.modelUsed : AGENT_META[res.agent].name;
         console.log(chalk.bold(`\n● ${tag ? `[${terminalText(tag)}] ` : ""}${terminalText(label)}`));
         if (res.ok) console.log(terminalText(res.text));
-        else if (tag === "team-verify") {
-          console.error(chalk.red(terminalText(res.error || res.text || "验收未通过")));
+        else {
+          console.error(chalk.red(terminalText(res.error || res.text || (tag === "team-verify" ? "验收未通过" : "执行失败"))));
         }
       }
       if (!res.usage) return;

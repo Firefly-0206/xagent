@@ -650,3 +650,42 @@ it.each([
   expect(result.text).toContain("partial");
   expect(result.error).toContain("完成事件");
 });
+
+it.each(['{"summary":"cut off",', '```json\n{"summary":"cut off",\n```',
+  '{"summary":"x","findings":[{"file":"x","line":1,"title":" ","detail":"","suggestion":"","severity":"HIGH"}]}'
+])("rejects incomplete review text %s", async text => {
+  const engine = new OrchestratorEngine({cwd:process.cwd(),config:{...config,enabledAgents:["claude"]},providers:{
+    claude:provider("claude",()=>({text})),codex:provider("codex",()=>({})),agy:provider("agy",()=>({})),
+  }});
+  expect((await engine.runCrossReview("test"))[0]).toMatchObject({ok:false,error:expect.stringContaining("不完整")});
+});
+
+it.each([["Bash",true],["Read",false]])("distinguishes recovered commands from denied reads: %s", async (toolName,ok) => {
+  const prior = [{toolName:String(toolName),detail:"blocked"}];
+  const engine = new OrchestratorEngine({cwd:process.cwd(),config:{...config,enabledAgents:["agy"]},providers:{
+    claude:provider("claude",()=>({})),codex:provider("codex",()=>({})),
+    agy:provider("agy",()=>({text:'{"summary":"recovered","findings":[]}',priorPermissionDenials:prior,permissionDenials:prior})),
+  }});
+  expect((await engine.runCrossReview("test"))[0].ok).toBe(ok);
+});
+
+it("resumes the last successful Codex thread after a failed completed turn",async () => {
+  const adapter = new CodexAdapter();
+  const send = async (id:string,code:number) => {
+    scriptedLines = [JSON.stringify({type:"thread.started",thread_id:id}),
+      JSON.stringify({type:"item.completed",item:{type:"agent_message",id:"m",text:"ok"}}),'{"type":"turn.completed"}'];
+    exitCode = code;
+    return adapter.runTurn({prompt:"test",cwd:".",mode:"readonly"});
+  };
+  expect((await send("good",0)).ok).toBe(true);
+  expect((await send("bad",7)).ok).toBe(false);
+  expect(adapter.getSessionId()).toBe("good");
+  await send("good",0);
+  expect(spawned.at(-1)?.args).toContain("good");
+});
+
+it("does not turn AGY banners into an answer",async () => {
+  scriptedLines=["Loading…",'{"event":"result","result":{"status":"SUCCESS","response":""}}'];
+  const res=await new AntigravityAdapter().runTurn({prompt:"test",cwd:".",mode:"readonly",freshSession:true});
+  expect(res.text).toBe("");
+});

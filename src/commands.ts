@@ -129,7 +129,7 @@ export const MENTION_SUGGESTIONS = [
   { token: "@claude:fable ", description: "本轮指定 Claude Fable 5.2 执行" },
   { token: "@codex ", description: "本轮指定由官方 OpenAI Codex 执行" },
   { token: "@codex:6.3astra ", description: "本轮指定 Codex GPT-6.3 Astra 执行" },
-  { token: "@codex:astra ", description: "本轮指定 Codex GPT-6 Astra 执行" },
+  { token: "@codex:astra ", description: "本轮指定 Codex GPT-6.2 Astra 执行" },
   { token: "@agy ", description: "本轮指定由官方 Google Antigravity 执行" },
   { token: "@agy:helium ", description: "本轮指定 Gemini Helium 执行" },
   { token: "@agy:carbon ", description: "本轮指定 Antigravity Gemini 4 Carbon 执行" },
@@ -140,7 +140,8 @@ export const MENTION_SUGGESTIONS = [
 export function matchSuggestions(input: string, enabled?: readonly string[]): Array<{ label: string; desc: string }> {
   if (input.startsWith("/") && !input.includes(" ")) {
     const q = input.toLowerCase();
-    const exact = SLASH_COMMANDS.filter(c => c.command.startsWith(q));
+    const exact = SLASH_COMMANDS.filter(c => c.command.startsWith(q))
+      .sort((a,b) => Number(b.command === q) - Number(a.command === q));
     return (exact.length ? exact : SLASH_COMMANDS.filter(c => {
       let index = 0;
       for (const ch of c.command) if (ch === q[index]) index++;

@@ -258,6 +258,9 @@ describe("/team fix round", () => {
     expect(await start().resumeTeamWorkflow("retry")).toBe(false);
     expect(await start({ defaultMode: "readonly" }).resumeTeamWorkflow("resume")).toBe(false);
     expect(await start({ useWorktreeForTeam: true }).resumeTeamWorkflow("resume")).toBe(false);
+    const before = [reviews,writes,fixes];
+    expect(await start({budget:{fixes:0}}).resumeTeamWorkflow("resume")).toBe(false);
+    expect([reviews,writes,fixes]).toEqual(before);
     expect(await start().resumeTeamWorkflow("resume")).toBe(true);
     expect([reviews, writes, fixes]).toEqual([2, 4, 2]);
   }, 30000);

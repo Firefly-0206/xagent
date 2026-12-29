@@ -38,7 +38,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
 
   return (
     <Box flexDirection="column">
-      <Static items={items}>
+      <Static key={items[0]?.id} items={items}>
         {(item) => <CompletedTimelineItem key={item.id} item={item} />}
       </Static>
 
@@ -162,10 +162,10 @@ const CompletedTimelineItem: React.FC<{ item: TimelineItem }> = ({ item }) => {
         {durationLabel ? <Text dimColor> · {durationLabel}</Text> : null}
         {item.usage ? <Text dimColor> · {formatUsage(item.usage)}</Text> : null}
         {item.toolCalls && item.toolCalls.length > 0 ? (
-          <Text dimColor> · {item.toolCalls.length} 次工具调用</Text>
+          <Text dimColor> · {item.toolCount ?? item.toolCalls.length} 次工具调用</Text>
         ) : null}
-        {item.toolCalls && item.toolCalls.some((tc) => tc.isError) ? (
-          <Text color="red"> · {item.toolCalls.filter((tc) => tc.isError).length} 次失败</Text>
+        {(item.toolErrors ?? 0) > 0 ? (
+          <Text color="red"> · {item.toolErrors} 次失败</Text>
         ) : null}
       </Box>
 

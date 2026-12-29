@@ -1,3 +1,8 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { usageHistory } from "../src/orchestrator/usage-history.js";
+import { vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it } from "vitest";
@@ -636,12 +641,20 @@ it("reports permission denials as failed MCP writes", async () => {
   await Promise.all([server.connect(b), client.connect(a)]);
   try {
     const task = { agent: "claude", task: "mock", mode: "write" };
+    const root = mkdtempSync(join(tmpdir(),"xa-mcp-usage-"));
+    vi.stubEnv("XAGENT_USAGE_DIR",root);
+    try {
     for (const name of ["delegate_to_subagent", "parallel_subagents"]) {
       const args = name === "parallel_subagents" ? { subtasks: [task, task] } : task;
       const result = await client.callTool({ name, arguments: args });
       expect(result.isError).toBe(true);
       expect(JSON.stringify(result.content)).toContain("被拒绝");
+      const blank={...task,task:"   "};
+      const rejected=await client.callTool({name,arguments:name==="parallel_subagents"?{subtasks:[task,blank]}:blank});
+      expect(rejected.isError).toBe(true);
     }
+    expect(usageHistory(process.cwd(),"project")).toContain("合计 · 3 次 · 用量未知 · 未上报 3 次 · 失败 3 次");
+    } finally { vi.unstubAllEnvs(); rmSync(root,{recursive:true,force:true}); }
   } finally { await client.close(); await server.close(); }
 });
 
@@ -699,4 +712,20 @@ it("passes max through when a Codex model advertises it", () => {
     expect(buildCodexExecArgs({ mode: "readonly", model: "test-native-max", effort: "max" }))
       .toContain('model_reasoning_effort="max"');
   } finally { MODEL_CATALOG.codex.pop(); }
+});
+
+it("does not stream a second copy of the final paragraph", () => {
+  const output:string[]=[];
+  const emit=(e:import("../src/types.js").StreamEvent) => { if(e.type==="text") output.push(e.text); };
+  const claude=createClaudeParserState();
+  const agy=createAgyCliParserState();
+  for (const text of ["intro","answer"]) {
+    parseClaudeJsonLine(JSON.stringify({type:"assistant",message:{content:[{type:"text",text}]}}),claude,emit);
+    parseAgyJsonLine(JSON.stringify({event:"step_update",text_delta:text}),agy,emit);
+  }
+  parseClaudeJsonLine('{"type":"result","result":"answer"}',claude,emit);
+  parseAgyJsonLine('{"event":"result","result":{"response":"answer"}}',agy,emit);
+  expect(claude.fullText).toBe("answer");
+  expect(agy.fullText).toBe("answer");
+  expect(output.join("").match(/answer/g)).toHaveLength(2);
 });

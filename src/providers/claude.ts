@@ -222,7 +222,8 @@ export function parseClaudeJsonLine(
       return;
     }
     if (typeof obj.result === "string" && obj.result.trim() && obj.result !== state.fullText) {
-      const delta = obj.result.startsWith(state.fullText) ? obj.result.slice(state.fullText.length) : "\n\n" + obj.result;
+      const delta = state.fullText.trimEnd().endsWith(obj.result.trimEnd()) ? "" :
+        obj.result.startsWith(state.fullText) ? obj.result.slice(state.fullText.length) : "\n\n" + obj.result;
       state.fullText = obj.result;
       if (delta) emit?.({ type: "text", agent: "claude", text: delta });
     }

@@ -498,9 +498,6 @@ export class CodexAdapter implements ProviderAdapter {
       });
 
       const durationMs = Date.now() - startTime;
-      if (state.completed && state.threadId && !options.freshSession) {
-        this.threadId = state.threadId;
-      }
 
       if (outcome.aborted) {
         return {
@@ -512,7 +509,7 @@ export class CodexAdapter implements ProviderAdapter {
           toolCalls: state.toolCalls,
           permissionDenials: state.permissionDenials,
           usage: state.usage,
-          sessionId: state.threadId ?? this.threadId,
+          sessionId: options.freshSession ? undefined : this.threadId,
           durationMs,
           error: "已取消执行",
         };
@@ -535,12 +532,15 @@ export class CodexAdapter implements ProviderAdapter {
           toolCalls: state.toolCalls,
           permissionDenials: state.permissionDenials,
           usage: state.usage,
-          sessionId: state.threadId ?? this.threadId,
+          sessionId: options.freshSession ? undefined : this.threadId,
           durationMs,
           error: errMsg,
         };
       }
 
+      if (state.threadId && !options.freshSession && !options.signal?.aborted) {
+        this.threadId = state.threadId;
+      }
       options.onEvent?.({
         type: "done",
         agent: "codex",

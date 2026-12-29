@@ -35,7 +35,6 @@ import {
   type AgyQuotaGroup,
   type AgyQuotaWindow,
 } from "./quota.js";
-import { firstLine } from "./tool-summary.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BRIDGE_SCRIPT_PATH = resolve(__dirname, "../../bridges/antigravity_bridge.py");
@@ -284,12 +283,12 @@ export class AntigravityAdapter implements ProviderAdapter {
         timeout: 6000,
         windowsHide: true,
       });
-      const firstLine = (res.stdout || "").trim().split(/\r?\n/)[0];
-      if (firstLine) {
-        const parsed = JSON.parse(firstLine) as { ok?: boolean; version?: string };
-        if (parsed.ok) {
-          return { ok: true, version: parsed.version };
-        }
+      if (res.status !== 0) return { ok: false };
+      for (const line of res.stdout.split(/\r?\n/)) {
+        try {
+          const event = JSON.parse(line);
+          if (event?.type === "health") return { ok: event.ok === true, version: event.version };
+        } catch { /* SDK startup banner */ }
       }
     } catch {
       // ignore
