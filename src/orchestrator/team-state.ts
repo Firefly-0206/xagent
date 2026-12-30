@@ -46,6 +46,7 @@ const checkpoint = z.object({
     baseSha: commit,
     tip: commit.optional(),
     inherited: commit.optional(),
+    retained: z.boolean().optional(),
     finalized: z.boolean().optional(),
   })),
   replies: z.record(z.string(), z.string()),
@@ -180,7 +181,7 @@ export class TeamStore {
     return state;
   }
 
-  async run(state: TeamState, fn: () => Promise<boolean>, signal?: AbortSignal, pauseReason?: () => string | undefined): Promise<boolean> {
+  async run(state: TeamState, fn: () => Promise<boolean>, signal?: AbortSignal, pauseReason?: () => string | undefined, onCreated?: () => void): Promise<boolean> {
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const release = acquireTaskLock(this.dir, state.id);
     try {
@@ -191,6 +192,12 @@ export class TeamStore {
       state.status = "running";
       state.reason = undefined;
       this.save(state);
+      // The task is locked and durable before the plan can point at it. A
+      // competing launch that lost the plan CAS must leave no resumable copy.
+      if (onCreated) {
+        try { onCreated(); }
+        catch (error) { unlinkSync(join(this.dir,state.id + ".json")); throw error; }
+      }
       let ok = false;
       try {
         ok = await fn();

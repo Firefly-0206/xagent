@@ -1,3 +1,4 @@
+import { resolveAgyCliModelFlag } from "../models.js";
 import { Sessions } from "./sessions.js";
 import { loadPlan, managePlan, plans, showPlan, type SavedPlan } from "./plans.js";
 import { recordId } from "./records.js";
@@ -397,7 +398,9 @@ export class OrchestratorEngine {
 
   private selectedModel(id: AgentId) {
     const auto = this.automatic.model.has(id) ? discoverDefault(id) : undefined;
-    return auto ?? this.providers[id].getModel() ?? "default";
+    const model = auto ?? this.providers[id].getModel();
+    if (id === "agy" && model) return resolveAgyCliModelFlag(model, this.providers[id].getEffort()).modelArg ?? model;
+    return model ?? "default";
   }
 
   private async teamCandidate(id: AgentId): Promise<Candidate> {
@@ -407,7 +410,7 @@ export class OrchestratorEngine {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const remaining = await Promise.race([
-        provider.getRemainingQuotaPct(),
+        provider.getRemainingQuotaPct(model === "default" ? undefined : model),
         new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 2500); }),
       ]);
       if (remaining !== undefined && remaining >= 0 && remaining <= 100) return { id, model, remaining };
@@ -846,11 +849,11 @@ export class OrchestratorEngine {
     }, opts => this.providers[planner].runTurn(opts));
   }
 
-  public async planCommand(task: string, callbacks?: OrchestratorCallbacks, signal?: AbortSignal):
+  public async planCommand(task: string, callbacks?: OrchestratorCallbacks, signal?: AbortSignal, literal = false):
       Promise<{ content: string; pending?: string }> {
-    const local = managePlan(this.cwd,task);
+    const local = literal ? undefined : managePlan(this.cwd,task);
     if (local) return local;
-    if (!this.budget.active) return this.budget.run(() => this.planCommand(task,callbacks,signal));
+    if (!this.budget.active) return this.budget.run(() => this.planCommand(task,callbacks,signal,literal));
     const agents = await this.getAvailableAgents(callbacks,"team-plan");
     if (!agents.length || signal?.aborted) throw Error("规划已取消或没有可用助手。");
     const preferred = this.config.roles?.planner ?? this.leadAgent;
@@ -937,7 +940,7 @@ export class OrchestratorEngine {
         state.selectedAgents = saved.agents;
         state.planner = saved.planner;
         state.phase = "开发";
-        plans(this.cwd).save({ ...saved, started: state.id });
+
       }
       const ok = await store.run(state, async () => {
         callbacks?.onTeamEvent?.({ type: "start", id: state.id, isolated: state.isolated, resumed: !!restore, round: state.round });
@@ -968,7 +971,8 @@ export class OrchestratorEngine {
           tick();
           callbacks?.onSystemNote?.(describeStats(stats), "team");
         }
-      }, signal, () => this.budget.blocked ? "任务达到预算上限，请调整 /budget 后恢复。" : undefined);
+      }, signal, () => this.budget.blocked ? "任务达到预算上限，请调整 /budget 后恢复。" : undefined,
+        saved ? () => plans(this.cwd).save({ ...saved!, started: state.id }) : undefined);
       if (!ok && this.budget.blocked) callbacks?.onSystemNote?.("已暂停，请调整 /budget 后恢复。", "team");
       callbacks?.onSystemNote?.(ok ? "任务已完成 " + state.id : "已保存进度，可执行 /resume " + state.id, "team");
       if (state.isolated && state.branches.length) {
@@ -1068,7 +1072,7 @@ export class OrchestratorEngine {
       for (const sub of state.plan.subtasks) {
         if (state.replies["exec:" + sub.id]?.trim()) continue;
         if (scheduler) scheduler.assign(sub, true);
-        else if (!available.includes(sub.assignee)) sub.assignee = available[0];
+        else if (!available.includes(sub.assignee)) throw Error(sub.assignee + " 不可用，智能调度已关闭，未改派 " + sub.id);
       }
       store.save(state);
     }
@@ -1310,11 +1314,11 @@ export class OrchestratorEngine {
       options.prompt += "\n你正在接手已有的任务，请先检查工作区已有修改，保留已完成的部分，不重复执行。";
       return true;
     };
-    if (!scheduler && !this.participants().includes(sub.assignee)) {
-      const next = (await this.getAvailableAgents())[0];
-      if (!next) throw Error("没有可用助手接手 " + sub.id);
-      sub.assignee = next;
-      store.save(state);
+    if (!scheduler && (!this.participants().includes(sub.assignee) || blocked().has(sub.assignee))) {
+      state.reason = sub.assignee + " 当前不可用或额度耗尽，智能调度已关闭，未改派 " + sub.id;
+      callbacks?.onSystemNote?.(state.reason, "team-scheduler");
+      callbacks?.onTeamEvent?.({ type: "step", id: sub.id, agent: sub.assignee, state: "阻塞" });
+      return { agent: sub.assignee, ok:false, notDispatched:true, text:"", error:state.reason, thinking:"", toolCalls:[], durationMs:0 };
     }
     if (scheduler && (!scheduler.candidates.some(c => c.id === sub.assignee) || blocked().has(sub.assignee))) {
       if (!replace("原执行端不可用")) {
@@ -1327,6 +1331,8 @@ export class OrchestratorEngine {
       const agent = sub.assignee;
       const provider = this.providers[agent];
       const model = this.selectedModel(agent);
+      if (kind === "exec") callbacks?.onSystemNote?.(
+        `→ 派发子任务 [${sub.id}] "${sub.title}" 给 ${AGENT_META[agent].name}...`, "team-exec");
       const emit = callbacks?.onTeamEvent;
       emit?.({ type: "step", id: sub.id, agent, state: kind === "fix" ? "修复" : "开发" });
       let result: RunTurnResult;
@@ -1385,10 +1391,7 @@ export class OrchestratorEngine {
         callbacks?.onSystemNote?.(sub.id + " 因前置任务未完成而阻塞", "team");
         continue;
       }
-      callbacks?.onSystemNote?.(
-        `→ 派发子任务 [${sub.id}] "${sub.title}" 给 ${AGENT_META[sub.assignee].name}...`,
-        "team-exec"
-      );
+
       const priorNotes =
         executionSummaries.length > 0
           ? `前置子任务完成情况：\n${executionSummaries.join("\n\n")}`
@@ -1547,7 +1550,7 @@ export class OrchestratorEngine {
         callbacks?.onTeamEvent?.({ type: "check", command });
       };
       const report = await this.worktrees.integrate(
-        finalized, cwd => checkIntegration(cwd, note, signal, onCommand), signal
+        finalized, (cwd,pristine) => checkIntegration(cwd, note, signal, onCommand, pristine), signal
       );
       callbacks?.onTeamEvent?.({
         type: "integration",
@@ -1674,6 +1677,8 @@ export class OrchestratorEngine {
       }
       let reason = "";
       if (!this.worktrees.removeLease(lease, passed && !fin.hasChanges, false, message => { reason = message; })) {
+        const record = state.branches.find(b => b.sub === subId);
+        if (record && passed && !fin.hasChanges) record.retained = true;
         leftOnDisk.push(`\`${lease.path}\`（分支 \`${lease.branchName}\`）${reason}`);
       }
       if (fin.hasChanges && fin.tip) kept.push(fin.tip);

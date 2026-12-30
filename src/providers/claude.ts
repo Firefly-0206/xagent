@@ -1,3 +1,4 @@
+import { uniqueJson } from "./structured.js";
 import { ProjectAccess } from "../project-access.js";
 import { inferExtraWritableDirs, resolveClaudeBinary } from "../config.js";
 import {
@@ -91,6 +92,9 @@ export function parseClaudeJsonLine(
   let obj: Record<string, unknown>;
   try {
     obj = JSON.parse(line) as Record<string, unknown>;
+    if (line.includes("structured_") || line.includes("output_json") || line.includes('"json"')) {
+      try { uniqueJson(line); } catch { state.errorMessage = "结构化回复含重复字段，已拒绝。"; return; }
+    }
     if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
   } catch {
     return;
@@ -461,7 +465,7 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
       });
 
       const durationMs = Date.now() - startTime;
-      if (state.completed && state.sessionId && !options.freshSession && !state.errorMessage && outcome.exitCode === 0) {
+      if (state.fullText.trim() && !outcome.aborted && !options.signal?.aborted && state.completed && state.sessionId && !options.freshSession && !state.errorMessage && outcome.exitCode === 0) {
         this.sessionId = state.sessionId;
       }
 

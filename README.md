@@ -8,6 +8,14 @@
 - **OpenAI Codex**（复用本地 ChatGPT Plus / Pro 订阅额度）
 - **Google Antigravity**（复用本地 Antigravity 订阅额度，支持官方 `google-antigravity` Python SDK 与 `agy` CLI）
 
+## v1.6.1 安全与兼容性说明
+
+- `/undo` 预览列出所有路径。确认时会复查 Git 索引标记和暂存状态，在工作区外保存即将被覆盖或移除的文件，校验副本后才执行撤销。旧版回退点缺少新索引信息时请通过 `/diff` 核对并手动恢复。
+- 撤销成功后会显示恢复目录，位于 `~/.xagent/projects/<项目标识>/undo-<回退点ID>-<随机后缀>/`。按 `manifest.json` 的路径和文件名对照表，将需要的 `.bak` 复制到安全位置再恢复。副本为明文，可能含敏感内容，独立于十轮回退历史，请在确认无需恢复后手动清理。
+- 让助手规划一段以管理动作开头的文字时，用 `/plan -- run tests` 或 `xagent plan -- "delete old files"`。分隔符后的文字只用于生成草案。直接输入的管理命令需要完整参数。
+- 验收发现截断的修订、重复字段或无效结构化结果时停止交付。启用团队检查后，任一检查命令改写已跟踪文件或暂存区都会阻止验收。关闭智能调度时，原执行者不可用会阻塞对应步骤。
+- AGY Python 桥通过标准输入接收长上下文。终端括号粘贴的内容可先编辑再按回车。仅排查问题时可直接指定 `xagent ask --mode readonly`。
+
 ## 从计划到交付（v1.6.0）
 
 ```text
@@ -122,12 +130,12 @@ xagent doctor
 - 卸载请运行 `npm uninstall -g @firefly26/xagent-cli`。
 - `xagent update --check` 查询 [GitHub 正式版](https://github.com/Firefly-0206/xagent/releases)，不会自动安装。
 
-### 从 GitHub 附件安装 v1.6.0（可选）
+### 从 GitHub 附件安装 v1.6.1（可选）
 
-从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.6.0) 下载 `firefly26-xagent-cli-1.6.0.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
+从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.6.1) 下载 `firefly26-xagent-cli-1.6.1.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
 
 ```bash
-npm install -g ./firefly26-xagent-cli-1.6.0.tgz
+npm install -g ./firefly26-xagent-cli-1.6.1.tgz
 xagent --version
 xagent --help
 xagent doctor

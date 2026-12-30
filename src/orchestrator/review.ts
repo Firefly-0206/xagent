@@ -83,6 +83,7 @@ function titleGrams(title: string): string[] {
 
 /** Dice coefficient of title bigrams, 0..1. */
 export function titleSimilarity(a: string, b: string): number {
+  if (!a.trim() || !b.trim()) return 0;
   const A = titleGrams(a);
   const B = titleGrams(b);
   if (A.length === 0 || B.length === 0) {

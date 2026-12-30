@@ -49,6 +49,13 @@ export function mergeTeam(access: ProjectAccess, args: string[], writable: boole
       const ancestors = new Set(changed.flatMap(p => p.split("/").slice(1).map((_,i) => p.split("/").slice(0,i+1).join("/"))));
       if (ignored.some(p => ancestors.has(p) || p.split("/").some((_,i) => paths.has(p.split("/").slice(0,i+1).join("/")))))
         throw Error("合并可能覆盖被忽略的文件，已停止。");
+      const refs = new Map(git("for-each-ref","--format=%(refname) %(objectname)","refs/heads/xagent/")
+        .split("\n").map(line => line.split(" ") as [string,string]));
+      for (const b of task.branches) {
+        if (b.tip) continue;
+        const ref = refs.get("refs/heads/xagent/" + b.id);
+        if ((ref || b.retained) && ref !== base) throw Error("原无改动任务分支已变化，需重新验收。");
+      }
       for (const b of tips) {
         if (git("rev-parse", "--verify", "refs/heads/xagent/" + b.id) !== b.tip)
           throw Error("任务分支已变化，需重新验收。");

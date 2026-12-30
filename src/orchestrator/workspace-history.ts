@@ -37,11 +37,17 @@ function git(cwd: string, args: string[], diff = false): string {
   return result.stdout;
 }
 
+// -v covers skip-worktree / assume-unchanged. Cached diff also distinguishes
+// intent-to-add from a staged empty blob with the very same object ID.
+const indexArgs = ["ls-files", "--stage", "-v", "-z", "--", "."];
+const stagedArgs = ["diff", "--cached", "--ita-invisible-in-index", "--no-renames", "--no-ext-diff",
+  "--no-textconv", "--raw", "--no-abbrev", "-z", "HEAD", "--", "."];
+
 function baseState(root: string): string {
   return createHash("sha256")
     .update(git(root, ["rev-parse", "--abbrev-ref", "HEAD"]))
     .update(git(root, ["rev-parse", "--verify", "HEAD"]))
-    .update(git(root, ["ls-files", "--stage", "-z", "--", "."])).digest("hex");
+    .update(git(root, indexArgs)).update(git(root, stagedArgs)).digest("hex");
 }
 
 function safePath(root: string, path: string): string {
@@ -87,15 +93,15 @@ async function snapshot(root: string, captureOrigins = false): Promise<Snapshot>
   // Even on a non-repository, wait for every process to release its working directory.
   const results = await Promise.allSettled([
     run("rev-parse", "--abbrev-ref", "HEAD"), run("rev-parse", "--verify", "HEAD"),
-    run("ls-files", "--stage", "-z", "--", "."),
+    run(...indexArgs), run(...stagedArgs),
     run("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."),
     run("ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", "."),
   ]);
-  const [branch, head, index, paths, ignored] = results.map(result => {
+  const [branch, head, index, staged, paths, ignored] = results.map(result => {
     if (result.status === "rejected") throw new Error("Git 无法读取工作区或文件清单过大。");
     return result.value;
   });
-  const base = createHash("sha256").update(branch).update(head).update(index).digest("hex");
+  const base = createHash("sha256").update(branch).update(head).update(index).update(staged).digest("hex");
   const files = new Map<string, FileState>();
   const skipped = new Set<string>();
   const excluded = new Set<string>();
@@ -357,7 +363,8 @@ export class WorkspaceHistory {
       throw new Error("旧版回退点无法确认新增文件的来源，已禁止自动删除。请通过 /diff 核对后手动处理。");
     }
     if (!confirm) {
-      return display([`将恢复以下 ${changes.length} 个文件到本轮开始时的内容。执行期间的手动编辑也会被撤销。`,
+      return stripVTControlCharacters([`将恢复以下 ${changes.length} 个文件到本轮开始时的内容。执行期间的手动编辑也会被撤销。`,
+        "撤销前会在项目外保存将被移除或覆盖的内容，完成后显示恢复目录。",
         ...(skipped ? [`此回退点未包含 ${skipped} 个链接、子模块或大文件。`] : []),
         ...changes.map(c => c.original ? `恢复 ${c.path} → ${c.original}` : (c.before ? "恢复 " : "移除新增 ") + c.path)].join("\n")) +
         `\n确认请执行 /undo --confirm ${id} 或 xagent undo --confirm ${id}`;
@@ -374,6 +381,23 @@ export class WorkspaceHistory {
       if (additions.length) {
         const ignored = new Set(git(root, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", "."]).split("\0").map(key));
         if (additions.some(c => ignored.has(key(c.path)))) throw Error("文件已被忽略，无法安全撤销。");
+      }
+      // A new path can be the only copy of an ignored or out-of-scope file.
+      // Keep its verified bytes even after popping the undo journal.
+      const affected = changes.filter(c => c.after);
+      let recovery: string | undefined;
+      if (affected.length) {
+        recovery = join(this.access.dir, "undo-" + id + "-" + randomBytes(6).toString("hex"));
+        mkdirSync(recovery, { mode: 0o700 });
+        const manifest = affected.map((c,i) => {
+          const name = String(i + 1) + ".bak";
+          const bytes = Buffer.from(c.after!.bytes,"base64");
+          const path = join(recovery!,name);
+          writeFileSync(path,bytes,{ mode: 0o600, flag: "wx", flush: true });
+          if (!readFileSync(path).equals(bytes)) throw Error("撤销备份校验失败，未修改工作区。");
+          return { name, path: c.path, mode: c.after!.mode };
+        });
+        savePrivate(join(recovery,"manifest.json"),manifest,true);
       }
       this.access.consumeWrite();
       const restored: typeof changes = [];
@@ -393,7 +417,8 @@ export class WorkspaceHistory {
         if (failed.length) throw new Error(`回退未完成，请检查 ${failed.join(", ")}，备份位于 ${this.path}`);
         throw err;
       }
-      return `已撤销 ${id}，恢复 ${changes.length} 个文件。Git 暂存区和提交未改变。`;
+      return `已撤销 ${id}，恢复 ${changes.length} 个文件。Git 暂存区和提交未改变。` +
+        (recovery ? "\n恢复目录 " + recovery + "（按 manifest.json 对照 .bak 文件，确认后可手动清理）" : "");
     } finally { release(); }
   }
 }

@@ -84,6 +84,8 @@ export function runGit(cwd: string, args: string[], patch = false): { ok: boolea
 }
 
 export function detectGitBranch(cwd: string): string | undefined {
+  const ref = runGit(cwd, ["symbolic-ref", "--quiet", "HEAD"]);
+  if (ref.ok && ref.stdout.startsWith("refs/heads/")) return ref.stdout.slice("refs/heads/".length);
   const res = runGit(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
   if (res.ok && res.stdout) return res.stdout;
   const unborn = runGit(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
@@ -169,7 +171,7 @@ export class WorktreeManager {
   /** Rehearse the exact merge order printed at handoff, starting from the planning baseline. */
   public async integrate(
     changes: FinalizedLease[],
-    check: (cwd: string) => Promise<IntegrationResult>,
+    check: (cwd: string, pristine: () => boolean) => Promise<IntegrationResult>,
     signal?: AbortSignal
   ): Promise<IntegrationResult> {
     if (changes.some((fin) => fin.error)) return { ok: false, message: "提交失败，无法验证完整改动。" };
@@ -194,7 +196,11 @@ export class WorktreeManager {
       }
       const head = runGit(temp.path, ["rev-parse", "--verify", "HEAD"]);
       if (!head.ok) return { ok: false, message: "无法读取试合并提交。" };
-      const result = await check(temp.path);
+      const pristine = () => !this.hiddenIndex(temp.path) &&
+        runGit(temp.path, ["diff", "--quiet", "--no-ext-diff", "--ignore-submodules=none", head.stdout, "--"]).ok &&
+        runGit(temp.path, ["diff", "--cached", "--quiet", "--no-ext-diff", head.stdout, "--"]).ok;
+      const result = await check(temp.path, pristine);
+      if (result.ok && !pristine()) return { ...result, ok:false, message:"集成检查改变了已跟踪文件或索引，无法交付。" };
       if (head.stdout !== runGit(temp.path, ["rev-parse", "--verify", "HEAD"]).stdout)
         return { ok: false, message: "检查期间试合并提交发生变化。" };
       if (result.ok) result.verifiedHead = head.stdout;

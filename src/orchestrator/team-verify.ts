@@ -107,7 +107,7 @@ export function extractTeamVerdict(
   subtasks: TeamSubtask[]
 ): TeamVerdict | undefined {
   const fromStructured = parseTeamVerdict(structured, subtasks);
-  if (fromStructured) return fromStructured;
+  if (structured != null) return fromStructured;
   return parseTeamVerdict(parseJsonLoose(text), subtasks);
 }
 

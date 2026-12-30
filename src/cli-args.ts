@@ -117,7 +117,9 @@ export function parseCli(argv: string[], piped = false) {
       }
     } catch (e) { throw new UsageError((e as Error).message); }
   }
+  const literalPlan = input[0] === "plan" && input[1] === "--";
   const parsed = parseCommand(input, piped);
+  if (literalPlan && (!parsed.args.join(" ").trim() || once)) throw new UsageError("plan -- 后需要只读规划正文。");
   if (once && parsed.sub === "plan" && !/^run [a-f0-9]{12}$/.test(parsed.args.join(" ")))
     throw new UsageError("仅 plan run <ID> 可使用 --allow-once。");
   if (once && parsed.sub === "undo" && parsed.args[0] !== "--confirm") {
@@ -126,13 +128,18 @@ export function parseCli(argv: string[], piped = false) {
   if (once && parsed.ask?.mode === "readonly") throw new UsageError("只读模式不能与 --allow-once 同时使用。");
   if (parsed.sub === "team-clean" && (preview || Object.keys(overrides).length)) throw new UsageError("清理不支持预览任务或预算选项。");
   if ((parsed.sub === "usage" && (parsed.args.length > 1 || parsed.args.some(v => !["today","week","month","project"].includes(v)))) || (parsed.sub === "budget" && parsed.args.length)) throw new UsageError("用法：xagent usage [today|week|month|project] 或 xagent budget");
-  return { ...parsed, once, preview, selection, budget: budget.data };
+  return { ...parsed, literalPlan, once, preview, selection, budget: budget.data };
 }
 
 function parseCommand(argv: string[], piped: boolean) {
   const [sub, ...args] = argv;
   if (sub !== undefined && !commands.includes(sub)) throw new UsageError(`未知命令 ${sub}，请运行 xagent --help。`);
-  if (sub === "merge") return { sub, args };
+  if (sub === "merge") {
+    if (!/^[a-f0-9]{12}$/.test(args[0]) || !(args.length === 1 || args.length === 2 && args[1] === "--preview" ||
+        args.length === 3 && args[1] === "--confirm" && /^[a-f0-9]{12}$/.test(args[2])))
+      throw new UsageError("用法：xagent merge <任务ID> [--preview | --confirm 确认码]");
+    return { sub, args };
+  }
   if (sub === "ask") return { sub, args, ask: parseAsk(args, piped) };
   if (sub === "team" && cleanCommand(args)) {
     if (args.length !== 1 && (args.length !== 3 || args[1] !== "--confirm" || !/^[a-f0-9]{12}$/.test(args[2]))) {

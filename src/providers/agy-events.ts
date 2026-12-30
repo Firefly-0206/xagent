@@ -1,3 +1,4 @@
+import { uniqueJson } from "./structured.js";
 import type { RunTurnResult, PermissionMode, PermissionDenial, StreamEvent, ToolCallRecord, TurnUsage } from "../types.js";
 import { firstLine, markToolCallFailed } from "./tool-summary.js";
 import { agyUsage } from "./usage.js";
@@ -153,6 +154,9 @@ export function parseAgyJsonLine(
   let obj: Record<string, unknown>;
   try {
     obj = JSON.parse(line) as Record<string, unknown>;
+    if (line.includes("structured_") || line.includes("output_json") || line.includes('"json"')) {
+      try { uniqueJson(line); } catch { state.errorMessage = "结构化回复含重复字段，已拒绝。"; return; }
+    }
     if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
   } catch {
     // JSONL stdout can include startup banners. Only protocol events carry answers.
@@ -274,7 +278,7 @@ export function parseAgyJsonLine(
         resObj.status !== "OK")
     ) {
       const msg =
-        typeof resObj.error === "string"
+        typeof resObj.error === "string" && resObj.error.trim()
           ? resObj.error
           : `Antigravity CLI 执行状态异常 (${String(resObj.status ?? "ERROR")})`;
       state.errorMessage = msg;
@@ -313,7 +317,7 @@ export function parseAgyJsonLine(
   }
 
   if (eventName === "error" && typeof obj.message === "string") {
-    state.errorMessage = obj.message;
+    state.errorMessage = obj.message.trim() || "Antigravity CLI 返回错误事件。";
     emit?.({ type: "error", agent: "agy", message: obj.message });
   }
 }

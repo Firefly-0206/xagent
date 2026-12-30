@@ -51,7 +51,9 @@ export function managePlan(root: string, text: string): { content: string; pendi
     return { content: [...items.map(p => p.id + " · " + (p.started || "草案") + " · " + p.task.slice(0,90)),
       ...invalid.map(f => "无法读取 " + f), "/plan <任务> · /plan show <ID> · /plan delete <ID> confirm"].join("\n") };
   }
-  if (!["show","assign","remove","deps","edit","delete"].includes(action) || !/^[a-f0-9]{12}$/.test(id)) return;
+  if (!["list","run","show","assign","remove","deps","edit","delete"].includes(action)) return;
+  if (!/^[a-f0-9]{12}$/.test(id) || action === "list" || action === "run")
+    throw Error("计划命令参数错误，请用 /plan list 查看 ID。要规划字面内容，请用 /plan -- <任务>。");
   if (action === "delete" && step === "confirm" && !rest.length) {
     store.save(store.get(id),true);
     return { content: "已删除计划 " + id + "，任务记录不变。" };
@@ -62,7 +64,7 @@ export function managePlan(root: string, text: string): { content: string; pendi
   if (!sub) throw Error("请指定已有步骤 ID。删除计划请用 /plan delete <ID> confirm");
   if (action === "assign" && rest.length === 1) sub.assignee = agentId.parse(rest[0]);
   else if (action === "deps" && rest.length) sub.dependsOn = rest.join() === "none" ? [] : [...new Set(rest.join().split(","))];
-  else if (action === "edit" && rest.length) sub.prompt = rest.join(" ");
+  else if (action === "edit" && rest.length) sub.prompt = text.trim().replace(/^edit\s+\S+\s+\S+\s+/,"");
   else if (action === "remove" && !rest.length && p.plan.subtasks.length > 1)
     p.plan.subtasks = p.plan.subtasks.filter(t => t !== sub);
   else throw Error("请检查计划编辑参数，至少保留一个步骤。");

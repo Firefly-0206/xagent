@@ -620,3 +620,36 @@ it.runIf(process.platform === "win32")("rejects a case change after preview", as
   expect(() => history.undo(token)).toThrow("再次修改");
   expect(read("NEW.txt")).toBe("new");
 },15000);
+
+it("preserves the only copy of overwritten ignored data outside the popped journal",async () => {
+  init();
+  write("ignored","private draft");
+  await record(() => { write("backup",read("ignored")); write("ignored","new"); });
+  const token = id();
+  history.undo(token);
+  const backupDir = join(access.dir,readdirSync(access.dir).find(d => d.startsWith("undo-"+token+"-"))!);
+  const manifest = JSON.parse(readFileSync(join(backupDir,"manifest.json"),"utf8"));
+  expect(manifest[0].path).toBe("backup");
+  expect(readFileSync(join(backupDir,manifest[0].name),"utf8")).toBe("private draft");
+  expect(existsSync(path("backup"))).toBe(false);
+},15000);
+
+it.each(["--skip-worktree","--assume-unchanged","intent"])("invalidates undo after %s changes", async flag => {
+  init();
+  if (flag === "intent") { write("empty",""); git("add","-N","empty"); }
+  await record(() => write("a","edited"));
+  const token = id();
+  if (flag === "intent") git("add","empty");
+  else git("update-index",flag,"a");
+  expect(() => history.undo(token)).toThrow("暂存区");
+  expect(read("a")).toBe("edited");
+},15000);
+
+it("shows every deletion including paths beyond the diff display limit", async () => {
+  init();
+  const name = (i:number) => "x".repeat(90) + i;
+  await record(() => { for (let i=0;i<300;i++) write(name(i),"x"); });
+  const preview = history.undo();
+  expect(preview.length).toBeGreaterThan(24000);
+  for (let i=0;i<300;i++) expect(preview).toContain(name(i));
+},30000);

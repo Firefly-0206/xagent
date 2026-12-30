@@ -256,7 +256,7 @@ async function main(): Promise<void> {
     if (result.ok) console.log(terminalText(result.text));
     else {
       console.error(terminalText(result.text));
-      process.exitCode = 1;
+      process.exitCode = result.text.startsWith("用法") ? 2 : 1;
     }
     return;
   }
@@ -296,11 +296,11 @@ async function main(): Promise<void> {
           console.error(`${sub} 未完整执行，请检查可用的 Agent 和上方输出。`);
         }
       } else if (sub === "plan") {
-        const draft = executionId(task);
+        const draft = parsed.literalPlan ? undefined : executionId(task);
         if (draft) passed = await engine.withAgents(parsed.selection,
           () => engine.runTeamWorkflow("",printer,controller.signal,undefined,draft));
         else {
-          const result = await engine.withAgents(parsed.selection, () => engine.planCommand(task,printer,controller.signal));
+          const result = await engine.withAgents(parsed.selection, () => engine.planCommand(task,printer,controller.signal,parsed.literalPlan));
           console.log(terminalText(result.content));
           passed = true;
         }

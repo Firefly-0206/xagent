@@ -17,7 +17,8 @@ export async function checkIntegration(
   cwd: string,
   note: (message: string) => void,
   signal?: AbortSignal,
-  onCommand?: (command: string) => void
+  onCommand?: (command: string) => void,
+  pristine?: () => boolean
 ): Promise<IntegrationResult> {
   if (process.env.XAGENT_TEAM_CHECKS !== "1") return { ok: true, message: "未开启 npm 检查。" };
   const manifest = join(cwd, "package.json");
@@ -70,6 +71,7 @@ export async function checkIntegration(
       });
       if (args[0] === "ci" && result.exitCode === 0) installedModules = modulesIdentity(cwd);
       if (result.aborted) return { installedModules, ok: false, message: label + (signal?.aborted ? " 已取消。" : " 超时。") };
+      if (pristine && !pristine()) return { installedModules, ok:false, message:label + " 改变了已跟踪文件或索引，停止检查。" };
       if (result.exitCode !== 0) return { installedModules, ok: false, message: label + " 失败：\n" + stripVTControlCharacters(tail).trim() };
     }
     const outputs: Record<string, string> = {};

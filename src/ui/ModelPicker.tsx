@@ -140,8 +140,8 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
       const modelVal = chosen.id === "default" ? undefined : chosen.id;
       onApply({
         agent: activeTab,
-        model: modelVal,
-        effort: activeEffort,
+        model: currentModels[activeTab]?.toLowerCase() === modelVal?.toLowerCase() ? currentModels[activeTab] : modelVal,
+        effort: draftEfforts[activeTab],
         switchLead: key.return,
       });
     }

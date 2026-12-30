@@ -194,7 +194,7 @@ export interface ProviderAdapter {
   /** Remaining quota in readable lines, for CLIs that can report it (agy). */
   getQuotaSummary?(): Promise<string | undefined>;
   /** Lowest enabled window for the active model, if reported by the provider. */
-  getRemainingQuotaPct?(): Promise<number | undefined>;
+  getRemainingQuotaPct?(model?: string): Promise<number | undefined>;
 }
 
 export interface AgentLiveStatus {

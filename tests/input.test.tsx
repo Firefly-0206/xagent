@@ -11,6 +11,11 @@ import { expect, it, vi } from "vitest";
 import { PromptInput } from "../src/ui/PromptInput.js";
 import { ModelPicker } from "../src/ui/ModelPicker.js";
 
+const preferences = vi.hoisted(() => vi.fn());
+vi.mock("../src/config.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../src/config.js")>(), saveUserPreferences: preferences,
+}));
+
 function terminal(view: React.ReactElement) {
   const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {}, ref() {}, unref() {} });
   const output = Object.assign(new PassThrough(), { columns: 110 });
@@ -41,6 +46,14 @@ it("keeps draft and history across picker toggles and edits multiline input", as
     expect(submit).toHaveBeenLastCalledWith("bcd");
     await send("abcd", "\x7f", "\x7f", "\r");
     expect(submit).toHaveBeenLastCalledWith("ab");
+    await send("\x1b[200~/session off\x1b[201~","\r");
+    expect(submit).toHaveBeenLastCalledWith("/session off");
+    await send("\x1b[200~","/memory list","\x1b[201~","\r");
+    expect(submit).toHaveBeenLastCalledWith("/memory list");
+    await send("abcd","\x7f\x7f","\r");
+    expect(submit).toHaveBeenLastCalledWith("ab");
+    await send("abcd","\x1b[D\x1b[D","!","\r");
+    expect(submit).toHaveBeenLastCalledWith("ab!cd");
     await send("hello\r");
     expect(submit).toHaveBeenLastCalledWith("hello");
     await send("abc def", "\x17", "\x01", "X", "\x05", "Y", "\r");
@@ -65,7 +78,8 @@ it("App treats a Unix path as a prompt and rejects an empty council mention", as
   const engine = {
     getEnabledAgents: () => ["claude", "codex", "agy"], getPausedAgents: () => ({}),
     getMode: () => "readonly", getLeadAgent: () => "claude", getUseWorktree: () => true,
-    getEnableSubagents: () => false, getAllModels: () => blank, getAllEfforts: () => blank,
+    allowsModel: () => true, setAgentModel: vi.fn(), setAgentEffort:vi.fn(),
+    getEnableSubagents: () => false, getAllModels: () => ({...blank,claude:"project-custom"}), getAllEfforts: () => blank,
     checkAllHealth: async () => ({ claude: available, codex: available, agy: available }),
     withAgents: (_:unknown, fn:()=>string) => fn(), previewTeam:vi.fn(() => "preview"),
     planCommand: vi.fn(async () => ({content:"draft", pending:"/plan run 0123456789ab 123"})),
@@ -78,6 +92,12 @@ it("App treats a Unix path as a prompt and rejects an empty council mention", as
   try {
     await send("/model codex auto","\r","/effort codex auto","\r");
     expect(engine.setAuto.mock.calls).toEqual([["model","codex"],["effort","codex"]]);
+    await send("/models refesh","\r","/models agy auto","\r");
+    expect(preferences).not.toHaveBeenCalled();
+    await send("/model","\r","e"," ");
+    expect(engine.setAgentModel).not.toHaveBeenCalled();
+    expect(engine.setAgentEffort).toHaveBeenCalledWith("claude","low");
+    expect(preferences).toHaveBeenCalledWith(expect.objectContaining({models:undefined,efforts:{claude:"low"}}));
     await send("/team --preview test", "\r", "\x1b");
     expect(engine.previewTeam).toHaveBeenCalledWith("test");
     expect(engine.runTeamWorkflow).not.toHaveBeenCalled();
@@ -91,6 +111,9 @@ it("App treats a Unix path as a prompt and rejects an empty council mention", as
     expect(engine.runTeamWorkflow).toHaveBeenCalledTimes(2);
     await send("/plan build","\r","\r");
     expect(engine.runTeamWorkflow.mock.calls[2][4]).toBe("0123456789ab 123");
+    await send("/plan -- run 0123456789ab","\r","\x1b");
+    expect(engine.runTeamWorkflow).toHaveBeenCalledTimes(3);
+    expect(engine.planCommand).toHaveBeenLastCalledWith("run 0123456789ab",expect.anything(),expect.anything(),true);
     await send("/sessions","\r");
     expect(engine.sessions.command).toHaveBeenCalledWith("");
     await send("@all", "\r", "/home/a.log 帮我分析", "\r");

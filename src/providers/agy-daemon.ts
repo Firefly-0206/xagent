@@ -46,7 +46,7 @@ export async function spawnDaemon(
   if (resolved.modelArg) args.push("--model", resolved.modelArg);
   if (resolved.effortArg) args.push("--effort", resolved.effortArg);
   if (systemContext) {
-    args.push("--system", systemContext);
+    args.push("--system-stdin");
   }
 
   const child = spawn(pythonBin, args, {
@@ -126,6 +126,7 @@ export async function spawnDaemon(
     child.stderr.on("data", onErr);
     child.on("close", onClose);
     child.on("error", onError);
+    if (systemContext) child.stdin.write(JSON.stringify(systemContext) + "\n");
   });
 
   const handle: DaemonHandle = {

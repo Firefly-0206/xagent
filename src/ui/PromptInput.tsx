@@ -42,6 +42,7 @@ export const PromptInput: React.FC<PromptInputProps> = ({
   }, [seed]);
 
   const rawKey = useRef("");
+  const paste = useRef<string | undefined>();
   const draft = useRef({ chars: [] as string[], cursor: 0 });
   const { stdin } = useStdin();
   // Ink 5 removes Home and End sequences before passing keys to useInput.
@@ -61,6 +62,31 @@ export const PromptInput: React.FC<PromptInputProps> = ({
   const suggestions = !isBusy ? matchSuggestions(value, enabled) : [];
 
   useInput((input, key) => {
+    // Ink strips the leading escape from bracketed paste. Keep the raw payload,
+    // including newlines, as editable text until an explicit Enter.
+    const raw = rawKey.current;
+    if (!isBusy && !teamActive && (paste.current !== undefined || raw.startsWith("\x1b[200~"))) {
+      const payload = paste.current === undefined ? raw.slice(6) : paste.current + raw;
+      const end = payload.indexOf("\x1b[201~");
+      if (end < 0) { paste.current = payload; return; }
+      paste.current = undefined;
+      const incoming = Array.from(payload.slice(0,end).replace(/\r\n?/g,"\n").replace(/[\x00-\x08\x0b-\x1f\x7f]/g,""));
+      setChars([...chars.slice(0,cursor), ...incoming, ...chars.slice(cursor)]);
+      setCursor(cursor + incoming.length);
+      return;
+    }
+    if (!isBusy && !teamActive && /^[\x08\x7f]{2,}$/.test(raw)) {
+      const start = Math.max(0,cursor-raw.length);
+      setChars([...chars.slice(0,start), ...chars.slice(cursor)]);
+      setCursor(start);
+      return;
+    }
+    if (!isBusy && !teamActive && /^(?:\x1b\[[CD]){2,}$/.test(raw)) {
+      let position = cursor;
+      for (let i=2;i<raw.length;i+=3) position = Math.max(0,Math.min(chars.length,position + (raw[i] === "C" ? 1 : -1)));
+      setCursor(position);
+      return;
+    }
     if (key.ctrl && input === "c") {
       if (isBusy) {
         onCancelBusy();

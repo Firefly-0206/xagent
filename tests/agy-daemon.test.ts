@@ -30,6 +30,14 @@ afterEach(async () => {
 });
 
 describe("Antigravity SDK daemon sessions", () => {
+  it("passes long Unicode context on stdin and reports the requested SDK tier", async () => {
+    const adapter = new AntigravityAdapter();
+    adapters.push(adapter);
+    const context = "测试\n".repeat(16000);
+    const result = await sdk(adapter)({newSessionContext:context, modelOverride:"gemini-4-carbon",effortOverride:"low"});
+    expect(result.text).toContain(context);
+    expect(result.modelUsed).toBe("gemini-4-carbon-low");
+  });
   it("does not resolve cancellation before the daemon exits", async () => {
     const adapter = new AntigravityAdapter();
     adapters.push(adapter);

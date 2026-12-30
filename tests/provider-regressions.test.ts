@@ -45,6 +45,7 @@ class Config:
     model_fields = {}
     def __init__(self, **kwargs):
         print("selected", kwargs.get("effort"), kwargs.get("model"))
+        if kwargs.get("system_instructions"): print("context", len(kwargs["system_instructions"]))
 class Agent:
     def __init__(self, config): pass
     async def __aenter__(self): return self
@@ -56,10 +57,18 @@ assert asyncio.run(run("write","","","","low")) == 1
 Config.model_fields = {"effort": object()}
 assert asyncio.run(run("write","","","","high")) == 0
 assert asyncio.run(run("write","","","gemini-helium","high")) == 0
+import io, json
+sys.stdin = io.StringIO(json.dumps("x"*40000)+chr(10))
+sys.argv = ["bridge","--daemon","--mode","write","--system-stdin"]
+try:
+    runpy.run_path("bridges/antigravity_bridge.py",run_name="__main__")
+except SystemExit as exc:
+    assert exc.code == 0
 `;
   const r = spawnSync(python!,["-I","-X","utf8","-c",fake],{input:"",encoding:"utf8",timeout:5000});
   expect(r.status,r.stderr).toBe(0);
   expect(r.stdout).toContain("/effort agy default");
+  expect(r.stdout).toContain("context 40000");
   expect(r.stdout).toContain("selected high None");
   expect(r.stdout).toContain("selected None gemini-helium-high");
 });

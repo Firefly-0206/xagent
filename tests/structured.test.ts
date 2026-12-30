@@ -689,3 +689,15 @@ it("does not turn AGY banners into an answer",async () => {
   const res=await new AntigravityAdapter().runTurn({prompt:"test",cwd:".",mode:"readonly",freshSession:true});
   expect(res.text).toBe("");
 });
+
+it.each(["claude","codex","agy"])("does not replace a usable native ID on an empty %s answer", async id => {
+  const adapter = id === "claude" ? new ClaudeCodeAdapter() : id === "codex" ? new CodexAdapter() : new AntigravityAdapter();
+  guardTurns(adapter);
+  adapter.restoreSession("valid-1");
+  scriptedLines = id === "claude" ? ['{"type":"result","session_id":"wrong-2","result":""}'] :
+    id === "codex" ? ['{"type":"thread.started","thread_id":"wrong-2"}','{"type":"turn.completed"}'] :
+    ['{"event":"result","result":{"status":"SUCCESS","conversation_id":"wrong-2","text":""}}'];
+  const result = await adapter.runTurn({prompt:"continue",cwd:".",mode:"write"});
+  expect(result.ok).toBe(false);
+  expect(adapter.getSessionId()).toBe("valid-1");
+});

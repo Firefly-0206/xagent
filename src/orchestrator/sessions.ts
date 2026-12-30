@@ -26,7 +26,8 @@ export class Sessions {
     this.enabled = allowed;
   }
 
-  detach() { this.current = undefined; this.savedTurns = 0; }
+  generation = 0;
+  detach() { this.generation++; this.current = undefined; this.savedTurns = 0; }
 
   save(title?: string) {
     if (!this.enabled) return;
@@ -81,6 +82,7 @@ export class Sessions {
     if (action === "resume" && id && !args.length) {
       const item = this.store.get(id);
       await this.reset();
+      this.generation++;
       this.board.restore(item.entries);
       for (const agent of this.agents()) {
         const key = item.native[agent];

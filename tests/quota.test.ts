@@ -145,6 +145,9 @@ describe("agy: out of Gemini quota, Claude/GPT still available", () => {
     usageOutput = USAGE_GEMINI_OUT;
     expect(await new AntigravityAdapter().getRemainingQuotaPct()).toBe(100);
     expect(await new AntigravityAdapter({ autoSwitchModelOnQuota: false }).getRemainingQuotaPct()).toBe(0);
+    const selected = new AntigravityAdapter({model:"claude-sonnet-5-5",autoSwitchModelOnQuota:false});
+    expect(await selected.getRemainingQuotaPct("gemini-helium-high")).toBe(0);
+    expect(await selected.getRemainingQuotaPct()).toBe(100);
     usageOutput = USAGE_FINE.replace("disabled", "7%");
     expect(await new AntigravityAdapter().getRemainingQuotaPct()).toBe(7);
     usageOutput = "unrecognized";

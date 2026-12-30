@@ -265,7 +265,7 @@ describe("/team workflow", () => {
     expect(notes.join("\n")).toMatch(/git merge [a-f0-9]{40,64}\b/);
   }, 30000);
 
-  it.each(["no-head", "single", "late-commit", "invalid-encoding", "conflict", "failed-test", "build-output"])("isolated workflow: %s", async (scenario) => {
+  it.each(["no-head", "single", "late-commit", "invalid-encoding", "conflict", "failed-test", "build-output", "rewrite-tracked"])("isolated workflow: %s", async (scenario) => {
     const repo = mkdtempSync(join(tmpdir(), "xagent-check-"));
     tempDirs.push(repo);
     git(repo, "init", "-q");
@@ -275,7 +275,7 @@ describe("/team workflow", () => {
     const base = join(repo, "base.txt");
     writeFileSync(base, "base\n");
     const test = scenario === "failed-test" ? "node -e \"process.exit(1)\"" : "node -e \"process.exit(0)\"";
-    const build = scenario === "build-output"
+    const build = scenario === "rewrite-tracked" ? "node -e \"require('fs').writeFileSync('base.txt','fake good')\"" : scenario === "build-output"
       ? "node -e \"require('fs').mkdirSync('dist');require('fs').writeFileSync('dist/out','ok')\"" : undefined;
     if (build) writeFileSync(join(repo, ".gitignore"), "dist/\n");
     writeFileSync(join(repo, "package.json"), JSON.stringify({ scripts: { test, build } }));
@@ -324,6 +324,7 @@ describe("/team workflow", () => {
     expect(git(repo, "worktree", "list").split("\n")).toHaveLength(1);
     expect(git(repo, "branch", "--list", "xagent/*").split("\n")).toHaveLength(ids.length);
     if (scenario === "conflict") expect(review).toContain("冲突文件：\nbase.txt");
+    if (scenario === "rewrite-tracked") expect(notes.join(" ")).toContain("改变了已跟踪文件");
     if (scenario === "failed-test") expect(review).toContain("npm run test 失败");
     if (scenario === "late-commit") expect(notes.join(" ")).toContain("验收期间分支已变化");
     if (scenario === "invalid-encoding") expect(notes.join(" ")).toContain("差异无法完整展示");
@@ -628,6 +629,56 @@ describe("saved workflows", () => {
     return { cwd, access, calls, make, codex };
   }
 
+  it("treats literal plan operations as text and refuses malformed operations locally",async () => {
+    const { make,calls,cwd } = fixture();
+    const engine = make();
+    const id = (await engine.planCommand("build")).pending!.split(" ")[2];
+    for (const cmd of ["show bad-id","run 12345","delete bad-id confirm","edit"])
+      await expect(engine.planCommand(cmd)).rejects.toThrow();
+    expect(calls.length).toBe(1);
+    await engine.planCommand("delete "+id+" confirm",undefined,undefined,true);
+    expect(calls.length).toBe(2);
+    const text = "if ok:\n    do_it(1,  2)";
+    await engine.planCommand("edit "+id+" api "+text);
+    expect(loadPlan(cwd,id).plan.subtasks[0].prompt).toBe(text);
+    const save = vi.spyOn(TeamStore.prototype,"save").mockImplementationOnce(() => { throw Error("disk full"); });
+    try {
+      git(cwd,"init","-q");
+      git(cwd,"-c","user.name=Test","-c","user.email=test@example.com","commit","--allow-empty","-qm","init");
+      expect(await engine.runTeamWorkflow("",undefined,undefined,undefined,id)).toBe(false);
+      expect(save).toHaveBeenCalled();
+      expect(loadPlan(cwd,id).started).toBeUndefined();
+    } finally { save.mockRestore(); }
+  },15000);
+
+  it.each(["quota exceeded","authentication failed: unauthorized 401"])("does not retry or reassign an unavailable owner with scheduling off: %s",async error => {
+    const {cwd, codex} = fixture();
+    const actions: string[] = [];
+    const original = codex.runTurn;
+    codex.runTurn = async opts => {
+      if (opts.mode === "readonly") return {...await original(opts),text:JSON.stringify({subtasks:["a","b"].map(id => ({id,title:id,prompt:id,assignee:"codex"}))})};
+      actions.push("codex");
+      return {agent:"codex",ok:false,error,text:"",thinking:"",toolCalls:[],durationMs:1};
+    };
+    const engine = new OrchestratorEngine({cwd,config:config({defaultAgent:"codex",enabledAgents:["codex","agy"],smartScheduling:false,
+      useWorktreeForTeam:false,usageHistory:false}),providers:{codex,claude:mockProvider("claude",()=>""),
+      agy:mockProvider("agy",o=> { if(o.mode==="write") actions.push("agy");return "ok"; })}});
+    expect(await engine.runTeamWorkflow("build")).toBe(false);
+    expect(actions).toEqual(["codex"]);
+  });
+
+  it("uses the same AGY tier for candidate scoring and quota lookup", async () => {
+    const {cwd,codex} = fixture();
+    const agy = mockProvider("agy",() => "ok");
+    agy.getModel = () => "gemini-4-carbon";
+    agy.getEffort = () => "low";
+    agy.getRemainingQuotaPct = vi.fn(async () => 75);
+    const engine = new OrchestratorEngine({cwd,config:config({enabledAgents:["agy"]}),
+      providers:{codex,agy,claude:mockProvider("claude",()=>"")}});
+    expect(await engine["teamCandidate"]("agy")).toEqual({id:"agy",model:"gemini-4-carbon-low",remaining:75});
+    expect(agy.getRemainingQuotaPct).toHaveBeenCalledWith("gemini-4-carbon-low");
+  });
+
   it("validates dependencies, roster, versions and permissions without executing",async () => {
     const {cwd,calls,make} = fixture();
     const engine = make();
@@ -653,6 +704,7 @@ describe("saved workflows", () => {
     git(cwd,"init","-q");
     git(cwd,"-c","user.name=Test","-c","user.email=test@example.com","commit","--allow-empty","-qm","init");
     const base = git(cwd,"rev-parse","HEAD");
+    git(cwd,"tag",git(cwd,"branch","--show-current"));
     const engine = make();
     const draft = (await engine.planCommand("build")).pending!.split(" ")[2];
     await engine.planCommand("remove "+draft+" ui");
@@ -679,6 +731,11 @@ describe("saved workflows", () => {
     expect(() => mergeTeam(access,args,true)).toThrow(/变化/);
     git(cwd,"update-ref",ref,task.branches[0].tip!);
     expect(git(cwd,"rev-parse","HEAD")).toBe(base);
+    task.branches.push({sub:"unchanged",id:"empty",baseSha:base,retained:true,finalized:true});
+    new TeamStore(cwd).save(task);
+    git(cwd,"update-ref","refs/heads/xagent/empty",task.branches[0].tip!);
+    expect(() => mergeTeam(access,args,true)).toThrow(/变化/);
+    git(cwd,"update-ref","refs/heads/xagent/empty",base);
     expect(mergeTeam(access,args,true)).toContain("已合并");
     expect(git(cwd,"rev-parse","HEAD")).toBe(task.verifiedHead);
     expect(git(cwd,"rev-parse","refs/xagent/backups/"+id+"-"+args[2])).toBe(base);
@@ -727,6 +784,9 @@ describe("saved workflows", () => {
     await first.sessions.command("resume "+id);
     await first.sessions.command("rename renamed");
     await expect(other.sessions.command("rename stale")).rejects.toThrow(/其他窗口/);
+    const generation = first.sessions.generation;
+    await first.sessions.command("on");
+    expect(first.sessions.generation).toBe(generation);
     await first.sessions.command("off");
     first.blackboard.recordTurn("codex","secret","private");
     first.sessions.save();

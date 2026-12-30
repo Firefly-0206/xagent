@@ -102,12 +102,12 @@ export class AntigravityAdapter implements ProviderAdapter {
     return windows;
   }
 
-  public async getRemainingQuotaPct(): Promise<number | undefined> {
+  public async getRemainingQuotaPct(selected?: string): Promise<number | undefined> {
     const bin = resolveAgyBinary(this.configuredAgyBinary);
     if (!bin) return undefined;
     const windows = await this.readAgyUsage(bin, 30_000);
     if (!windows) return undefined;
-    const model = resolveAgyCliModelFlag(this.activeModel, this.activeEffort).modelArg ?? this.activeModel;
+    const model = selected ?? resolveAgyCliModelFlag(this.activeModel, this.activeEffort).modelArg ?? this.activeModel;
     const group = agyModelGroup(model);
     if (!group) return undefined;
     const remaining = (g: AgyQuotaGroup) => {
@@ -438,7 +438,7 @@ export class AntigravityAdapter implements ProviderAdapter {
       });
 
       const durationMs = Date.now() - startTime;
-      if (state.completed && state.conversationId && !options.freshSession && !state.errorMessage && outcome.exitCode === 0) {
+      if (state.fullText.trim() && !outcome.aborted && !options.signal?.aborted && state.completed && state.conversationId && !options.freshSession && !state.errorMessage && outcome.exitCode === 0) {
         this.sessionId = state.conversationId;
       }
 
@@ -633,6 +633,7 @@ export class AntigravityAdapter implements ProviderAdapter {
     // tear down the user's ongoing conversation, and parallel runs never kill each other.
     const ephemeral = options.freshSession === true;
 
+    const modelUsed = resolveAgyCliModelFlag(model,effort).modelArg ?? model;
     let handle: DaemonHandle;
     let spawnedNow: boolean;
     try {
@@ -663,7 +664,7 @@ export class AntigravityAdapter implements ProviderAdapter {
       options.onEvent?.({ type: "error", agent: "agy", message: msg });
       return {
         agent: "agy",
-        modelUsed: model,
+        modelUsed,
         ok: false,
         text: "",
         thinking: "",
@@ -680,7 +681,7 @@ export class AntigravityAdapter implements ProviderAdapter {
         : options.prompt;
 
     try {
-      return await this.chatOnDaemon(handle, composedPrompt, options, model, startTime);
+      return await this.chatOnDaemon(handle, composedPrompt, options, modelUsed, startTime);
     } finally {
       if (ephemeral) await shutdownDaemon(handle);
     }

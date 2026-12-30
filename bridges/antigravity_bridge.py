@@ -204,6 +204,7 @@ def main() -> None:
     parser.add_argument("--mode", choices=["readonly", "write"], default="readonly")
     parser.add_argument("--cwd", default="")
     parser.add_argument("--system", default="")
+    parser.add_argument("--system-stdin", action="store_true")
     parser.add_argument("--model", default="")
     parser.add_argument("--effort", default="")
     args = parser.parse_args()
@@ -212,6 +213,10 @@ def main() -> None:
         sys.exit(check_sdk())
 
     if args.daemon:
+        if args.system_stdin:
+            args.system = json.loads(sys.stdin.readline())
+            if not isinstance(args.system, str):
+                parser.error("Expected a JSON string on stdin")
         sys.exit(
             asyncio.run(
                 run_daemon(args.mode, args.system, args.cwd, args.model, args.effort)

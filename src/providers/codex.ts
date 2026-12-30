@@ -540,7 +540,7 @@ export class CodexAdapter implements ProviderAdapter {
         };
       }
 
-      if (state.threadId && !options.freshSession && !options.signal?.aborted) {
+      if (state.fullText.trim() && state.threadId && !options.freshSession && !options.signal?.aborted) {
         this.threadId = state.threadId;
       }
       options.onEvent?.({

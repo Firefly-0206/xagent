@@ -6,9 +6,9 @@ export type AutoRoute = {
 
 /** Conservative local routing. No model call or permission change. */
 export function routeAuto(prompt: string): AutoRoute {
-  const prohibited = /不.{0,12}(?:修改|改动|写入|编辑|变更|更新|更改|提交|删除|重构)|只(?:做|需|要|审)|勿|不可|不得|严禁|禁止|不能(?:修改|重构|写入|编辑|更新|添加|改动)|不准|不应|先不|暂不|别.{0,6}(?:修改|写入|重构|更新|实现)|不(?:要|用|想|必|许|允许|需要|能直接|改|写|修|动)|无需|无须|避免|先别|别(?:直接)?(?:改|修|写|动|更|加|删|做)|只读/;
+  const prohibited = /停止|暂停|中止|终止|停下|停手|搁置|取消|不.{0,12}(?:修改|改动|写入|编辑|变更|更新|更改|提交|删除|重构)|只(?:做|需|要|审)|勿|不可|不得|严禁|禁止|不能(?:修改|重构|写入|编辑|更新|添加|改动)|不准|不应|先不|暂不|别.{0,6}(?:修改|写入|重构|更新|实现)|不(?:要|用|想|必|许|允许|需要|能直接|改|写|修|动)|无需|无须|避免|先别|别(?:直接)?(?:改|修|写|动|更|加|删|做)|只读/;
   const consult = /讨论|探讨|(?:先|仅|只)(?:做)?(?:分析|研究|评估|对比|比较|规划|设计|梳理)|仅|只(?:分析|看|说|讲|检查|解释|提供|给)|如何|怎么|为什么|解释|是否|能否|建议|[?？]|吗|么$/;
-  const englishRead = /\b(discuss|compare|analyze|analyse|explain|read[- ]?only|cannot|not|refrain|never|avoid|without|don['’]t|no (?:changes?|edits?|writes?)|only|explain|how|why|should|could|can)\b/i;
+  const englishRead = /\b(stop|pause|halt|cancel|discuss|compare|analyze|analyse|explain|read[- ]?only|cannot|not|refrain|never|avoid|without|don['’]t|no (?:changes?|edits?|writes?)|only|explain|how|why|should|could|can)\b/i;
   const read = /审查|评审|审计|检查|\b(?:review|audit|diff|no|without|inspect|check)\b/i.test(prompt) || prohibited.test(prompt) || consult.test(prompt) || englishRead.test(prompt);
   const write = /修复|修一下|修改|改成|新增|添加|实现|重构|开发|编写|补齐|补上|更新|构建|搭建|\b(fix|implement|build|add|refactor|update|create|write)\b/i.test(prompt);
   if (!read && write) {

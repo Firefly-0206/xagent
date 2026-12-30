@@ -346,6 +346,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
 
   const runSlashCommand = useCallback(
     async (raw: string) => {
+      let literalPlan = false;
       let previewTeam = false;
       if (/^\/team\s/i.test(raw.trim())) {
         let literal = false;
@@ -366,6 +367,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         if (clean && previewTeam) throw Error("清理不支持任务预览。");
         if (clean && (selection.agents || selection.preset)) throw Error("清理不支持助手选择。");
         const stop = group.rest.indexOf("--");
+        literalPlan = cmd === "/plan" && stop === 0;
         if (!clean && group.rest.slice(0, stop < 0 ? undefined : stop).some(t => t.startsWith("--")))
           throw Error("未知选项，请使用 --agents 或 --preset，正文以 -- 分隔。");
         const offset = 1 + restTokens.length - group.rest.length + Number(group.rest[0] === "--");
@@ -381,8 +383,9 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         if (cmd === "/sessions" && argText) throw Error("管理会话请用 /session。");
         setIsBusy(true);
         try {
+          const before = engine.sessions.generation;
           const content = await engine.sessions.command(argText);
-          if (/^(new|on|off|resume|delete)\b/.test(argText)) {
+          if (before !== engine.sessions.generation) {
             expanded.current = undefined;
             setTimeline([]);
           }
@@ -390,14 +393,15 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         } finally { setIsBusy(false); }
         return;
       }
-      const draft = cmd === "/plan" ? executionId(argText) : undefined;
+      if (literalPlan && !argText) throw Error("请在 /plan -- 后输入规划正文。");
+      const draft = cmd === "/plan" && !literalPlan ? executionId(argText) : undefined;
       if (cmd === "/plan" && !draft) {
         const controller = new AbortController();
         abortRef.current = controller;
         setIsBusy(true);
         try {
           const result = await engine.withAgents(selection, () => engine.planCommand(argText,
-            { onSystemNote: handleSystemNote, onStreamEvent: handleStreamEvent }, controller.signal));
+            { onSystemNote: handleSystemNote, onStreamEvent: handleStreamEvent }, controller.signal,literalPlan));
           appendTimeline({ role: "system", content: result.content });
           setPending(result.pending);
         } finally {
@@ -621,13 +625,14 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         return;
       }
 
+      if (cmd === "/models" && !["","refresh","list"].includes(argText.toLowerCase())) throw Error("用法：/models [list|refresh]");
       if (cmd === "/model" || cmd === "/models") {
         if (!argText) {
           setShowModelPicker(true);
           return;
         }
 
-        if (argText === "refresh") {
+        if (argText.toLowerCase() === "refresh") {
           appendTimeline({ role: "system", content: await engine.refreshModels() });
           return;
         }
@@ -1103,8 +1108,10 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
       effort: EffortLevel | undefined;
       switchLead: boolean;
     }) => {
-      engine.setAgentModel(params.agent, params.model);
-      engine.setAgentEffort(params.agent, params.effort);
+      const modelChanged = params.model !== engine.getAllModels()[params.agent];
+      const effortChanged = params.effort !== engine.getAllEfforts()[params.agent];
+      if (modelChanged) engine.setAgentModel(params.agent, params.model);
+      if (effortChanged) engine.setAgentEffort(params.agent, params.effort);
       setModels(engine.getAllModels());
       setEfforts(engine.getAllEfforts());
 
@@ -1113,10 +1120,10 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         setLeadAgent(params.agent);
       }
 
-      saveUserPreferences({
+      if (modelChanged || effortChanged || params.switchLead) saveUserPreferences({
         defaultAgent: params.switchLead ? params.agent : undefined,
-        models: { [params.agent]: params.model },
-        efforts: { [params.agent]: params.effort },
+        models: modelChanged ? { [params.agent]: params.model } : undefined,
+        efforts: effortChanged ? { [params.agent]: params.effort } : undefined,
       });
 
       setShowModelPicker(false);
