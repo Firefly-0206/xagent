@@ -5,6 +5,10 @@ export interface SlashCommandSpec {
 }
 
 export const SLASH_COMMANDS: SlashCommandSpec[] = [
+  { command: "/plan", usage: "/plan [--agents codex,agy] <任务> | list | show | edit | assign | deps | remove | run | delete", description: "只读规划、编辑和执行保存的计划" },
+  { command: "/merge", usage: "/merge <任务ID> [--preview | --confirm 确认码]", description: "预览或交付已验收的隔离提交" },
+  { command: "/sessions", usage: "/sessions", description: "查看当前项目的本地会话" },
+  { command: "/session", usage: "/session new | rename 名称 | resume ID | delete ID --confirm | on | off", description: "管理本地会话与自动保存" },
   { command: "/agents", usage: "/agents [only|enable|disable|all|resume] [助手...]", description: "管理启用的助手，恢复暂停的账号" },
   { command: "/models", usage: "/models [list|refresh]", description: "查看或刷新模型目录" },
   { command: "/auto", usage: "/auto [--preview] <任务>", description: "本地选择问答、审查、会诊或团队开发，preview 仅预览" },

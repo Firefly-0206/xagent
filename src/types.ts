@@ -183,6 +183,8 @@ export interface ProviderAdapter {
   readonly id: AgentId;
   checkHealth(): Promise<ProviderHealth>;
   runTurn(options: RunTurnOptions): Promise<RunTurnResult>;
+  restoreSession?(id: string): void;
+  resumableId?(): string | undefined;
   resetSession(): Promise<void>;
   getSessionId(): string | undefined;
   getModel(): string | undefined;

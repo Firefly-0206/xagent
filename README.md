@@ -8,6 +8,40 @@
 - **OpenAI Codex**（复用本地 ChatGPT Plus / Pro 订阅额度）
 - **Google Antigravity**（复用本地 Antigravity 订阅额度，支持官方 `google-antigravity` Python SDK 与 `agy` CLI）
 
+## 从计划到交付（v1.6.0）
+
+```text
+/plan --agents codex,agy 给登录页增加验证码并补测试
+/plan list
+/plan show <计划ID>
+/plan assign <计划ID> api codex
+/plan edit <计划ID> api 保持现有接口兼容
+/plan deps <计划ID> tests api
+/plan run <计划ID>
+/tasks
+/merge <任务ID> --preview
+/merge <任务ID> --confirm <确认码>
+```
+
+- `/plan` 由一个可用助手只读规划，会使用模型额度。只想本地估算可用 `/team --preview`。草案包含实际指令、文件提示和预计调用次数，保存在项目外的 `~/.xagent/plans`。Enter 按当前版本执行，E 编辑，Esc 留待以后。清空依赖用 `/plan deps <计划ID> <步骤ID> none`，多项依赖用逗号分隔。用 `/plan remove <计划ID> <步骤ID>` 移除无后继的步骤。用 `/plan delete <计划ID> confirm` 删除草案。
+- 执行时沿用计划里的参与者和隔离模式，仍检查写入权限和预算。助手不可用时沿用团队接手规则。启动后使用任务 ID 和 `/resume`，不会重复规划。计划不会锁定仓库内容，跨分支或隔日执行请先核对指令与文件。
+- `/merge` 仅适用于持久信任的项目和新版验收通过的隔离任务。默认只预览，确认还需要 WRITE。原分支、基线、任务分支、工作区或试合并提交无法核实时会停止。若试合并提交已被 Git 回收或基线变化，请重新运行团队任务并验收。成功时快进到验收时的确切提交，原提交保存在 `refs/xagent/backups/` 下，按输出命令可创建恢复分支。不会推送、删除分支或执行强制重置。合并不属于 `/undo` 的直接写入历史。
+- 非交互命令用 `xagent plan` 和 `xagent merge` 替换斜杠命令。例如 `xagent plan run <计划ID> --allow-once`。合并需要持久信任。
+
+### 保存与切换会话
+
+```text
+/sessions
+/session rename 登录系统开发
+/session new
+/session resume <会话ID>
+/session delete <会话ID> --confirm
+```
+
+交互模式默认在本机 `~/.xagent/sessions` 按项目保存最近的用户输入、回答摘要与可恢复的原生会话 ID。摘要受上下文长度限制，文件为明文，可能含敏感信息。不会额外保存思考过程或工具调用日志。新窗口从空会话开始，可手动恢复。已禁用的助手不会被启用。AGY Python SDK 重启后使用摘要。原生会话失效时，请在提示后重新发送，避免自动重复写入。
+
+`/session off` 开启新会话并停止本窗口自动保存，`/session on` 重新开启并从空会话开始。持久关闭可在 `~/.xagent/config.json` 中设置 `"sessionHistory": false`，项目配置不能覆盖全局关闭。关闭保存或 `/clear` 不删除旧记录。删除本地记录也不清理官方客户端历史、终端滚动记录、项目记忆、独立计划或团队任务。非交互 `ask` 不写入这份会话历史。
+
 ## 预览、预算与用量（v1.5.0）
 
 ```sh
@@ -88,12 +122,12 @@ xagent doctor
 - 卸载请运行 `npm uninstall -g @firefly26/xagent-cli`。
 - `xagent update --check` 查询 [GitHub 正式版](https://github.com/Firefly-0206/xagent/releases)，不会自动安装。
 
-### 从 GitHub 附件安装 v1.5.1（可选）
+### 从 GitHub 附件安装 v1.6.0（可选）
 
-从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.5.1) 下载 `firefly26-xagent-cli-1.5.1.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
+从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.6.0) 下载 `firefly26-xagent-cli-1.6.0.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
 
 ```bash
-npm install -g ./firefly26-xagent-cli-1.5.1.tgz
+npm install -g ./firefly26-xagent-cli-1.6.0.tgz
 xagent --version
 xagent --help
 xagent doctor

@@ -1,3 +1,7 @@
+import { Sessions } from "./sessions.js";
+import { loadPlan, managePlan, plans, showPlan, type SavedPlan } from "./plans.js";
+import { recordId } from "./records.js";
+import { planningPrompt } from "./team-plan.js";
 import { TaskBudget } from "./budget.js";
 import { chooseEffort, discoverDefault, previewTeam } from "./adaptive.js";
 import { saveUsage, usageHistory } from "./usage-history.js";
@@ -15,7 +19,10 @@ import { checkIntegration } from "./team-checks.js";
 import type { XAgentConfig } from "../config.js";
 import type { ProjectAccess } from "../project-access.js";
 import { WorkspaceHistory } from "./workspace-history.js";
-import { resolveModelInput } from "../models.js";
+export * from "./prompt-routing.js";
+export { describeTurnProblem } from "./turn-result.js";
+import { describeTurnProblem, withoutAnswerText, readBlocked } from "./turn-result.js";
+import { teamSubtaskSection, recheckLines, groupIssuesBySubtask, problemLinesForVerifier, type TeamProblem } from "./team-report.js";
 import {
   AGENT_META,
   type AgentId,
@@ -68,106 +75,6 @@ async function waitForTeamTasks<T>(tasks: Promise<T>[]): Promise<T[]> {
   });
 }
 
-export type PromptRoute =
-  | { kind: "single"; agent: AgentId; modelOverride?: string; prompt: string }
-  | { kind: "council"; prompt: string };
-
-export function parsePromptRouting(input: string, defaultAgent: AgentId): PromptRoute {
-  const trimmed = input.trim();
-  const match = /^@(claude|codex|agy|antigravity|all)(?::([^\s,，]+))?(?=$|[\s,，])[,，]?\s*([\s\S]*)$/i.exec(
-    trimmed
-  );
-  if (!match) {
-    return { kind: "single", agent: defaultAgent, prompt: trimmed };
-  }
-
-  const tag = match[1].toLowerCase();
-  const rawModelTag = match[2]?.trim();
-  const rest = match[3].trim();
-  const prompt = rest;
-
-  if (tag === "all") {
-    return { kind: "council", prompt };
-  }
-
-  const agent: AgentId =
-    tag === "antigravity" || tag === "agy" ? "agy" : (tag as AgentId);
-
-  const modelOverride = rawModelTag
-    ? resolveModelInput(rawModelTag, agent).modelId
-    : undefined;
-
-  return { kind: "single", agent, modelOverride, prompt };
-}
-
-/**
- * Why a WRITE turn may not have done its job, or undefined if nothing points to that.
- * A turn can be `ok` (the agent answered) while its commands or edits were refused.
- */
-export function describeTurnProblem(res: RunTurnResult): string | undefined {
-  if (!res.ok) {
-    return `执行失败：${firstLine(res.error ?? "", 160) || "未知错误"}`;
-  }
-  const denials = res.permissionDenials ?? [];
-  if (denials.length === 0) return undefined;
-  const shown = denials
-    .slice(0, 3)
-    .map((d) => {
-      const detail = firstLine(d.detail, 80);
-      return detail && detail !== d.toolName ? `${d.toolName}(${detail})` : d.toolName;
-    })
-    .join("；");
-  return `${denials.length} 个操作被权限拦截：${shown}${denials.length > 3 ? " 等" : ""}`;
-}
-
-interface TeamProblem {
-  sub: TeamSubtask;
-  problem: string;
-}
-
-function teamSubtaskSection(sub: TeamSubtask, res: RunTurnResult, problem?: string): string[] {
-  return [
-    `### 子任务 ${sub.id}: ${sub.title} (${AGENT_META[sub.assignee].name})`,
-    ...(problem ? [`⚠ 未完成：${problem}`] : []),
-    `执行结果:\n${headAndTail(res.text, 2000)}`,
-  ];
-}
-
-/** For a re-check: what the previous round asked to fix, so the verifier checks each one. */
-function recheckLines(previous: TeamIssue[]): string[] {
-  if (previous.length === 0) return [];
-  return [
-    "\n这是修复后的复验。上一轮验收要求修复以下问题，请逐条核实是否已经修好，并检查修复有没有引入新问题；已修好的不要再列出，同一问题的剩余部分不要提高严重程度：",
-    ...previous.map((i, idx) => `${idx + 1}. [${i.subtask}] ${i.file ? `${i.file} — ` : ""}${i.title}`),
-  ];
-}
-
-function groupIssuesBySubtask(subtasks: TeamSubtask[], issues: TeamIssue[]): Array<[TeamSubtask, TeamIssue[]]> {
-  return subtasks
-    .map((sub) => [sub, issues.filter((i) => i.subtask === sub.id)] as [TeamSubtask, TeamIssue[]])
-    .filter(([, list]) => list.length > 0);
-}
-
-function problemLinesForVerifier(problems: TeamProblem[]): string[] {
-  if (problems.length === 0) return [];
-  return [
-    "\n⚠ 以下子任务的执行失败或有操作被权限拦截，其要求很可能没有落地，请逐一核实并在结论中明确指出：",
-    ...problems.map((p) => `- [${p.sub.id}] ${p.sub.title}：${p.problem}`),
-  ];
-}
-
-/**
- * For runs that answer in a JSON schema: pass progress (tools, thinking, errors) through but not
- * the answer text, which is raw JSON. The caller shows a rendered version via onAgentResult.
- */
-function withoutAnswerText(
-  onEvent?: (event: StreamEvent) => void
-): ((event: StreamEvent) => void) | undefined {
-  return onEvent && ((event) => {
-    if (event.type !== "text") onEvent(event);
-  });
-}
-
 export interface OrchestratorCallbacks {
   onTeamEvent?: (event: TeamEvent) => void;
   onStreamEvent?: (event: StreamEvent) => void;
@@ -181,16 +88,10 @@ interface TeamRun {
   scheduler?: TeamScheduler;
 }
 
-function readBlocked(result: RunTurnResult, allowWeb = true): boolean {
-  const previous = result.priorPermissionDenials?.length ?? 0;
-  return !!result.permissionDenials?.some(({ toolName }, index) =>
-    !(allowWeb && /^(WebSearch|WebFetch)$/i.test(toolName)) &&
-    (index >= previous || !/^(Bash|PowerShell|run_command|command)$/i.test(toolName)));
-}
-
 export class OrchestratorEngine {
   private readonly access?: ProjectAccess;
   private readonly providers: Record<AgentId, ProviderAdapter>;
+  public readonly sessions: Sessions;
   public readonly blackboard: SharedBlackboard;
   public readonly memory: ProjectMemory;
   private readonly worktrees: WorktreeManager;
@@ -317,6 +218,8 @@ export class OrchestratorEngine {
       if (options.config.autoModel && !options.config.models?.[id]) this.automatic.model.add(id);
     }
     this.blackboard = new SharedBlackboard(options.config.maxContextHandoffChars);
+    this.sessions = new Sessions(this.cwd,this.blackboard,this.providers,this.config.sessionHistory !== false,
+      () => this.enabled, () => this.resetAllSessions());
     this.worktrees = new WorktreeManager(options.cwd);
   }
 
@@ -930,13 +833,47 @@ export class OrchestratorEngine {
     return this.runTeamWorkflow("", callbacks, signal, { action, id });
   }
 
+  private requestPlan(task: string, available: AgentId[], planner: AgentId, callbacks?: OrchestratorCallbacks, signal?: AbortSignal) {
+    callbacks?.onTeamEvent?.({ type: "phase", phase: "规划", agent: planner });
+    return observeTeamTurn(callbacks?.onTeamEvent, {
+      prompt: planningPrompt(task, available),
+      outputSchema: teamPlanJsonSchema(available),
+      cwd: this.cwd,
+      mode: "readonly",
+      freshSession: true,
+      signal,
+      onEvent: withoutAnswerText(callbacks?.onStreamEvent),
+    }, opts => this.providers[planner].runTurn(opts));
+  }
+
+  public async planCommand(task: string, callbacks?: OrchestratorCallbacks, signal?: AbortSignal):
+      Promise<{ content: string; pending?: string }> {
+    const local = managePlan(this.cwd,task);
+    if (local) return local;
+    if (!this.budget.active) return this.budget.run(() => this.planCommand(task,callbacks,signal));
+    const agents = await this.getAvailableAgents(callbacks,"team-plan");
+    if (!agents.length || signal?.aborted) throw Error("规划已取消或没有可用助手。");
+    const preferred = this.config.roles?.planner ?? this.leadAgent;
+    const planner = agents.includes(preferred) ? preferred : agents[0];
+    const result = await this.requestPlan(task,agents,planner,callbacks,signal);
+    if (signal?.aborted || !result.ok || readBlocked(result,false))
+      throw Error(describeTurnProblem(result) || "规划中断或读取受限，未保存。");
+    const subtasks = normalizeTeamPlan(result.structured,agents) ?? extractTeamPlanJson(result.text,agents);
+    if (!subtasks) throw Error("规划格式无效，未保存或执行。");
+    const summary = (result.structured as { summary?: unknown })?.summary;
+    return showPlan(plans(this.cwd).save({
+      id: recordId(), updated: 0, planner, agents, task, isolated: this.useWorktree,
+      plan: { subtasks, summary: typeof summary === "string" ? summary : undefined },
+    }));
+  }
+
   public async runTeamWorkflow(
     task: string,
     callbacks?: OrchestratorCallbacks,
     signal?: AbortSignal,
-    restore?: { action: "resume" | "retry"; id: string }
+    restore?: { action: "resume" | "retry"; id: string }, draft?: string
   ): Promise<boolean> {
-    if (!this.budget.active) return this.budget.run(() => this.runTeamWorkflow(task,callbacks,signal,restore));
+    if (!this.budget.active) return this.budget.run(() => this.runTeamWorkflow(task,callbacks,signal,restore,draft));
     if (this.mode === "readonly") {
       // /team writes code in phase 2; never silently escalate past the user's READONLY choice.
       callbacks?.onSystemNote?.(
@@ -952,7 +889,7 @@ export class OrchestratorEngine {
         callbacks?.onSystemNote?.("无法隔离，已停止。请从已有提交的 Git 仓库根目录启动并授权，或用 /worktree off 在当前目录执行。", "team");
         return false;
       }
-      return await this.writeTurn(() => this.runWritableTeam(task, callbacks, signal, restore), this.useWorktree, callbacks);
+      return await this.writeTurn(() => this.runWritableTeam(task, callbacks, signal, restore, draft), this.useWorktree, callbacks);
     } finally {
       if (once && this.access?.singleUse) {
         this.setMode("readonly");
@@ -965,15 +902,24 @@ export class OrchestratorEngine {
     task: string,
     callbacks?: OrchestratorCallbacks,
     signal?: AbortSignal,
-    restore?: { action: "resume" | "retry"; id: string }
+    restore?: { action: "resume" | "retry"; id: string }, draft?: string
   ): Promise<boolean> {
     try {
       const store = new TeamStore(this.cwd);
+      let saved: SavedPlan | undefined;
+      if (draft) {
+        const [id,revision] = draft.split(/\s+/);
+        saved = loadPlan(this.cwd,id,revision);
+        if (saved.isolated !== this.useWorktree) throw Error("请先恢复计划的 /worktree 设置。");
+        if (saved.agents.some(id => !this.participants().includes(id))) throw Error("原计划参与者已禁用，请重新规划或恢复原名单。");
+        task = saved.task;
+      }
       const state = restore ? store.claim(restore.action, restore.id) : store.create(task, this.useWorktree);
       if (!restore && this.scope.getStore()) state.selectedAgents = [...this.scope.getStore()!];
       if (state.isolated !== this.useWorktree) {
         throw new Error("请先恢复原任务的隔离设置 /worktree " + (state.isolated ? "on" : "off"));
       }
+      if (!restore && state.isolated) state.workspaceBranch = detectGitBranch(this.cwd);
       if (!state.isolated) {
         const branch = detectGitBranch(this.cwd);
         if (restore && branch !== state.workspaceBranch) throw new Error("当前分支与原任务不符，请先切回原工作分支。");
@@ -985,6 +931,13 @@ export class OrchestratorEngine {
           state.detachedHead = head.stdout;
         }
         state.workspaceBranch = branch;
+      }
+      if (saved) {
+        state.plan = saved.plan;
+        state.selectedAgents = saved.agents;
+        state.planner = saved.planner;
+        state.phase = "开发";
+        plans(this.cwd).save({ ...saved, started: state.id });
       }
       const ok = await store.run(state, async () => {
         callbacks?.onTeamEvent?.({ type: "start", id: state.id, isolated: state.isolated, resumed: !!restore, round: state.round });
@@ -1078,38 +1031,7 @@ export class OrchestratorEngine {
         "team-plan"
       );
 
-      const plannerPrompt = [
-        `我们需要多 Agent 协作完成以下开发任务：\n${task}\n`,
-        `当前可用的官方执行 Agent 列表：${available.join(", ")}`,
-        "请先快速浏览项目结构（只读），然后将任务拆解为 1 到 5 个边界清晰、互不冲突的子任务，并严格输出一个 ```json 代码块，格式如下：",
-        "每项 id 唯一。dependsOn 列出必须先完成的子任务 id，无依赖用 []，禁止循环。共享文件尽量按依赖顺序修改。",
-        "```json",
-        '{',
-        '  "summary": "整体架构方案简述",',
-        '  "subtasks": [',
-        '    {',
-        '      "id": "step-1",',
-        '      "title": "子任务简短标题",',
-        `      "assignee": "${available[0]}",`,
-        '      "prompt": "给该执行 Agent 的详细开发指令与边界约束",',
-        '      "dependsOn": [],',
-        '      "filesHint": ["涉及的文件路径"]',
-        '    }',
-        '  ]',
-        '}',
-        "```",
-      ].join("\n");
-
-      callbacks?.onTeamEvent?.({ type: "phase", phase: "规划", agent: planner });
-      const planRes = await observeTeamTurn(callbacks?.onTeamEvent, {
-        prompt: plannerPrompt,
-        outputSchema: teamPlanJsonSchema(available),
-        cwd: this.cwd,
-        mode: "readonly",
-        freshSession: true,
-        signal,
-        onEvent: withoutAnswerText(callbacks?.onStreamEvent),
-      }, opts => this.providers[planner].runTurn(opts));
+      const planRes = await this.requestPlan(task,available,planner,callbacks,signal);
 
       if (!planRes.ok || readBlocked(planRes, false) || signal?.aborted) {
         state.reason = describeTurnProblem(planRes);
@@ -1632,6 +1554,7 @@ export class OrchestratorEngine {
         state: signal?.aborted ? "中断" : !report.ok ? "失败" : !report.message ? "无改动"
           : checked ? "检查通过" : "试合并通过",
       });
+      state.verifiedHead = report.ok ? report.verifiedHead : undefined;
       if (report.message) note(report.message);
       if (!report.ok) state.reason = report.message.slice(0, 300);
       const incomplete = finalized.filter(f => f.incomplete);
@@ -1761,6 +1684,7 @@ export class OrchestratorEngine {
       lines.push("验证未通过或未完成，已保留任务分支，请先核查：", ...Array.from(leases.values(), l => l.branchName));
     } else if (kept.length > 0) {
       lines.push(
+        "预览交付 /merge " + state.id + " --preview",
         "以下提交已通过验收，确认无误后可在当前工作区合并：",
         ...kept.map((b) => `  git merge ${b}`)
       );

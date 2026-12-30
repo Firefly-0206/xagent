@@ -59,6 +59,8 @@ try {
   invalid(["ask", "--mode", "readoly"], /--mode/);
   assert.equal(JSON.parse(local("ask", "--json").stdout).ok, false);
   assert.match(local("undo", "list").stdout, /没有可用/);
+  assert.match(local("plan", "list").stdout, /plan show/);
+  assert.notEqual(local("merge", "0123456789ab", "--preview").status, 0);
   assert.match(local("team", "clean").stdout, /没有可安全清理/);
   // The executable only echoes stdin as a Claude result. Never use a real provider here.
   const fixture = join(temp, "echo.cjs");

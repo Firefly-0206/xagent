@@ -192,7 +192,12 @@ export class WorktreeManager {
           return { ok: false, message: `试合并失败（${branch.branchName}）\n${detail.slice(0, 1800)}` };
         }
       }
+      const head = runGit(temp.path, ["rev-parse", "--verify", "HEAD"]);
+      if (!head.ok) return { ok: false, message: "无法读取试合并提交。" };
       const result = await check(temp.path);
+      if (head.stdout !== runGit(temp.path, ["rev-parse", "--verify", "HEAD"]).stdout)
+        return { ok: false, message: "检查期间试合并提交发生变化。" };
+      if (result.ok) result.verifiedHead = head.stdout;
       return { ...result, message: `试合并成功（基线 ${first.baseSha.slice(0, 8)}，${branches.length} 个分支）。${result.message}` };
     };
     let result: IntegrationResult;

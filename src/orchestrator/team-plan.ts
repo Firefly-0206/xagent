@@ -127,3 +127,27 @@ export function renderTeamPlan(subtasks: TeamSubtask[], summary?: string): strin
     ]),
   ].join("\n");
 }
+
+export function planningPrompt(task: string, available: AgentId[]) {
+  return [
+    `我们需要多 Agent 协作完成以下开发任务：\n${task}\n`,
+    `当前可用的官方执行 Agent 列表：${available.join(", ")}`,
+    "请先快速浏览项目结构（只读），然后将任务拆解为 1 到 5 个边界清晰、互不冲突的子任务，并严格输出一个 ```json 代码块，格式如下：",
+    "每项 id 唯一。dependsOn 列出必须先完成的子任务 id，无依赖用 []，禁止循环。共享文件尽量按依赖顺序修改。",
+    "```json",
+    '{',
+    '  "summary": "整体架构方案简述",',
+    '  "subtasks": [',
+    '    {',
+    '      "id": "step-1",',
+    '      "title": "子任务简短标题",',
+    `      "assignee": "${available[0]}",`,
+    '      "prompt": "给该执行 Agent 的详细开发指令与边界约束",',
+    '      "dependsOn": [],',
+    '      "filesHint": ["涉及的文件路径"]',
+    '    }',
+    '  ]',
+    '}',
+    "```",
+  ].join("\n");
+}

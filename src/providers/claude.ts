@@ -283,6 +283,8 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
     this.activeEffort = options?.effort;
   }
 
+  public restoreSession(id: string): void { this.sessionId = id; }
+
   public getSessionId(): string | undefined {
     return this.sessionId;
   }

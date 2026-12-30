@@ -348,6 +348,8 @@ export class CodexAdapter implements ProviderAdapter {
     this.persistOneOffSessions = options?.persistOneOffSessions ?? false;
   }
 
+  public restoreSession(id: string): void { this.threadId = id; }
+
   public getSessionId(): string | undefined {
     return this.threadId;
   }

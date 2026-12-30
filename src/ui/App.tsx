@@ -1,3 +1,5 @@
+import { mergeTeam } from "../orchestrator/merge.js";
+import { executionId } from "../orchestrator/plans.js";
 import { AgentPicker } from "./AgentPicker.js";
 import { AGENTS, editRoster, splitSelection, type Selection } from "../agents.js";
 import { routeAuto, describeRoute } from "../orchestrator/auto.js";
@@ -104,7 +106,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
       id: "welcome-0",
       role: "system",
       content:
-        "欢迎使用 XAgent CLI！输入 /model 选择模型，/help 查看指令。\n" + access.status(),
+        "欢迎使用 XAgent CLI！输入 /model 选择模型，/help 查看指令。\n" + access.status() + "\n/sessions 查看本地会话 · /session off 关闭本窗口自动保存并开启新会话。",
       timestamp: Date.now(),
     },
   ]);
@@ -357,7 +359,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
       let argText = restTokens.join(" ").trim();
       let cmd = cmdName.toLowerCase();
       let selection: Selection = {};
-      if (["/review", "/council", "/team"].includes(cmd)) {
+      if (["/review", "/council", "/team", "/plan"].includes(cmd)) {
         const group = splitSelection(restTokens);
         selection = group.selection;
         const clean = cmd === "/team" && group.rest[0] === "clean" && (group.rest.length === 1 || group.rest[1].startsWith("-"));
@@ -371,6 +373,41 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         argText = start === undefined ? "" : raw.slice(start).trimEnd();
         if (stop > 0) argText = argText.replace(/(^|\s)--(?:[ \t]|$|(?=\s))/, "$1").trimEnd();
       }
+      if (cmd === "/merge") {
+        appendTimeline({ role: "system", content: mergeTeam(access,restTokens,engine.getMode() === "write") });
+        return;
+      }
+      if (cmd === "/sessions" || cmd === "/session") {
+        if (cmd === "/sessions" && argText) throw Error("管理会话请用 /session。");
+        setIsBusy(true);
+        try {
+          const content = await engine.sessions.command(argText);
+          if (/^(new|on|off|resume|delete)\b/.test(argText)) {
+            expanded.current = undefined;
+            setTimeline([]);
+          }
+          appendTimeline({ role: "system", content });
+        } finally { setIsBusy(false); }
+        return;
+      }
+      const draft = cmd === "/plan" ? executionId(argText) : undefined;
+      if (cmd === "/plan" && !draft) {
+        const controller = new AbortController();
+        abortRef.current = controller;
+        setIsBusy(true);
+        try {
+          const result = await engine.withAgents(selection, () => engine.planCommand(argText,
+            { onSystemNote: handleSystemNote, onStreamEvent: handleStreamEvent }, controller.signal));
+          appendTimeline({ role: "system", content: result.content });
+          setPending(result.pending);
+        } finally {
+          setLiveStatuses(createInitialLiveStatuses());
+          setIsBusy(false);
+          abortRef.current = null;
+        }
+        return;
+      }
+      if (draft) cmd = "/team";
       if (previewTeam) {
         const content = engine.withAgents(selection, () => engine.previewTeam(argText));
         appendTimeline({ role: "system", content });
@@ -519,6 +556,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
 
       if (cmd === "/clear") {
         await engine.resetAllSessions();
+        engine.sessions?.detach();
         expanded.current = undefined;
         setTimeline([]);
         appendTimeline({
@@ -935,7 +973,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
             onAgentResult: handleAgentResult,
           };
           if (cmd === "/team") {
-            passed = await engine.withAgents(selection, () => engine.runTeamWorkflow(argText, callbacks, controller.signal));
+            passed = await engine.withAgents(selection, () => engine.runTeamWorkflow(argText, callbacks, controller.signal, undefined, draft));
           } else {
             passed = await engine.resumeTeamWorkflow(cmd === "/retry" ? "retry" : "resume", argText, callbacks, controller.signal);
           }
@@ -983,12 +1021,20 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
     ]
   );
 
+  const checkpoint = useCallback(() => {
+    try { engine.sessions?.save(); }
+    catch (error) { reportError(Error("本地会话未保存。" + String(error))); }
+  }, [engine,reportError]);
+
   const handleSubmit = useCallback(
     (input: string) => {
       appendTimeline({ role: "user", content: input });
 
       if (/^\/[^\s/]+(?:\s|$)/.test(input)) {
-        void runSlashCommand(input).catch(reportError).finally(() => setStopping(false));
+        void runSlashCommand(input).catch(reportError).finally(() => {
+          if (/^\/(team|auto|council|review|plan|resume|retry)\b/i.test(input)) checkpoint();
+          setStopping(false);
+        });
         return;
       }
 
@@ -1030,6 +1076,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
             );
 
       void taskPromise.catch(reportError).finally(() => {
+        checkpoint();
         setMode(engine.getMode());
         setStopping(false);
         setLiveStatuses(createInitialLiveStatuses());
@@ -1045,7 +1092,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
       handleSystemNote,
       leadAgent,
       reportError,
-      runSlashCommand,
+      runSlashCommand, checkpoint,
     ]
   );
 
@@ -1089,10 +1136,10 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
   useInput((input,key) => {
     if (!pending) return;
     if (key.escape || (key.ctrl && input === "c")) setPending(undefined);
-    else if (input.toLowerCase() === "e") { setSeed({ text: pending }); setPending(undefined); }
+    else if (input.toLowerCase() === "e") { setSeed({ text: pending.startsWith("/plan run ") ? "/plan edit " + pending.split(" ")[2] + " " : pending }); setPending(undefined); }
     else if (key.return) {
       setPending(undefined);
-      void runSlashCommand(pending).catch(reportError).finally(() => setStopping(false));
+      void runSlashCommand(pending).catch(reportError).finally(() => { checkpoint(); setStopping(false); });
     }
   }, { isActive: !!pending });
 
@@ -1128,7 +1175,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         />
       )}
       {isBusy && meter && <Text dimColor>{meter}</Text>}
-      {pending && <Text color="cyan">Enter 执行 · E 编辑 · Esc 取消</Text>}
+      {pending && <Text color="cyan">Enter 执行 · E 编辑 · Esc {pending.startsWith("/plan ") ? "保留草案" : "取消"}</Text>}
       <PromptInput
         seed={seed}
         enabled={enabled}

@@ -1,3 +1,8 @@
+import { mergeTeam } from "../src/orchestrator/merge.js";
+import { ProjectAccess } from "../src/project-access.js";
+import { plans, loadPlan } from "../src/orchestrator/plans.js";
+import { TeamStore } from "../src/orchestrator/team-state.js";
+import { parseCli } from "../src/cli-args.js";
 import { MODEL_CATALOG } from "../src/models.js";
 import { runGit } from "../src/orchestrator/worktree.js";
 import "./task-env.js";
@@ -593,4 +598,148 @@ it("reports why a Git process could not start",()=>{
   const res=runGit(join(tmpdir(),"not-there-"+Date.now()),["status"]);
   expect(res.ok).toBe(false);
   expect(res.stderr).toContain("ENOENT");
+});
+
+describe("saved workflows", () => {
+  function fixture() {
+    const cwd = mkdtempSync(join(tmpdir(),"xagent-flow-"));
+    const dir = mkdtempSync(join(tmpdir(),"xagent-trust-"));
+    tempDirs.push(cwd,dir);
+    const access = new ProjectAccess(cwd,dir);
+    access.change("allow");
+    const calls: RunTurnOptions[] = [];
+    const codex = mockProvider("codex",o => {
+      calls.push(o);
+      if (o.mode === "readonly") return JSON.stringify({ subtasks: [
+        { id:"api",title:"API",assignee:"codex",prompt:"api",filesHint:["api.ts"] },
+        { id:"ui",title:"UI",assignee:"agy",prompt:"ui",dependsOn:["api"] },
+      ] });
+      writeFileSync(join(o.cwd,"api.ts"),"accepted");
+      return "done";
+    });
+    let native: string | undefined;
+    codex.getSessionId = () => native;
+    codex.restoreSession = id => { native = id; };
+    codex.resetSession = async () => { native = undefined; };
+    const make = (sessionHistory = true) => new OrchestratorEngine({ cwd,access,
+      config:config({ enabledAgents:["codex","agy"], defaultAgent:"codex",sessionHistory,usageHistory:false }),
+      providers:{ codex, claude:mockProvider("claude",() => { throw Error("disabled"); }),
+        agy: mockProvider("agy",() => JSON.stringify({summary:"ok",notes:"",issues:[]})) } });
+    return { cwd, access, calls, make, codex };
+  }
+
+  it("validates dependencies, roster, versions and permissions without executing",async () => {
+    const {cwd,calls,make} = fixture();
+    const engine = make();
+    const draft = await engine.planCommand("build");
+    const id = draft.pending!.split(" ")[2];
+    expect(calls[0]).toMatchObject({mode:"readonly",freshSession:true});
+    await expect(engine.planCommand("remove "+id+" api")).rejects.toThrow();
+    await expect(engine.planCommand("deps "+id+" api ui")).rejects.toThrow();
+    await expect(engine.planCommand("assign "+id+" ui claude")).rejects.toThrow();
+    await engine.planCommand("deps "+id+" ui none");
+    await engine.planCommand("assign "+id+" ui codex");
+    await engine.planCommand("edit "+id+" ui revised");
+    expect(loadPlan(cwd,id).plan.subtasks[1]).toMatchObject({prompt:"revised",assignee:"codex"});
+    expect(() => loadPlan(cwd,id,draft.pending!.split(" ")[3])).toThrow();
+    engine.setMode("readonly");
+    expect(await engine.runTeamWorkflow("",undefined,undefined,undefined,id)).toBe(false);
+    expect(plans(cwd).get(id).started).toBeUndefined();
+    expect(calls).toHaveLength(1);
+  });
+
+  it("delivers the accepted commit only once and protects local changes",async () => {
+    const {cwd,access,calls,make} = fixture();
+    git(cwd,"init","-q");
+    git(cwd,"-c","user.name=Test","-c","user.email=test@example.com","commit","--allow-empty","-qm","init");
+    const base = git(cwd,"rev-parse","HEAD");
+    const engine = make();
+    const draft = (await engine.planCommand("build")).pending!.split(" ")[2];
+    await engine.planCommand("remove "+draft+" ui");
+    const notes: string[] = [];
+    expect(await engine.runTeamWorkflow("",{onSystemNote:n => notes.push(n)},undefined,undefined,draft),notes.join("\n")).toBe(true);
+    expect(calls).toHaveLength(2);
+    expect(() => loadPlan(cwd,draft)).toThrow();
+    const id = plans(cwd).get(draft).started!;
+    const task = new TeamStore(cwd).getTask(id);
+    const preview = mergeTeam(access,[id,"--preview"],false);
+    expect(preview).toContain("+accepted");
+    const args = [id,"--confirm",preview.slice(-12)];
+    expect(() => mergeTeam(access,args,false)).toThrow();
+    expect(() => mergeTeam(access,[id,"--confirm","000000000000"],true)).toThrow();
+    git(cwd,"config","status.showUntrackedFiles","no");
+    writeFileSync(join(cwd,"api.ts"),"local");
+    expect(() => mergeTeam(access,args,true)).toThrow(/未提交/);
+    writeFileSync(join(cwd,".git","info","exclude"),".xagent/\napi.ts\n");
+    expect(() => mergeTeam(access,args,true)).toThrow(/忽略/);
+    expect(readFileSync(join(cwd,"api.ts"),"utf8")).toBe("local");
+    rmSync(join(cwd,"api.ts"));
+    const ref = "refs/heads/xagent/"+task.branches[0].id;
+    git(cwd,"update-ref",ref,base);
+    expect(() => mergeTeam(access,args,true)).toThrow(/变化/);
+    git(cwd,"update-ref",ref,task.branches[0].tip!);
+    expect(git(cwd,"rev-parse","HEAD")).toBe(base);
+    expect(mergeTeam(access,args,true)).toContain("已合并");
+    expect(git(cwd,"rev-parse","HEAD")).toBe(task.verifiedHead);
+    expect(git(cwd,"rev-parse","refs/xagent/backups/"+id+"-"+args[2])).toBe(base);
+    expect(() => mergeTeam(access,args,true)).toThrow(/基线/);
+  },60000);
+
+  it("fast-forwards to the combined trial merge after both temporary worktrees disappear", async () => {
+    const {cwd,access,make,codex} = fixture();
+    git(cwd,"init","-q");
+    git(cwd,"-c","user.name=Test","-c","user.email=test@example.com","commit","--allow-empty","-qm","init");
+    codex.runTurn = mockProvider("codex", o => {
+      if (o.mode === "readonly") return JSON.stringify({subtasks:["first","second"].map(id =>
+        ({id,title:id,prompt:id,assignee:"codex"}))});
+      writeFileSync(join(o.cwd,o.prompt.split("\n")[0]+".ts"),"done");
+      return "finished";
+    }).runTurn;
+    const notes: string[] = [];
+    const ok = await make().runTeamWorkflow("parallel",{onSystemNote:n => notes.push(n)});
+    expect(ok,notes.join("\n")).toBe(true);
+    const [task] = new TeamStore(cwd).list().tasks;
+    expect(task.branches).toHaveLength(2);
+    expect(task.branches.map(b => b.tip)).not.toContain(task.verifiedHead);
+    const preview = mergeTeam(access,[task.id],false);
+    expect(preview).toContain("first.ts");
+    expect(preview).toContain("second.ts");
+    mergeTeam(access,[task.id,"--confirm",preview.slice(-12)],true);
+    expect(git(cwd,"rev-parse","HEAD")).toBe(task.verifiedHead);
+    expect(readFileSync(join(cwd,"second.ts"),"utf8")).toBe("done");
+  },60000);
+
+  it("restores native IDs and handoffs, detects competing edits, and respects privacy",async () => {
+    const {make,codex} = fixture();
+    const first = make();
+    first.blackboard.recordTurn("codex","question","answer");
+    codex.restoreSession!("thread-1");
+    first.sessions.save();
+    const id = (await first.sessions.command("rename login")).split(" ")[1];
+    await first.sessions.command("new");
+    expect(codex.getSessionId()).toBeUndefined();
+    const other = make();
+    expect(await other.sessions.command("resume "+id)).toContain("answer");
+    expect(other.blackboard.buildDeltaHandoff("agy")).toContain("answer");
+    expect(codex.getSessionId()).toBe("thread-1");
+    await codex.resetSession();
+    expect(other.blackboard.buildFullHandoff()).toContain("answer");
+    await first.sessions.command("resume "+id);
+    await first.sessions.command("rename renamed");
+    await expect(other.sessions.command("rename stale")).rejects.toThrow(/其他窗口/);
+    await first.sessions.command("off");
+    first.blackboard.recordTurn("codex","secret","private");
+    first.sessions.save();
+    expect(await first.sessions.command("list")).not.toContain("secret");
+    await first.sessions.command("delete "+id+" --confirm");
+    expect(await first.sessions.command("list")).not.toContain(id);
+    await expect(make(false).sessions.command("on")).rejects.toThrow();
+  });
+
+  it("parses plan selection and only grants once for explicit execution", () => {
+    expect(parseCli(["plan","--agents","codex,agy","build"]).selection).toEqual({agents:"codex,agy"});
+    expect(() => parseCli(["plan","--allow-once","build"])).toThrow();
+    expect(parseCli(["plan","run","0123456789ab","--allow-once"]).once).toBe(true);
+    expect(parseCli(["merge","0123456789ab","--preview"]).sub).toBe("merge");
+  });
 });

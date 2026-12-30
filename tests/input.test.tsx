@@ -68,6 +68,8 @@ it("App treats a Unix path as a prompt and rejects an empty council mention", as
     getEnableSubagents: () => false, getAllModels: () => blank, getAllEfforts: () => blank,
     checkAllHealth: async () => ({ claude: available, codex: available, agy: available }),
     withAgents: (_:unknown, fn:()=>string) => fn(), previewTeam:vi.fn(() => "preview"),
+    planCommand: vi.fn(async () => ({content:"draft", pending:"/plan run 0123456789ab 123"})),
+    sessions:{save:vi.fn(),command:vi.fn(async () => "saved")},
     runTeamWorkflow: vi.fn(), setAuto:vi.fn(),
     runSingleTurn: vi.fn(async () => ({})), runCouncil: vi.fn(async () => []),
   };
@@ -85,6 +87,12 @@ it("App treats a Unix path as a prompt and rejects an empty council mention", as
     await send("/team --preview next -- --literal", "\r", "\r");
     expect(engine.runTeamWorkflow.mock.calls[1][0]).toBe("next --literal");
     expect(engine.runTeamWorkflow).toHaveBeenCalledTimes(2);
+    await send("/plan build","\r","\x1b");
+    expect(engine.runTeamWorkflow).toHaveBeenCalledTimes(2);
+    await send("/plan build","\r","\r");
+    expect(engine.runTeamWorkflow.mock.calls[2][4]).toBe("0123456789ab 123");
+    await send("/sessions","\r");
+    expect(engine.sessions.command).toHaveBeenCalledWith("");
     await send("@all", "\r", "/home/a.log 帮我分析", "\r");
     expect(engine.runCouncil).not.toHaveBeenCalled();
     expect(engine.runSingleTurn.mock.calls[0]).toEqual(expect.arrayContaining(["/home/a.log 帮我分析"]));

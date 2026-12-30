@@ -3,7 +3,7 @@ import { dirname, join, isAbsolute, delimiter } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { runJsonlSubprocess } from "../providers/subprocess.js";
 
-export interface IntegrationResult { ok: boolean; message: string; installedModules?: string; outputs?: Record<string, string> }
+export interface IntegrationResult { verifiedHead?: string; ok: boolean; message: string; installedModules?: string; outputs?: Record<string, string> }
 
 export const buildDirectories = ["dist", "build", "coverage", ".vitest"];
 

@@ -137,6 +137,17 @@ export class SharedBlackboard {
     this.agentCursor[agent] = this.seqCounter;
   }
 
+  public snapshot() { return this.entries.map(entry => ({ ...entry })); }
+
+  public restore(entries: BlackboardEntry[]): void {
+    this.clear();
+    for (const entry of entries) {
+      this.recordTurn(entry.agent,entry.userPrompt,entry.responseSummary,entry);
+      const last = this.entries.at(-1);
+      if (last) last.timestamp = entry.timestamp;
+    }
+  }
+
   public clear(): void {
     this.entries = [];
     this.retainedChars = 0;

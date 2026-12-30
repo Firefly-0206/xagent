@@ -7,12 +7,15 @@ import type { ProjectAccess } from "./project-access.js";
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 type Store = "memory" | "tasks";
 
-function base(kind: Store) {
+type Kind = Store | "sessions" | "plans";
+function base(kind: Kind) {
+  if (kind === "plans" || kind === "sessions") return process.env["XAGENT_" + kind.toUpperCase() + "_DIR"] ||
+    join(process.env.XAGENT_TASKS_DIR || join(homedir(), ".xagent"), kind);
   return process.env[kind === "tasks" ? "XAGENT_TASKS_DIR" : "XAGENT_MEMORY_DIR"] ||
     join(homedir(), ".xagent", kind);
 }
 
-export function stateDirectory(root: string, kind: Store): string {
+export function stateDirectory(root: string, kind: Kind): string {
   const { dev, ino, birthtimeNs } = statSync(root, { bigint: true });
   return join(base(kind), hash(JSON.stringify([realpathSync.native(root), String(dev), String(ino), String(birthtimeNs)])));
 }

@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { mergeTeam } from "./orchestrator/merge.js";
+import { executionId } from "./orchestrator/plans.js";
 import { AGENTS, editRoster, selectAgents } from "./agents.js";
 import { MODEL_CATALOG } from "./models.js";
 import { TeamStore } from "./orchestrator/team-state.js";
@@ -48,6 +50,9 @@ ${chalk.bold("用法:")}
   xagent review [scope]            启动多模型异构交叉 Code Review
   xagent budget | usage [today|week|month|project]
   --budget eco|balanced|quality --max-calls N --max-tokens N --parallel N --fixes N
+  xagent plan [--agents codex,agy] <任务>  只读规划并保存草案
+  xagent plan list | show ID | run ID      查看或执行计划
+  xagent merge ID [--preview | --confirm 确认码]  交付验收结果
   xagent team --preview "<task>"    本地预览分工和调用次数
   xagent team "<task>"             执行 拆解 -> 协作编码 -> 异构验收 全流程
   xagent scheduler                 查看 /team 调度偏好与同类任务执行记录
@@ -187,6 +192,10 @@ async function main(): Promise<void> {
   }
   const config = loadConfig(cwd, access.trusted);
   config.budget = { ...config.budget, ...parsed.budget };
+  if (sub === "merge") {
+    console.log(terminalText(mergeTeam(access,args,config.defaultMode === "write")));
+    return;
+  }
   if (sub === "team-clean") {
     if (once) access.change("once");
     console.log(terminalText(cleanTeam(access, once || config.defaultMode === "write", args[2])));
@@ -285,6 +294,15 @@ async function main(): Promise<void> {
         passed = results.length > 0 && results.every(r => r.ok && r.text.trim().length > 0);
         if (!passed && !controller.signal.aborted) {
           console.error(`${sub} 未完整执行，请检查可用的 Agent 和上方输出。`);
+        }
+      } else if (sub === "plan") {
+        const draft = executionId(task);
+        if (draft) passed = await engine.withAgents(parsed.selection,
+          () => engine.runTeamWorkflow("",printer,controller.signal,undefined,draft));
+        else {
+          const result = await engine.withAgents(parsed.selection, () => engine.planCommand(task,printer,controller.signal));
+          console.log(terminalText(result.content));
+          passed = true;
         }
       } else if (sub === "team") {
         passed = await engine.withAgents(parsed.selection, () => engine.runTeamWorkflow(task, printer, controller.signal));

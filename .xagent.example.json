@@ -11,6 +11,7 @@
   "budget": { "strategy": "balanced", "calls": 0, "tokens": 0 },
   "autoModel": false,
   "autoEffort": false,
+  "sessionHistory": true,
   "usageHistory": true,
   "persistOneOffSessions": false,
   "autoSwitchModelOnQuota": true,

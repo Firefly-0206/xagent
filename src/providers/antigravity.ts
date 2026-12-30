@@ -1,6 +1,7 @@
+import { type DaemonHandle, shutdownDaemon, spawnDaemon } from "./agy-daemon.js";
 import { createAgyCliParserState, agyReadonlyNudge, buildAgyPermissionArgs, parseAgyJsonLine } from "./agy-events.js";
 export * from "./agy-events.js";
-import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFile } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -21,7 +22,7 @@ import type {
   ToolCallRecord,
 } from "../types.js";
 import { addUsage } from "./usage.js";
-import { probe, trackChild, directCommand, isCmdBatchFile, killProcessSafely, runJsonlSubprocess } from "./subprocess.js";
+import { probe, directCommand, isCmdBatchFile, runJsonlSubprocess } from "./subprocess.js";
 import { parseJsonLoose } from "./structured.js";
 import {
   AGY_FALLBACK_MODEL,
@@ -38,32 +39,6 @@ import {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BRIDGE_SCRIPT_PATH = resolve(__dirname, "../../bridges/antigravity_bridge.py");
-
-interface DaemonHandle {
-  child: ChildProcessWithoutNullStreams;
-  mode: PermissionMode;
-  cwd: string;
-  model?: string;
-  effort?: EffortLevel;
-  sessionId?: string;
-}
-
-async function stopDaemon(child: ChildProcessWithoutNullStreams): Promise<void> {
-  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
-  const exited = new Promise<void>(resolve => child.once("exit", () => resolve()));
-  killProcessSafely(child);
-  await exited;
-}
-
-async function shutdownDaemon(handle: DaemonHandle): Promise<void> {
-  if (handle.child.exitCode !== null || handle.child.signalCode !== null) return;
-  try {
-    handle.child.stdin.write(JSON.stringify({ cmd: "shutdown" }) + "\n");
-  } catch {
-    // ignore
-  }
-  await stopDaemon(handle.child);
-}
 
 function hasGeminiApiKey(): boolean {
   return Boolean(
@@ -245,6 +220,9 @@ export class AntigravityAdapter implements ProviderAdapter {
       // best effort
     }
   }
+
+  public restoreSession(id: string): void { this.sessionId = id; }
+  public resumableId() { return this.daemon ? undefined : this.sessionId; }
 
   public getSessionId(): string | undefined {
     return this.sessionId;
@@ -630,7 +608,7 @@ export class AntigravityAdapter implements ProviderAdapter {
     }
 
     await this.resetSession();
-    const handle = await this.spawnDaemon(
+    const handle = await spawnDaemon(BRIDGE_SCRIPT_PATH,
       pythonBin,
       mode,
       cwd,
@@ -642,115 +620,6 @@ export class AntigravityAdapter implements ProviderAdapter {
     this.daemon = handle;
     this.sessionId = handle.sessionId;
     return { handle, spawnedNow: true };
-  }
-
-  /** Start a bridge daemon without touching the adapter's persistent session state. */
-  private async spawnDaemon(
-    pythonBin: string,
-    mode: PermissionMode,
-    cwd: string,
-    model?: string,
-    effort?: EffortLevel,
-    systemContext?: string,
-    signal?: AbortSignal
-  ): Promise<DaemonHandle> {
-    if (signal?.aborted) throw Error("已取消执行");
-    const args = [BRIDGE_SCRIPT_PATH, "--daemon", "--mode", mode, "--cwd", cwd];
-    const resolved = resolveAgyCliModelFlag(model, effort);
-    if (resolved.modelArg) args.push("--model", resolved.modelArg);
-    if (resolved.effortArg) args.push("--effort", resolved.effortArg);
-    if (systemContext) {
-      args.push("--system", systemContext);
-    }
-
-    const child = spawn(pythonBin, args, {
-      detached: process.platform !== "win32",
-      cwd,
-      env: { ...process.env, PYTHONIOENCODING: "utf-8" },
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
-
-    trackChild(child);
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdin.on("error", () => killProcessSafely(child));
-
-    let readySessionId: string | undefined;
-    await new Promise<void>((resolveReady, rejectReady) => {
-      let buf = "";
-      let errBuf = "";
-      const onAbort = () => onError(new Error("已取消执行"));
-      const timer = setTimeout(() => onError(new Error("Antigravity SDK 启动超时")), 30_000);
-
-      const cleanup = () => {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-        child.stdout.off("data", onData);
-        child.stderr.off("data", onErr);
-        child.off("close", onClose);
-        child.off("error", onError);
-      };
-
-      const onData = (chunk: string) => {
-        buf += chunk;
-        let idx: number;
-        while ((idx = buf.indexOf("\n")) !== -1) {
-          const line = buf.slice(0, idx).trim();
-          buf = buf.slice(idx + 1);
-          try {
-            const msg = JSON.parse(line) as {
-              type?: string;
-              sessionId?: string;
-              message?: string;
-            };
-            if (msg.type === "ready") {
-              readySessionId = msg.sessionId;
-              cleanup();
-              resolveReady();
-              return;
-            } else if (msg.type === "error") {
-              onError(new Error(msg.message || "Antigravity SDK 启动失败"));
-              return;
-            }
-          } catch {
-            // ignore non-json banner
-          }
-        }
-      };
-
-      const onErr = (chunk: string) => {
-        errBuf = (errBuf + chunk).slice(-65536);
-      };
-
-      const onClose = (code: number | null) => {
-        cleanup();
-        rejectReady(
-          new Error(errBuf.trim() || `Antigravity SDK 进程退出 (code ${code ?? "unknown"})`)
-        );
-      };
-
-      const onError = (err: Error) => {
-        cleanup();
-        void stopDaemon(child).then(() => rejectReady(err), rejectReady);
-      };
-
-      signal?.addEventListener("abort", onAbort, { once: true });
-      child.stdout.on("data", onData);
-      child.stderr.on("data", onErr);
-      child.on("close", onClose);
-      child.on("error", onError);
-    });
-
-    const handle: DaemonHandle = {
-      child,
-      mode,
-      cwd,
-      model,
-      effort,
-      sessionId: readySessionId,
-    };
-    return handle;
   }
 
   private async runViaPythonSdk(
@@ -768,7 +637,7 @@ export class AntigravityAdapter implements ProviderAdapter {
     let spawnedNow: boolean;
     try {
       if (ephemeral) {
-        handle = await this.spawnDaemon(
+        handle = await spawnDaemon(BRIDGE_SCRIPT_PATH,
           pythonBin,
           options.mode,
           options.cwd,

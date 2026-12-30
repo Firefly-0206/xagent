@@ -34,6 +34,7 @@ const configSchema = z.object({
   autoEffort: z.boolean().optional(),
   autoModel: z.boolean().optional(),
   contextLimits: z.partialRecord(agent, z.number().int().min(256).max(100000)).optional(),
+  sessionHistory: z.boolean().optional(),
   usageHistory: z.boolean().optional(),
   smartScheduling: z.boolean().optional(),
   idleTimeoutMs: z.number().int().min(0).max(2147483647).optional(),
@@ -112,6 +113,7 @@ export function loadConfig(cwd: string, trusted = true, proposed?: AgentId[]): X
       enabledAgents: merged.enabledAgents && raw.enabledAgents
         ? merged.enabledAgents.filter(id => raw.enabledAgents!.includes(id)) : raw.enabledAgents ?? merged.enabledAgents,
       disableAgyClaude: merged.disableAgyClaude || raw.disableAgyClaude,
+      sessionHistory: merged.sessionHistory === false ? false : raw.sessionHistory ?? merged.sessionHistory,
       usageHistory: merged.usageHistory === false ? false : raw.usageHistory ?? merged.usageHistory,
       budget: { ...merged.budget, ...raw.budget },
       contextLimits: { ...merged.contextLimits, ...raw.contextLimits },
