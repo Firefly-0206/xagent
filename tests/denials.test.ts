@@ -147,7 +147,7 @@ describe("engine handling of refused work", () => {
     expect(notes.join("\n")).toContain("1/2 个子任务未能完成");
   });
 
-  it("accepts a repaired denial only after a clean recheck", async () => {
+  it("does not automatically replay a partially denied direct write", async () => {
     let reviews = 0;
     let writes = 0;
     const issue = { subtask: "api", severity: "must_fix", file: "index.ts", title: "API", detail: "missing", fix: "implement" };
@@ -157,9 +157,9 @@ describe("engine handling of refused work", () => {
       codex: provider("codex", () => writes++ ? { text: "fixed" } : { text: "blocked", permissionDenials: DENIED }),
       agy: provider("agy", () => ({ text: "tests" })),
     }, { teamFixRounds: 1, smartScheduling: false });
-    expect(await engine.runTeamWorkflow("repair")).toBe(true);
-    expect(reviews).toBe(2);
-    expect(writes).toBe(2);
+    expect(await engine.runTeamWorkflow("repair")).toBe(false);
+    expect(reviews).toBe(1);
+    expect(writes).toBe(1);
   });
 
   it.each([

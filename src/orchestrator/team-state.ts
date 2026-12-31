@@ -20,6 +20,7 @@ export const TeamPlanSchema = z.object({
     assignee: agent,
     prompt: z.string(),
     dependsOn: z.array(z.string()).max(5).optional(),
+    fixIds: z.array(z.string().regex(/^F[1-9]\d*$/)).min(1).optional(),
     filesHint: z.array(z.string()).optional(),
   })).min(1).max(5),
 });
@@ -35,6 +36,7 @@ const checkpoint = z.object({
   pid: z.number().int().positive(),
   isolated: z.boolean(),
   workspaceBranch: z.string().optional(),
+  queueId: z.string().regex(/^[a-f0-9]{12}$/).optional(),
   fixBase: commit.optional(),
   verifiedHead: commit.optional(),
   detachedHead: commit.optional(),
@@ -173,12 +175,13 @@ export class TeamStore {
     return lines.join("\n") || (id ? "未找到指定任务。" : "当前项目暂无 /team 任务。");
   }
 
-  claim(action: "resume" | "retry", id: string): TeamState {
+  claim(action: "resume" | "retry", id: string, allowed: (s:TeamState)=>boolean = ()=>true): TeamState {
     const eligible = (s: TeamState) => s.status === "failed" || (action === "resume" && s.status === "paused");
     const state = id
       ? (/^[a-f0-9]{12}$/.test(id) && existsSync(join(this.dir, id + ".json")) ? this.read(id) : undefined)
-      : this.list().tasks.find(eligible);
+      : this.list().tasks.find(t=>eligible(t) && allowed(t));
     if (!state || !eligible(state)) throw new Error("没有符合条件的任务，请用 /tasks 查看状态和完整 ID。");
+    if (!allowed(state)) throw Error("队列任务请用 /queue resume 或核查后 /queue retry。");
     return state;
   }
 

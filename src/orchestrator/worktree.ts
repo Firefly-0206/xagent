@@ -58,7 +58,7 @@ function hooksPath(): string {
   return emptyHooks;
 }
 
-export function runGit(cwd: string, args: string[], patch = false): { ok: boolean; stdout: string; stderr: string } {
+export function runGit(cwd: string, args: string[], patch = false, preserveBom = false): { ok: boolean; stdout: string; stderr: string } {
   try {
     const res = spawnSync("git", ["-c", "core.hooksPath=" + hooksPath(), ...args], {
       cwd,
@@ -69,7 +69,7 @@ export function runGit(cwd: string, args: string[], patch = false): { ok: boolea
     });
     return {
       ok: !res.error && res.status === 0,
-      stdout: patch ? new TextDecoder("utf-8", { fatal: true }).decode(res.stdout ?? undefined)
+      stdout: patch ? new TextDecoder("utf-8", { fatal: true, ignoreBOM:preserveBom }).decode(res.stdout ?? undefined)
         : (res.stdout?.toString("utf8") ?? "").trim(),
       stderr: res.error?.message || res.stderr?.toString("utf8").trim() ||
         (res.status === 0 ? "" : "git " + (res.signal ?? "exit " + res.status)),

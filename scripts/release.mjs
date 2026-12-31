@@ -1,3 +1,4 @@
+import { checkQueueRecovery } from "./queue-regression.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -56,6 +57,8 @@ try {
     assert.equal(result.status, 2, result.error?.message || result.stderr);
     assert.match(result.stderr, expected);
   };
+  invalid(["queue","budget","calls","abc"],/参数/);
+  invalid(["plan","assign"],/参数/);
   invalid(["ask", "--mode", "readoly"], /--mode/);
   assert.equal(JSON.parse(local("ask", "--json").stdout).ok, false);
   assert.match(local("undo", "list").stdout, /没有可用/);
@@ -122,6 +125,7 @@ console.log(JSON.stringify({ type: "result", result }));
   writeFileSync(join(cwd, ".xagent.json"), '{"defaultMode":"readoly"}');
   invalid(["scheduler"], /defaultMode/);
   assert.equal(run("--version"), version);
+  checkQueueRecovery(temp,join(cwd,"node_modules",name,"bin","xagent.js"));
   const hash = createHash("sha256").update(readFileSync(tar)).digest("hex");
   mkdirSync(out, { recursive: true });
   copyFileSync(tar, join(out, pkg.filename));

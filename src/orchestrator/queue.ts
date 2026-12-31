@@ -15,11 +15,13 @@ const id = identity.shape.id;
 const count = z.number().int().nonnegative();
 const entry = z.object({
   id, task: z.string().min(1), isolated: z.boolean(), after: id.optional(), team: id.optional(),
+  delivered: z.union([z.literal("direct"),z.literal("unchanged"),z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)]).optional(),
   draft: z.string().optional(), estimate: count, agents: z.array(agentId),
   status: z.enum(["pending","running","failed","paused","done","skipped"]),
   calls: count, tokens: count, unknown: count, reason: z.string().optional(), until: count.optional(),
 });
 const schema = identity.extend({
+  retired: z.array(id).optional(),
   items: z.array(entry), limits: budgetSchema.pick({calls:true,tokens:true}),
   calls: count, tokens: count, unknown: count,
 });
@@ -32,6 +34,21 @@ function read(store: Records<Queue>): Queue {
   const {items,invalid} = store.list();
   if (invalid.length || items.some(i => i.id !== key)) throw Error("队列记录异常，未覆盖。");
   return items[0] ?? { id:key, updated:0, items:[], limits:{}, calls:0, tokens:0, unknown:0 };
+}
+
+// Also protect v1.7.0 checkpoints, which had no queueId on the team record.
+export function queuedTeams(root:string) {
+  const q=read(new Records(root,"queues",schema));
+  const owners=new Map(q.items.flatMap(i=>i.team ? [[i.team,i.id] as const] : []));
+  for (const id of q.retired ?? []) owners.set(id,"retired");
+  return owners;
+}
+
+function delivery(t:ReturnType<TeamStore["getTask"]>) {
+  if (t.status!=="done") return;
+  if (!t.isolated) return "direct";
+  if (t.verifiedHead) return t.verifiedHead;
+  if (t.branches.length && t.branches.every(b=>b.finalized && !b.tip && !b.retained)) return "unchanged";
 }
 
 function estimate(q: Queue) {
@@ -53,6 +70,8 @@ function editQueue(q: Queue, input: string, root: string, isolated: boolean) {
     const body = input.replace(/^\S+\s*/,"").replace(/^--after\s+\S+\s*/,"").trim();
     if (!body || body.startsWith("--")) throw Error(usage);
     const plan = action === "plan" ? loadPlan(root,body) : undefined;
+    if (after && (plan?.isolated ?? isolated) && !q.items.find(i=>i.id===after)?.isolated)
+      throw Error("直接写入的产物未必进入隔离分支，请先完成并提交前置任务，再添加独立任务。");
     if (plan && q.items.some(i => !finished(i) && i.draft?.startsWith(plan.id+" "))) throw Error("计划已入队。");
     q.items.push({ id:recordId(), task:plan?.task ?? body, after, isolated:plan?.isolated ?? isolated,
       draft:plan && plan.id+" "+plan.updated, agents:plan?.agents ?? [], estimate:plan ? plan.plan.subtasks.length+1 : 3,
@@ -61,6 +80,7 @@ function editQueue(q: Queue, input: string, root: string, isolated: boolean) {
     q.limits = schema.shape.limits.parse({...q.limits,[a]:Number(b)});
   } else if (action === "remove" && item && !b && (finished(item) || item.status === "pending")) {
     if (q.items.some(i => i.after === a)) throw Error("仍有依赖项，不能删除。");
+    if (item.team && item.status==="skipped") (q.retired ??=[]).push(item.team);
     q.items.splice(q.items.indexOf(item),1);
   } else if (action === "move" && item?.status === "pending" && /^\d+$/.test(b) && +b>=1 && +b<=q.items.length && !rest.length) {
     q.items.splice(q.items.indexOf(item),1);
@@ -127,7 +147,7 @@ export async function queueCommand(root: string, engine: OrchestratorEngine, tex
     for (const i of q.items) {
       if (finished(i)) continue;
       const previous = i.team ? tasks.getTask(i.team) : undefined;
-      if (previous?.status === "done") { i.status="done"; i.reason=undefined; save(); retry=false; continue; }
+      if (previous?.status === "done") { i.delivered=delivery(previous); i.status="done"; i.reason=undefined; save(); retry=false; continue; }
       if (previous?.status === "running") throw Error("关联任务仍在运行。");
       const stop = (reason:string, failed=false) => {
         i.status=failed?"failed":"paused"; i.reason=reason; save(); return display(q,false);
@@ -140,8 +160,11 @@ export async function queueCommand(root: string, engine: OrchestratorEngine, tex
       if (i.after) {
         const dep = q.items.find(p => p.id === i.after);
         if (dep?.status !== "done" || !dep.team) return stop("前置任务尚未完成。");
-        const t = tasks.getTask(dep.team);
-        if (t.isolated && (!t.verifiedHead || !runGit(root,["--no-replace-objects","merge-base","--is-ancestor",t.verifiedHead,"HEAD"]).ok))
+        const target=dep.delivered ?? delivery(tasks.getTask(dep.team));
+        if (target==="direct" && i.isolated)
+          return stop("隔离任务无法确认直接写入的前置产物，请先提交并重新入队。");
+        if (!target || target!=="direct" && target!=="unchanged" &&
+            !runGit(root,["--no-replace-objects","merge-base","--is-ancestor",target,"HEAD"]).ok)
           return stop("请先核对并合并前置任务 /merge "+dep.team+" --preview");
       }
       if (engine.getMode() !== "write" || engine.getUseWorktree() !== i.isolated)
@@ -154,13 +177,15 @@ export async function queueCommand(root: string, engine: OrchestratorEngine, tex
       cb?.onSystemNote?.(display(q).content,"queue");
       try {
         const ok = await engine.budget.batch.run({
+          entryId:i.id,
+          paused() { if (existsSync(pause)) abort(); return controller.signal.aborted; },
           limited: !!(q.limits.calls || q.limits.tokens), canStart,
           begin(agent) {
             if (!i.agents.includes(agent)) i.agents.push(agent);
             i.calls++; q.calls++; i.unknown++; q.unknown++; save();
           },
           finish(r) {
-            if (r?.usage) {
+            if (r?.usage && !r.usage.tokensUnknown) {
               const n=r.usage.inputTokens+r.usage.outputTokens;
               i.tokens+=n; q.tokens+=n; i.unknown--; q.unknown--; save();
             }
@@ -181,6 +206,7 @@ export async function queueCommand(root: string, engine: OrchestratorEngine, tex
           if (reason?.includes("额度") || controller.signal.aborted || engine.budget.lastBlocked) return stop(reason || "已暂停，请检查预算。");
           return stop((reason || "未完成")+" · /queue retry 或 /queue skip",true);
         }
+        i.delivered=delivery(tasks.getTask(i.team!));
         i.status="done"; save(); retry=false;
       } catch (err) { return stop(String(err),true); }
     }

@@ -305,6 +305,7 @@ export function resolveAgyCliModelFlag(
 
   const levels = MODEL_CATALOG.agy.find(p => p.id === lower)?.levels;
   if (levels?.length) {
+    if (lower==="gemini-4-carbon" && !effort && levels.includes("medium")) return {modelArg:lower+"-medium"};
     const level = effort === "max" && levels.includes("xhigh") ? "xhigh" : effort && levels.includes(effort) ? effort : levels.includes("high") ? "high" : levels[0];
     return { modelArg: lower + "-" + level };
   }

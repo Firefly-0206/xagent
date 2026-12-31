@@ -3,6 +3,7 @@ import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import type { ProjectAccess } from "../project-access.js";
 import { TeamStore, type TeamState } from "./team-state.js";
+import { queuedTeams } from "./queue.js";
 import { runGit } from "./worktree.js";
 
 type Branch = TeamState["branches"][number];
@@ -42,9 +43,10 @@ export function cleanTeam(access: ProjectAccess, writable: boolean, confirm = ""
   const owners = new Map<string, number>();
   for (const task of tasks) for (const b of task.branches) owners.set(b.id, (owners.get(b.id) ?? 0) + 1);
   let inspect: ReturnType<typeof inventory> | undefined;
+  const queued=queuedTeams(access.root);
   const plan = [];
   for (const task of tasks) {
-    if (task.status !== "done") continue;
+    if (task.status !== "done" || queued.has(task.id) && !task.queueId) continue;
     const branches = task.branches.map(b => owners.get(b.id) !== 1 || !task.isolated || invalid.length
       ? "keep" : (inspect ??= inventory(access.root))(b));
     if (!branches.includes("keep")) plan.push({ task, remove: task.branches.filter((_, i) => branches[i] === "delete") });
@@ -69,6 +71,12 @@ export function cleanTeam(access: ProjectAccess, writable: boolean, confirm = ""
       const check = task.branches.length ? inventory(access.root) : undefined;
       for (const b of task.branches) {
         if (check?.(b) !== (remove.includes(b) ? "delete" : "absent")) throw new Error("分支状态变化，请重新预览。");
+      }
+      if (task.verifiedHead) {
+        const ref="refs/xagent/verified/"+task.id;
+        if (runGit(access.root,["show-ref","--verify","--quiet",ref]).ok &&
+            !runGit(access.root,["update-ref","--no-deref","-d",ref,task.verifiedHead]).ok)
+          throw Error("验收引用变化，请重新检查。");
       }
       for (const b of remove) {
         const ref = "refs/heads/xagent/" + b.id;

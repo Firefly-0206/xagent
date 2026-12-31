@@ -42,7 +42,7 @@ export const PromptInput: React.FC<PromptInputProps> = ({
   }, [seed]);
 
   const rawKey = useRef("");
-  const paste = useRef<string | undefined>();
+  const paste = useRef("");
   const draft = useRef({ chars: [] as string[], cursor: 0 });
   const { stdin } = useStdin();
   // Ink 5 removes Home and End sequences before passing keys to useInput.
@@ -65,14 +65,34 @@ export const PromptInput: React.FC<PromptInputProps> = ({
     // Ink strips the leading escape from bracketed paste. Keep the raw payload,
     // including newlines, as editable text until an explicit Enter.
     const raw = rawKey.current;
-    if (!isBusy && !teamActive && (paste.current !== undefined || raw.startsWith("\x1b[200~"))) {
-      const payload = paste.current === undefined ? raw.slice(6) : paste.current + raw;
-      const end = payload.indexOf("\x1b[201~");
-      if (end < 0) { paste.current = payload; return; }
-      paste.current = undefined;
-      const incoming = Array.from(payload.slice(0,end).replace(/\r\n?/g,"\n").replace(/[\x00-\x08\x0b-\x1f\x7f]/g,""));
-      setChars([...chars.slice(0,cursor), ...incoming, ...chars.slice(cursor)]);
-      setCursor(cursor + incoming.length);
+    const startPaste="\x1b[200~", endPaste="\x1b[201~";
+    const partial=(s:string)=>[2,3,4,5].some(n=>s.endsWith(startPaste.slice(0,n)));
+    if (!isBusy && !teamActive && (paste.current || raw.includes(startPaste) || partial(raw))) {
+      let rest=paste.current+raw;
+      paste.current="";
+      let text="";
+      for (;;) {
+        const begin=rest.indexOf(startPaste);
+        if (begin<0) {
+          if (partial(rest)) {
+            const split=rest.lastIndexOf("\x1b");
+            paste.current=rest.slice(split);
+            rest=rest.slice(0,split);
+          }
+          text+=rest;
+          break;
+        }
+        text+=rest.slice(0,begin);
+        const end=rest.indexOf(endPaste,begin+startPaste.length);
+        if (end<0) { paste.current=rest.slice(begin); break; }
+        text+=rest.slice(begin+startPaste.length,end);
+        rest=rest.slice(end+endPaste.length);
+      }
+      const incoming=Array.from(text.replace(/\r\n?/g,"\n").replace(/[\x00-\x08\x0b-\x1f\x7f]/g,""));
+      if (incoming.length) {
+        setChars([...chars.slice(0,cursor),...incoming,...chars.slice(cursor)]);
+        setCursor(cursor+incoming.length);
+      }
       return;
     }
     if (!isBusy && !teamActive && /^[\x08\x7f]{2,}$/.test(raw)) {

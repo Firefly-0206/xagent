@@ -45,7 +45,7 @@ export async function prepareFix(root:string,input:string,ready:()=>Promise<Agen
     if (!f.line || f.line<1 || !f.detail.trim() || !f.title.trim() || /[:\\\x00-\x1f]/.test(f.file) ||
         f.file.split("/").some(p=>!p || p==="." || p==="..")) throw Error("核查未给出有效源码位置及证据。");
     const file=localFile(root,f.file,2_000_000);
-    const blob=runGit(root,["--no-replace-objects","show",head+":"+f.file],true);
+    const blob=runGit(root,["--no-replace-objects","show",head+":"+f.file],true,true);
     if (!blob.ok || file.includes(0) || blob.stdout.replaceAll("\r\n","\n")!==file.toString().replaceAll("\r\n","\n") ||
         f.line>blob.stdout.trimEnd().split("\n").length) throw Error("无法在当前提交核实 "+f.file+":"+f.line+"，请检查未提交修改。");
     const key=JSON.stringify([f.file,f.line,f.title.trim()]);
@@ -61,7 +61,7 @@ export async function prepareFix(root:string,input:string,ready:()=>Promise<Agen
   for (let n=0;n<items.length;n+=size) {
     const group=items.slice(n,n+size);
     subtasks.push({id:group[0].id,title:group.map(f=>f.id+" "+f.severity+" "+f.title).join("、"),
-      assignee:planner,prompt:safety+JSON.stringify(group),filesHint:[...new Set(group.map(f=>f.file))],
+      fixIds:group.map(f=>f.id),assignee:planner,prompt:safety+JSON.stringify(group),filesHint:[...new Set(group.map(f=>f.file))],
       dependsOn:n?[items[n-size].id]:[]});
   }
   const draft=plans(root).save({id:recordId(),updated:0,planner,agents,isolated:true,fixBase:head,

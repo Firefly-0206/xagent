@@ -1,3 +1,5 @@
+import { cleanTeam } from "../src/orchestrator/team-clean.js";
+import { mkdirSync } from "node:fs";
 import { queueCommand } from "../src/orchestrator/queue.js";
 import { historyText, openIssues, prepareReview } from "../src/orchestrator/review-history.js";
 import { mergeTeam } from "../src/orchestrator/merge.js";
@@ -857,9 +859,11 @@ describe("v1.7 continuous workflows",()=>{
     const stale=prepareReview(cwd,"--last");
     writeFileSync(file,"edited again\n");
     expect(()=>stale.save([],[])).toThrow(/变化/);
-    prepareReview(cwd,"--last").save([],[{verifiedFixed:[id]},{}]);
+    expect(()=>prepareReview(cwd,"--last").save([],[{verifiedFixed:[id]},{}])).toThrow(/verifiedFixed/);
+    expect(prepareReview(cwd,"--last").empty).toBe(false);
+    prepareReview(cwd,"--last").save([],[{verifiedFixed:[id]},{verifiedFixed:[]}]);
     expect(openIssues(cwd)[0].status).toBe("未复验");
-    prepareReview(cwd,"--changed").save([finding],[{}]);
+    prepareReview(cwd,"--changed").save([finding],[{verifiedFixed:[]}]);
     expect(openIssues(cwd)[0].status).toBe("仍存在");
     writeFileSync(file,"fixed\n");
     prepareReview(cwd,"--last").save([],[{verifiedFixed:[id]}]);
@@ -916,7 +920,12 @@ describe("v1.7 continuous workflows",()=>{
     expect((await q("start")).ok).toBe(false);
     expect((await q("resume")).content).toContain("写入结果未知");
     expect(calls.filter(c=>c.mode==="write")).toHaveLength(1);
+    const team=new TeamStore(cwd).list().tasks[0];
+    expect(await make(false).resumeTeamWorkflow("resume")).toBe(false);
+    expect(await make(false).resumeTeamWorkflow("retry",team.id)).toBe(false);
     expect((await q("skip")).content).toContain("skipped");
+    expect(await make(false).resumeTeamWorkflow("resume")).toBe(false);
+    expect(calls.filter(c=>c.mode==="write")).toHaveLength(1);
   },15000);
 
   it("accounts for reported tokens and reserves a verifier slot before dispatch",async()=>{
@@ -959,6 +968,144 @@ describe("v1.7 continuous workflows",()=>{
     expect((await q("resume")).ok).toBe(false);
     expect(dispatched).toBe(1);
   },15000);
+
+  it("honors an external pause between planning and dispatch without waiting for the poll timer",async()=>{
+    const {cwd,access,make,codex,calls}=repo();
+    access.change("allow");
+    const engine=make(false);
+    const original=codex.runTurn;
+    codex.runTurn=async o=>{
+      const r=await original(o);
+      if (o.mode==="readonly") await queueCommand(cwd,engine,"pause");
+      return r;
+    };
+    await queueCommand(cwd,engine,"add task");
+    expect((await queueCommand(cwd,engine,"start")).ok).toBe(false);
+    expect(calls.map(c=>c.mode)).toEqual(["readonly"]);
+    expect(readFileSync(join(cwd,"app.ts"),"utf8")).toBe("initial\n");
+  },15000);
+
+  it("keeps the verified target usable after merge and team cleanup",async()=>{
+    const {cwd,access,make}=repo();
+    access.change("allow");
+    const q=(text:string)=>queueCommand(cwd,make(),text);
+    const first=(await q("add first")).content.match(/[a-f0-9]{12}/)![0];
+    await q("add --after "+first+" second");
+    expect((await q("start")).ok).toBe(false);
+    const t=new TeamStore(cwd).list().tasks[0];
+    expect(git(cwd,"rev-parse","refs/xagent/verified/"+t.id)).toBe(t.verifiedHead);
+    const confirm=mergeTeam(access,[t.id],false).slice(-12);
+    mergeTeam(access,[t.id,"--confirm",confirm],true);
+    cleanTeam(access,true,cleanTeam(access,false).slice(-12));
+    expect(new TeamStore(cwd).list().tasks).toHaveLength(0);
+    expect(runGit(cwd,["rev-parse","--verify","refs/xagent/verified/"+t.id]).ok).toBe(false);
+    expect((await q("resume")).ok).toBe(true);
+  },40000);
+
+  it("accepts verified no-op dependencies and rejects uncommitted direct-to-isolated edges",async()=>{
+    const {cwd,access,make,codex}=repo();
+    access.change("allow");
+    const original=codex.runTurn;
+    codex.runTurn=async o=>o.mode==="write" ? {agent:"codex",ok:true,text:"no change needed",thinking:"",toolCalls:[],durationMs:1}:original(o);
+    const q=(text:string)=>queueCommand(cwd,make(),text);
+    const first=(await q("add first")).content.match(/[a-f0-9]{12}/)![0];
+    await q("add --after "+first+" second");
+    const result=await q("start");
+    expect(result.ok,result.content).toBe(true);
+    const direct=(await queueCommand(cwd,make(false),"add direct")).content.match(/[a-f0-9]{12} pending/)![0].split(" ")[0];
+    await expect(q("add --after "+direct+" isolated")).rejects.toThrow(/直接写入/);
+  },30000);
+
+  it("preserves two same-title issues and keeps staged severity separate",()=>{
+    const {cwd}=repo();
+    writeFileSync(join(cwd,"app.ts"),"line1\nline2\n");
+    git(cwd,"add",".");
+    const low={...finding,line:2,severity:"LOW" as const};
+    prepareReview(cwd,"--changed").save([finding,low],[{}]);
+    expect(openIssues(cwd).map(i=>i.finding.severity)).toEqual(["HIGH","LOW"]);
+    prepareReview(cwd,"--staged").save([{...low,line:1}],[{}]);
+    expect(openIssues(cwd).filter(i=>i.finding.severity==="HIGH")).toHaveLength(1);
+  },10000);
+
+  it.each(["--assume-unchanged","--skip-worktree"])("does not bless hidden changes under %s",flag=>{
+    const {cwd}=repo();
+    prepareReview(cwd,"--changed");
+    git(cwd,"update-index",flag,"app.ts");
+    writeFileSync(join(cwd,"app.ts"),"hidden\n");
+    expect(()=>prepareReview(cwd,"--changed")).toThrow(/隐藏/);
+    expect(()=>prepareReview(cwd,"--last")).toThrow(/隐藏/);
+  },10000);
+
+  it("refreshes a clean baseline, tracks Git mode and skips unrelated large files",()=>{
+    const {cwd}=repo();
+    writeFileSync(join(cwd,"large"),Buffer.alloc(17*1024*1024));
+    git(cwd,"add","large");git(cwd,"commit","-qm","large");
+    const write=(s:string)=>writeFileSync(join(cwd,"app.ts"),s+"\n");
+    write("change");
+    prepareReview(cwd,"--changed").save([],[{}]);
+    write("initial");
+    expect(prepareReview(cwd,"--changed").empty).toBe(true);
+    write("change");
+    expect(prepareReview(cwd,"--last").empty).toBe(false);
+    write("initial");
+    git(cwd,"update-index","--chmod=+x","app.ts");
+    git(cwd,"commit","-qm","mode");
+    expect(prepareReview(cwd,"--last").context).toContain("new mode 100755");
+  },20000);
+
+  it("rejects unresolved index conflicts before sending a staged review",()=>{
+    const {cwd}=repo();
+    git(cwd,"checkout","-qb","alternate");
+    writeFileSync(join(cwd,"app.ts"),"alternate\n"); git(cwd,"commit","-am","alternate");
+    git(cwd,"checkout","-q","-");
+    writeFileSync(join(cwd,"app.ts"),"main\n"); git(cwd,"commit","-am","main");
+    expect(runGit(cwd,["merge","alternate"]).ok).toBe(false);
+    expect(()=>prepareReview(cwd,"--staged")).toThrow(/冲突/);
+  },10000);
+
+  it("rejects stale lock scopes when a child becomes a repository",()=>{
+    const {cwd}=repo();
+    const child=join(cwd,"nested");mkdirSync(child);
+    const before=new ProjectAccess(child);
+    git(child,"init","-q");
+    expect(()=>before.lockDir).toThrow(/层级/);
+    expect(new ProjectAccess(child).lockDir).toBe(before.dir);
+  });
+
+  it("keeps only approved repair scope and reserves a verifier at edit time",async()=>{
+    const {cwd,make,codex}=repo();
+    writeFileSync(join(cwd,"app.ts"),"\uFEFFinitial\n");git(cwd,"commit","-am","bom");
+    writeFileSync(join(cwd,"report.md"),"report");
+    codex.runTurn=async()=>({agent:"codex",ok:true,thinking:"",toolCalls:[],durationMs:1,text:JSON.stringify({
+      summary:"checked",findings:[finding,{...finding,title:"discard-this"}]})});
+    const e=make();
+    const id=(await e.fixCommand("--report report.md")).pending!.split(" ")[2];
+    await expect(e.planCommand("assign "+id+" F2 agy")).rejects.toThrow(/验收/);
+    await e.planCommand("remove "+id+" F2");
+    expect(plans(cwd).get(id).task).not.toContain("discard-this");
+    expect(loadPlan(cwd,id).plan.subtasks[0].fixIds).toEqual(["F1"]);
+  },15000);
+
+  it.each(["empty","drift"])("blocks repair acceptance on %s",async scenario=>{
+    const {cwd,access,make,codex,calls}=repo();
+    access.change("allow");
+    writeFileSync(join(cwd,"report.md"),"report");
+    const id=(await make().fixCommand("--report report.md")).pending!.split(" ")[2];
+    const check=codex.checkHealth;
+    codex.checkHealth=async()=>{
+      if (scenario==="drift") git(cwd,"commit","--allow-empty","-qm","later");
+      return check();
+    };
+    const original=codex.runTurn;
+    codex.runTurn=async o=>{
+      if(o.mode!=="write") return original(o);
+      calls.push(o);
+      git(o.cwd,"commit","--allow-empty","-qm","empty");
+      return {agent:"codex",ok:true,thinking:"",text:"done",toolCalls:[],durationMs:1};
+    };
+    expect(await make().runTeamWorkflow("",{},undefined,undefined,id)).toBe(false);
+    expect(calls.filter(c=>c.mode==="write")).toHaveLength(scenario==="empty"?1:0);
+  },20000);
 
   it("consumes one authorization once and blocks dependent tasks until explicit delivery",async()=>{
     const {cwd,access,make,calls}=repo();

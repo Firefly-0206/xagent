@@ -74,7 +74,7 @@ export function updateProgress(p: TeamProgress, event: TeamEvent, now = Date.now
         ? { ...p, rows: update(event.id, r => ({ ...r, activity: clean(event.label) })) }
         : { ...p, activity: clean(event.label) };
     case "usage":
-      return { ...p, usage: addUsage(p.usage, event.usage), missing: p.missing + (event.usage ? 0 : 1),
+      return { ...p, usage: addUsage(p.usage, event.usage), missing: p.missing + (event.usage && !event.usage.tokensUnknown ? 0 : 1),
         rows: update(event.id, r => ({ ...r, usage: addUsage(r.usage, event.usage) })) };
     case "overlap": return { ...p, overlaps: event.count };
     case "check":
@@ -93,7 +93,7 @@ export function clock(ms: number): string {
 }
 
 export const completed = (p: TeamProgress) => p.rows.filter(r => r.state === "完成" || r.state === "复用").length;
-export const tokens = (usage?: TurnUsage) => usage ? formatTokens(usage.inputTokens + usage.outputTokens) : "—";
+export const tokens = (usage?: TurnUsage) => usage && !usage.tokensUnknown ? formatTokens(usage.inputTokens + usage.outputTokens) : "—";
 
 export function teamSummary(p: TeamProgress, outcome: string, now = Date.now()): string {
   const lines = [

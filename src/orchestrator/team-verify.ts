@@ -78,10 +78,11 @@ export function teamVerifyInstructions(subtasks: TeamSubtask[]): string[] {
  * Validate a verifier answer. Issues naming an unknown subtask go to the subtask whose
  * files mention the issue's file, else to the first subtask, so none is silently dropped.
  */
-export function parseTeamVerdict(value: unknown, subtasks: TeamSubtask[]): TeamVerdict | undefined {
+export function parseTeamVerdict(value: unknown, subtasks: TeamSubtask[], strict=false): TeamVerdict | undefined {
   const parsed = VerdictSchema.safeParse(value);
   if (!parsed.success || subtasks.length === 0) return undefined;
   const ids = new Set(subtasks.map((s) => s.id));
+  if (strict && parsed.data.issues.some(i=>!ids.has(i.subtask))) return undefined;
   const norm = (p: string) => {
     const path = p.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
     return process.platform === "win32" ? path.toLowerCase() : path;
@@ -104,11 +105,11 @@ export function parseTeamVerdict(value: unknown, subtasks: TeamSubtask[]): TeamV
 export function extractTeamVerdict(
   structured: unknown,
   text: string,
-  subtasks: TeamSubtask[]
+  subtasks: TeamSubtask[], strict=false
 ): TeamVerdict | undefined {
-  const fromStructured = parseTeamVerdict(structured, subtasks);
+  const fromStructured = parseTeamVerdict(structured, subtasks,strict);
   if (structured != null) return fromStructured;
-  return parseTeamVerdict(parseJsonLoose(text), subtasks);
+  return parseTeamVerdict(parseJsonLoose(text), subtasks,strict);
 }
 
 /** Issues the fix round acts on; optional ones are only reported. */
@@ -162,4 +163,13 @@ export function buildTeamFixPrompt(task: string, sub: TeamSubtask, issues: TeamI
     "",
     "要求：只修改与这些问题相关的代码，必要时补充测试；修复后运行项目已有的测试确认通过；如果认为某条不是问题，说明理由即可。",
   ].join("\n");
+}
+
+export function hasFixEvidence(notes:string,ids:string[]) {
+  const pieces=notes.split(/\[(F\d+)\]/);
+  const covered=new Set<string>();
+  for (let i=1;i<pieces.length;i+=2) {
+    if (/[\p{L}\p{N}]/u.test(pieces[i+1])) covered.add(pieces[i]);
+  }
+  return ids.length>0 && ids.every(id=>covered.has(id));
 }

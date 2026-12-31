@@ -30,6 +30,12 @@ afterEach(async () => {
 });
 
 describe("Antigravity SDK daemon sessions", () => {
+  it("includes the schema in the Python chat request",async()=>{
+    const adapter=new AntigravityAdapter();
+    adapters.push(adapter);
+    const result=await sdk(adapter)({mode:"readonly",outputSchema:{required:["file","title","detail"]}});
+    expect(result.text).toContain('"required":["file","title","detail"]');
+  });
   it("passes long Unicode context on stdin and reports the requested SDK tier", async () => {
     const adapter = new AntigravityAdapter();
     adapters.push(adapter);

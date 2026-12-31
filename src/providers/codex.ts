@@ -154,7 +154,7 @@ export function parseCodexJsonLine(
       return;
     }
 
-    if (type === "item.completed" && itemType === "file_change") {
+    if (itemType === "file_change") {
       const changes = Array.isArray(item.changes) ? item.changes : [];
       const paths = changes
         .map((c) => (c && typeof c === "object" ? (c as Record<string, unknown>).path : undefined))
@@ -162,8 +162,13 @@ export function parseCodexJsonLine(
       const summary = paths.join(", ") || "modified files";
       const failed = item.status === "failed" || item.status === "declined";
       if (item.status === "declined") state.permissionDenials.push({ toolName: "file_change", detail: summary });
-      state.toolCalls.push({ toolName: "file_change", summary, isError: failed || undefined });
-      emit?.({ type: "tool_call", agent: "codex", toolName: "file_change", summary });
+      const prior=state.toolItemIndex.get(itemId);
+      const record={toolName:"file_change",summary,isError:failed || undefined};
+      if (prior===undefined) {
+        state.toolItemIndex.set(itemId,state.toolCalls.push(record)-1);
+        emit?.({ type: "tool_call", agent: "codex", toolName: "file_change", summary });
+      } else state.toolCalls[prior]=record;
+      if (type!=="item.completed") return;
       emit?.({
         type: "tool_result",
         agent: "codex",
@@ -174,7 +179,7 @@ export function parseCodexJsonLine(
       return;
     }
 
-    if (type === "item.started" && itemType === "mcp_tool_call") {
+    if (itemType === "mcp_tool_call" && !state.toolItemIndex.has(itemId)) {
       const toolName = typeof item.tool === "string" ? item.tool : "mcp_tool";
       const server = typeof item.server === "string" ? `${item.server}:` : "";
       let summary = "";
@@ -196,7 +201,7 @@ export function parseCodexJsonLine(
         toolName: `${server}${toolName}`,
         summary,
       });
-      return;
+      if (type!=="item.completed") return;
     }
   }
 
@@ -208,9 +213,11 @@ export function parseCodexJsonLine(
   ) {
     const item = obj.item as Record<string, unknown>;
     const pos = typeof item.id === "string" ? state.toolItemIndex.get(item.id) : undefined;
-    const call = pos !== undefined ? state.toolCalls[pos] : undefined;
+    const call = pos !== undefined ? state.toolCalls[pos] : typeof item.id!=="string" ? state.toolCalls.at(-1) : undefined;
     const errObj = item.error && typeof item.error === "object" ? (item.error as Record<string, unknown>) : undefined;
-    const isError = item.status === "failed" || Boolean(errObj);
+    const declined=item.status==="declined";
+    if (declined) state.permissionDenials.push({toolName:call?.toolName ?? "mcp_tool",detail:call?.summary || "操作被拒绝"});
+    const isError = declined || item.status === "failed" || Boolean(errObj);
     const reason = errObj && typeof errObj.message === "string" ? firstLine(errObj.message) : "执行失败";
     if (isError) markToolCallFailed(call, reason);
     emit?.({
@@ -239,7 +246,7 @@ export function parseCodexJsonLine(
   if (type === "turn.failed") {
     state.turnFailed = true;
     const errObj = (obj.error ?? {}) as Record<string, unknown>;
-    const msg = typeof errObj.message === "string" ? errObj.message : "Codex turn failed";
+    const msg = typeof errObj.message === "string" && errObj.message.trim() ? errObj.message : "Codex turn failed";
     state.errorMessage = msg;
     emit?.({ type: "error", agent: "codex", message: msg });
   }
@@ -517,7 +524,7 @@ export class CodexAdapter implements ProviderAdapter {
         };
       }
 
-      if (state.errorMessage || outcome.exitCode !== 0 || !state.completed) {
+      if (state.turnFailed || state.errorMessage || outcome.exitCode !== 0 || !state.completed) {
         const errMsg =
           state.errorMessage ||
           (outcome.exitCode === 0 && !state.completed ? "客户端没有返回有效回答，缺少完成事件。" : outcome.stderr) ||
@@ -556,7 +563,8 @@ export class CodexAdapter implements ProviderAdapter {
         modelUsed: model,
         ok: true,
         structured: options.outputSchema ? parseJsonLoose(state.lastMessageText) : undefined,
-        text: state.fullText,
+        // Schema consumers must never recover an earlier verdict from the transcript.
+        text: options.outputSchema ? state.lastMessageText : state.fullText,
         thinking: state.fullThinking,
         toolCalls: state.toolCalls,
         permissionDenials: state.permissionDenials,

@@ -42,11 +42,11 @@ import { formatResetTime, isQuotaError, parseQuotaReset } from "../providers/quo
 import { firstLine } from "../providers/tool-summary.js";
 import { addUsage } from "../providers/usage.js";
 import { crossReview } from "./cross-review.js";
-import { queueEstimate } from "./queue.js";
+import { queueEstimate, queuedTeams } from "./queue.js";
 import { headAndTail, SharedBlackboard } from "./blackboard.js";
 import {
   buildTeamFixPrompt,
-  extractTeamVerdict,
+  extractTeamVerdict, hasFixEvidence,
   issuesToFix,
   renderTeamVerdict,
   teamVerifyInstructions,
@@ -781,7 +781,11 @@ export class OrchestratorEngine {
         if (saved.agents.some(id => !this.participants().includes(id))) throw Error("原计划参与者已禁用，请重新规划或恢复原名单。");
         task = saved.task;
       }
-      const state = restore ? store.claim(restore.action, restore.id) : store.create(task, this.useWorktree);
+      const owner=this.budget.batch.getStore()?.entryId;
+      const linked=restore && queuedTeams(this.cwd);
+      const state = restore ? store.claim(restore.action, restore.id,
+        t => (t.queueId ?? linked?.get(t.id)) === owner) : store.create(task, this.useWorktree);
+      if (owner) state.queueId=owner;
       if (saved?.fixBase) state.fixBase=saved.fixBase;
       if (state.fixBase && (!state.isolated || fixHead(this.cwd)!==state.fixBase))
         throw Error("修复基线已变化，请重新核查。");
@@ -824,7 +828,7 @@ export class OrchestratorEngine {
             onTeamEvent(event) {
               if (event.type === "usage") {
                 stats.calls++;
-                if (event.usage) {
+                if (event.usage && !event.usage.tokensUnknown) {
                   stats.input += event.usage.inputTokens;
                   stats.output += event.usage.outputTokens;
                 } else stats.missing++;
@@ -841,7 +845,7 @@ export class OrchestratorEngine {
       }, signal, () => this.budget.blocked ? "任务达到预算上限，请调整 /budget 后恢复。" : undefined,
         saved ? () => plans(this.cwd).save({ ...saved!, started: state.id }) : undefined);
       if (!ok && this.budget.blocked) callbacks?.onSystemNote?.("已暂停，请调整 /budget 后恢复。", "team");
-      callbacks?.onSystemNote?.(ok ? "任务已完成 " + state.id : "已保存进度，可执行 /resume " + state.id, "team");
+      callbacks?.onSystemNote?.(ok ? "任务已完成 " + state.id : state.queueId ? "进度已保存，请核查 /tasks "+state.id+" 后使用 /queue resume。" : "已保存进度，可执行 /resume " + state.id, "team");
       if (state.isolated && state.branches.length) {
         callbacks?.onSystemNote?.(`查看隔离分支：/diff ${state.id}。/undo 不会删除分支。`, "team");
       }
@@ -869,6 +873,12 @@ export class OrchestratorEngine {
     state: TeamState, store: TeamStore, callbacks?: OrchestratorCallbacks, signal?: AbortSignal
   ): Promise<boolean> {
     const task = state.task;
+    if (state.phase==="修复" && !this.teamFixRounds &&
+        state.issues.some(i=>!state.replies["fix:"+state.round+":"+i.subtask])) {
+      state.reason="存在未完成的修复，当前修复预算为 0。请调整 /budget fixes 后恢复。";
+      callbacks?.onSystemNote?.(state.reason,"team-fix");
+      return false;
+    }
     if (state.isolated && this.worktrees.hasLocalChanges()) {
       callbacks?.onSystemNote?.("当前工作区有未提交的修改。隔离任务从 Git 提交开始，不包含这些修改。", "team");
     }
@@ -955,6 +965,13 @@ export class OrchestratorEngine {
       store.save(state);
     }
     const subtasks = orderedTasks(state.plan.subtasks);
+    if (state.fixBase) {
+      if (state.plan.subtasks.some(t=>!t.fixIds)) throw Error("旧任务缺少完整问题清单，请重新生成修复计划。");
+      if (fixHead(this.cwd)!==state.fixBase || state.branches.some(b=>b.baseSha!==state.fixBase))
+        throw Error("修复基线已变化，请重新核查。");
+      if ((state.selectedAgents?.length ?? 0)>1 && !available.some(a=>subtasks.every(t=>t.assignee!==a)))
+        throw Error("修复任务缺少独立验收者，未启动写入。");
+    }
     callbacks?.onTeamEvent?.({ type: "plan", tasks: subtasks.map(({ id, title, assignee, dependsOn }) =>
       ({ id, title, assignee, dependsOn })) });
     const risks = overlaps(subtasks);
@@ -987,7 +1004,7 @@ export class OrchestratorEngine {
     if (signal?.aborted) return false;
     if (this.reportTeamProblems(subtasks, problems, callbacks)) return false;
 
-    if (problems.some(p => p.problem === "前置任务未完成")) return false;
+    if (problems.some(p=>p.problem==="前置任务未完成")) return false;
     const fixSummaries: string[] = [];
     let fixProblems: TeamProblem[] = [];
     return this.runTeamVerifyLoop(
@@ -1083,7 +1100,17 @@ export class OrchestratorEngine {
       }
       const toFix = issuesToFix(verdict);
       state.outstanding = toFix;
-      if (toFix.length === 0) return ready;
+      if (toFix.length === 0) {
+        if (ready && state.verifiedHead && !runGit(this.cwd,["update-ref","--no-deref",
+            "refs/xagent/verified/"+state.id,state.verifiedHead,""]).ok)
+          throw Error("无法保留验收提交，请检查 Git 引用后恢复。");
+        return ready;
+      }
+      if (!state.isolated && !ready) {
+        state.reason="直接写入未确认成功，已停止自动补做，请先核查文件和已执行操作。";
+        callbacks?.onSystemNote?.(state.reason,"team");
+        return false;
+      }
       if (state.round >= limit) {
         state.reason = toFix.map(issue => issue.title).join("；").slice(0, 300);
         callbacks?.onSystemNote?.(
@@ -1142,9 +1169,10 @@ export class OrchestratorEngine {
         const saved = state.branches.find(b => b.sub === sub.id);
         const lease = saved
           ? this.worktrees.restoreLease(saved.id, sub.assignee, saved.baseSha, saved.tip)
-          : this.worktrees.createLease(sub.id, sub.assignee, state.branches[0]?.baseSha);
+          : this.worktrees.createLease(sub.id, sub.assignee, state.fixBase ?? state.branches[0]?.baseSha);
         if (!lease) throw new Error("无法创建子任务工作区 " + sub.id);
         leases.set(sub.id, lease);
+        if (state.fixBase && (lease.baseSha!==state.fixBase || fixHead(this.cwd)!==state.fixBase)) throw Error("修复基线已变化，请重新核查。");
         if (!saved) {
           state.branches.push({ sub: sub.id, id: lease.id, baseSha: lease.baseSha });
           store.save(state);
@@ -1179,6 +1207,10 @@ export class OrchestratorEngine {
       callbacks?.onSystemNote?.("复用已完成步骤 " + key, "team");
       return { agent: sub.assignee, ok: true, text: state.replies[key], thinking: "", toolCalls: [], durationMs: 0 };
     }
+    if (kind==="exec" && state.phase==="修复" && state.issues.some(i=>i.subtask===sub.id)) {
+      // Rebuild the verification input without dispatching the original write again.
+      return {agent:sub.assignee,ok:true,notDispatched:true,text:"原开发步骤未确认，继续已记录的修复轮。",thinking:"",toolCalls:[],durationMs:0};
+    }
     const alreadyStarted=state.started.includes(key);
     if (alreadyStarted) {
       options.prompt += "\n这是一次断点恢复，请先检查工作区和 Git 中已完成的部分，保留已有改动，仅补齐尚未完成的工作。";
@@ -1188,6 +1220,7 @@ export class OrchestratorEngine {
     }
     const blocked = () => new Set([...this.getQuotaBlocks().map(b => b.agent), ...this.paused.keys()]);
     const replace = (reason: string) => {
+      if (state.fixBase) return false;
       const next = scheduler?.replacement(sub, blocked());
       if (!next) return false;
       const old = sub.assignee;
@@ -1390,7 +1423,7 @@ export class OrchestratorEngine {
       } else {
         record.tip = fin.tip;
         record.finalized = true;
-        if (res && !signal?.aborted && !describeTurnProblem(res)) {
+        if (res && !res.notDispatched && !signal?.aborted && !describeTurnProblem(res)) {
           state.replies[key] = headAndTail(res.text, 2000);
           if (fix) state.replies["exec:" + sub.id] = state.replies[key];
         }
@@ -1611,9 +1644,19 @@ export class OrchestratorEngine {
       "team-verify"
     );
 
+    const fixIds=state.plan?.subtasks.flatMap(t=>t.fixIds ?? []) ?? [];
+    if (state.fixBase && ready) {
+      const tree=(sha:string)=>runGit(this.cwd,["--no-replace-objects","rev-parse","--verify",sha+"^{tree}"]);
+      const base=tree(state.fixBase),target=state.verifiedHead && tree(state.verifiedHead);
+      if (!target || !target.ok || !base.ok || base.stdout===target.stdout) {
+        state.reason="修复没有可核实的净改动，无法确认已修复。";
+        callbacks?.onSystemNote?.(state.reason,"team-verify");
+        return undefined;
+      }
+    }
     const verifyRes = await observeTeamTurn(callbacks?.onTeamEvent, {
       prompt: [`原始需求：\n${task}\n`, ...bodyLines, ...teamVerifyInstructions(subtasks),
-        state.fixBase ? "逐项复验并在 notes 中用 [步骤ID] 记录证据，例如 [F1] 测试结果。未验证或未修复项必须列为 must_fix。":""].join("\n"),
+        state.fixBase ? "逐项复验 "+fixIds.join(", ")+"，在 notes 中用 [问题ID] 记录每个问题的非空证据，例如 [F1] 测试结果。未验证或未修复项必须列为 must_fix。":""].join("\n"),
       outputSchema: teamVerifyJsonSchema(subtasks.map((s) => s.id)),
       cwd: this.cwd,
       addDirs,
@@ -1646,9 +1689,9 @@ export class OrchestratorEngine {
       callbacks?.onAgentResult?.({ ...verifyRes, ok: false, error: "验收权限不足", notStreamed: true }, "team-verify");
       return undefined;
     }
-    const verdict = verifyRes.ok ? extractTeamVerdict(verifyRes.structured, verifyRes.text, subtasks) : undefined;
+    const verdict = verifyRes.ok ? extractTeamVerdict(verifyRes.structured, verifyRes.text, subtasks,!!state.fixBase) : undefined;
     if (state.fixBase && verdict && !issuesToFix(verdict).length &&
-        (!state.branches.some(b=>b.tip) || subtasks.some(t=>!verdict.notes.includes("["+t.id+"]")))) {
+        (!state.branches.some(b=>b.tip) || !hasFixEvidence(verdict.notes,fixIds))) {
       state.reason="缺少修复提交或逐项复验证据。";
       callbacks?.onSystemNote?.(state.reason,"team-verify");
       return undefined;

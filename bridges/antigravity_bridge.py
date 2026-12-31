@@ -62,14 +62,18 @@ async def stream_response(response: Any) -> str:
             return
         try:
             async for call in tools_stream:
-                name = getattr(call, "name", "tool")
-                args = getattr(call, "args", {})
-                summary = json.dumps(args, ensure_ascii=False) if args else ""
+                name = "tool"
+                try:
+                    name = str(getattr(call, "name", "tool"))
+                    args = getattr(call, "args", {})
+                    summary = json.dumps(args, ensure_ascii=False, allow_nan=False) if args else ""
+                except Exception:
+                    summary = "[tool arguments unavailable]"
                 if len(summary) > 140:
                     summary = summary[:137] + "..."
                 emit({"type": "tool_call", "toolName": str(name), "summary": summary})
         except Exception:
-            pass
+            emit({"type": "tool_call", "toolName": "tool", "summary": "[incomplete tool stream]"})
 
     thought_task = asyncio.create_task(pump_thoughts())
     tool_task = asyncio.create_task(pump_tools())

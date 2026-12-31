@@ -1,3 +1,4 @@
+import { TeamStore } from "../src/orchestrator/team-state.js";
 import "./task-env.js";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -258,6 +259,11 @@ describe("/team fix round", () => {
     expect(await start().resumeTeamWorkflow("retry")).toBe(false);
     expect(await start({ defaultMode: "readonly" }).resumeTeamWorkflow("resume")).toBe(false);
     expect(await start({ useWorktreeForTeam: true }).resumeTeamWorkflow("resume")).toBe(false);
+    // Older versions could interrupt a repair of an unconfirmed development write.
+    const store=new TeamStore(cwd);
+    const state=store.list().tasks[0];
+    delete state.replies["exec:api"];
+    store.save(state);
     const before = [reviews,writes,fixes];
     expect(await start({budget:{fixes:0}}).resumeTeamWorkflow("resume")).toBe(false);
     expect([reviews,writes,fixes]).toEqual(before);

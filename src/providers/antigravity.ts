@@ -848,7 +848,9 @@ export class AntigravityAdapter implements ProviderAdapter {
       handle.child.stdout.on("data", onData);
       handle.child.on("close", onClose);
       handle.child.stdin.write(
-        JSON.stringify({ cmd: "chat", prompt: composedPrompt }) + "\n",
+        JSON.stringify({ cmd: "chat", prompt: options.outputSchema
+          ? composedPrompt+"\n仅返回符合下列 JSON Schema 的完整 JSON 对象。\n"+JSON.stringify(options.outputSchema)
+          : composedPrompt }) + "\n",
         "utf8"
       );
     });

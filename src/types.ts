@@ -129,6 +129,7 @@ export interface RunTurnOptions {
 
 /** Token usage of one turn, normalised across the CLIs (see providers/usage.ts). */
 export interface TurnUsage {
+  tokensUnknown?: boolean;
   /** All prompt tokens, cached ones included. */
   inputTokens: number;
   /** Prompt tokens served from cache (part of inputTokens). */
@@ -226,6 +227,7 @@ export interface TimelineItem {
 }
 
 export interface TeamSubtask {
+  fixIds?: string[];
   id: string;
   title: string;
   assignee: AgentId;

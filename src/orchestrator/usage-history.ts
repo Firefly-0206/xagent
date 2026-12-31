@@ -17,7 +17,7 @@ export function saveUsage(cwd: string, r: RunTurnResult) {
   if (process.env.VITEST && !process.env.XAGENT_USAGE_DIR) return;
   const time = Date.now();
   const data = { time, project: project(cwd), agent: r.agent, duration: r.durationMs,
-    tokens: r.usage ? r.usage.inputTokens + r.usage.outputTokens : null, ok: r.ok };
+    tokens: r.usage && !r.usage.tokensUnknown ? r.usage.inputTokens + r.usage.outputTokens : null, ok: r.ok };
   mkdirSync(root(), { recursive: true, mode: 0o700 });
   appendFileSync(join(root(), new Date(time).toISOString().slice(0,10) + ".jsonl"),
     JSON.stringify(data) + "\n", { mode: 0o600 });

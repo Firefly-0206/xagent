@@ -8,6 +8,13 @@
 - **OpenAI Codex**（复用本地 ChatGPT Plus / Pro 订阅额度）
 - **Google Antigravity**（复用本地 Antigravity 订阅额度，支持官方 `google-antigravity` Python SDK 与 `agy` CLI）
 
+## v1.7.1 恢复与验收注意事项
+
+- 队列关联的任务只能从队列继续。普通 `/resume` 和 `/retry` 跳过这些任务。若提示写入结果未知，请先查看 `/tasks <任务ID>` 和实际文件，核实后用 `/queue retry` 补做，或用 `/queue skip` 跳过。暂停会阻止新派发，已经发生的写入仍需核查。
+- 已验收且没有改动的前置任务可以直接满足依赖。直接写入的结果无法保证出现在隔离工作区中，请先提交结果，再安排新的隔离任务。已通过的隔离提交由 `refs/xagent/verified/<任务ID>` 保留，随安全清理移除。
+- 修复验收要求相对核查提交存在净改动，每个问题都有独立的复验说明。旧修复任务若缺少问题清单，请保留已有分支，核对后重新生成计划。多助手修复需至少留一位独立验收者。
+- 增量审查发现冲突或隐藏索引标记时会停止，先检查 `git ls-files -u` 和 `git ls-files -v`。审查结果缺少必填复验数组时不会推进基线。旧版已被覆盖的历史无法从现有记录自动还原。
+
 ## 持续开发与复验（v1.7.0）
 
 交互命令也能在 Shell 中使用，把开头的 `/` 换成 `xagent ` 即可。下列示例中的 ID 请换成实际输出。
@@ -170,12 +177,12 @@ xagent doctor
 - 卸载请运行 `npm uninstall -g @firefly26/xagent-cli`。
 - `xagent update --check` 查询 [GitHub 正式版](https://github.com/Firefly-0206/xagent/releases)，不会自动安装。
 
-### 从 GitHub 附件安装 v1.7.0（可选）
+### 从 GitHub 附件安装 v1.7.1（可选）
 
-从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.7.0) 下载 `firefly26-xagent-cli-1.7.0.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
+从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.7.1) 下载 `firefly26-xagent-cli-1.7.1.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
 
 ```bash
-npm install -g ./firefly26-xagent-cli-1.7.0.tgz
+npm install -g ./firefly26-xagent-cli-1.7.1.tgz
 xagent --version
 xagent --help
 xagent doctor

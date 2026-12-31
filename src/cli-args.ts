@@ -136,6 +136,16 @@ export function parseCli(argv: string[], piped = false) {
 function parseCommand(argv: string[], piped: boolean) {
   const [sub, ...args] = argv;
   if (sub !== undefined && !commands.includes(sub)) throw new UsageError(`未知命令 ${sub}，请运行 xagent --help。`);
+  const body=args.join(" ").trim();
+  if (sub==="queue" && body) {
+    const budget=/^budget (calls|tokens) (\d+)$/.exec(body);
+    const valid=budget ? budgetSchema.safeParse({[budget[1]]:Number(budget[2])}).success :
+      /^(?:list|start|pause|resume|retry|skip|remove [a-f0-9]{12}|move [a-f0-9]{12} [1-9]\d*|plan (?:--after [a-f0-9]{12} )?[a-f0-9]{12}|add (?:--after [a-f0-9]{12} )?(?!--)\S[\s\S]*)$/.test(body);
+    if (!valid) throw new UsageError("队列参数无效，请运行 xagent queue 查看用法。");
+  }
+  if (sub==="plan" && args[0]!=="--" && /^(list|show|assign|remove|run|delete|edit|deps)(?:\s|$)/.test(body) &&
+      !/^(?:list|show [a-f0-9]{12}|run [a-f0-9]{12}(?: \d+)?|delete [a-f0-9]{12} confirm|remove [a-f0-9]{12} [\w-]+|assign [a-f0-9]{12} [\w-]+ (?:codex|claude|agy)|(?:edit|deps) [a-f0-9]{12} [\w-]+ \S[\s\S]*)$/.test(body))
+    throw new UsageError("计划参数无效，请运行 xagent plan list 查看用法。");
   if (sub==="review" && ["--changed","--staged","--last","--task","--since","--history"].includes(args[0])) {
     if (!/^--(changed|last|staged|since [^-\s]\S*|task [a-f0-9]{12}|history)$/.test(args.join(" ")))
       throw new UsageError("审查范围参数无效。");

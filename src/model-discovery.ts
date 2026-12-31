@@ -20,7 +20,7 @@ export function parseAgyModels(output: string): ModelPreset[] {
     const slug = match[1].toLowerCase();
     const tier = /-(low|medium|high|xhigh)$/.exec(slug)?.[1] as EffortLevel | undefined;
     const id = tier ? slug.slice(0, -tier.length - 1) : slug;
-    if (id === "default") continue;
+    if (["default","model_id","model-id","id","model"].includes(id)) continue;
     const preset: ModelPreset = map.get(id) ?? {
       id, agent: "agy", source: "AGY", aliases: [], levels: [],
       label: match[2].replace(/[\x00-\x1f\x7f-\x9f]/g, "").replace(/\s+\((?:low|medium|high|xhigh)\)$/i, ""),

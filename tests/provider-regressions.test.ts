@@ -72,3 +72,21 @@ except SystemExit as exc:
   expect(r.stdout).toContain("selected high None");
   expect(r.stdout).toContain("selected None gemini-helium-high");
 });
+
+it.skipIf(!python)("keeps SDK tool events after an unserializable argument",()=>{
+  const code=`
+import runpy, asyncio, types
+stream=runpy.run_path("bridges/antigravity_bridge.py")["stream_response"]
+async def tools():
+    yield types.SimpleNamespace(name="first",args={"value":object()})
+    yield types.SimpleNamespace(name="second",args={"value":1})
+class Reply:
+    tool_calls=tools()
+    async def __aiter__(self):
+        yield "answer"
+asyncio.run(stream(Reply()))
+`;
+  const r=spawnSync(python!,["-I","-X","utf8","-c",code],{encoding:"utf8",timeout:5000});
+  expect(r.status,r.stderr).toBe(0);
+  expect(r.stdout).toMatch(/first[\s\S]+second/);
+});

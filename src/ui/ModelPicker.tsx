@@ -141,7 +141,7 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
       onApply({
         agent: activeTab,
         model: currentModels[activeTab]?.toLowerCase() === modelVal?.toLowerCase() ? currentModels[activeTab] : modelVal,
-        effort: draftEfforts[activeTab],
+        effort: activeEffort,
         switchLead: key.return,
       });
     }

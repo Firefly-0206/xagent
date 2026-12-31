@@ -32,7 +32,20 @@ export class ProjectAccess {
   readonly root: string;
   readonly legacyRoot: string;
   readonly dir: string;
-  readonly lockDir: string;
+  private readonly initialLock: string;
+  private readonly stateRoot: string;
+  get lockDir() {
+    if (this.resolveLock()!==this.initialLock) throw Error("仓库层级已变化，请重新打开项目。");
+    return this.initialLock;
+  }
+  private resolveLock() {
+    let checkout=this.root;
+    while (dirname(checkout)!==checkout && !existsSync(join(checkout,".git"))) checkout=dirname(checkout);
+    if (checkout===this.root || !existsSync(join(checkout,".git"))) return this.dir;
+    const stat=statSync(checkout,{bigint:true});
+    const key=JSON.stringify([checkout,String(stat.dev),String(stat.ino)]);
+    return join(this.stateRoot,createHash("sha256").update(key).digest("hex"));
+  }
   private readonly file: string;
   private readonly identity: string;
   private once = false;
@@ -44,10 +57,8 @@ export class ProjectAccess {
     this.identity = JSON.stringify([this.root, String(stat.dev), String(stat.ino)]);
     this.dir = join(stateDir, createHash("sha256").update(this.identity).digest("hex"));
     // Trust and journals stay scoped to the launch directory. Serialize overlapping Git checkouts.
-    let checkout = this.root;
-    while (dirname(checkout) !== checkout && !existsSync(join(checkout, ".git"))) checkout = dirname(checkout);
-    this.lockDir = checkout === this.root || !existsSync(join(checkout, ".git")) ? this.dir :
-      new ProjectAccess(checkout, stateDir).dir;
+    this.stateRoot=stateDir;
+    this.initialLock=this.resolveLock();
     this.file = join(this.dir, "trust.json");
   }
 

@@ -1,3 +1,4 @@
+import { MODEL_CATALOG } from "../src/models.js";
 import { matchSuggestions } from "../src/commands.js";
 import { AgentPicker } from "../src/ui/AgentPicker.js";
 import { App } from "../src/ui/App.js";
@@ -50,6 +51,10 @@ it("keeps draft and history across picker toggles and edits multiline input", as
     expect(submit).toHaveBeenLastCalledWith("/session off");
     await send("\x1b[200~","/memory list","\x1b[201~","\r");
     expect(submit).toHaveBeenLastCalledWith("/memory list");
+    await send("\x1b[20","0~first\x1b[201~ second","\r");
+    expect(submit).toHaveBeenLastCalledWith("first second");
+    await send("\x1b[200~a\x1b[201~\x1b[200~b\x1b[20","1~","\r");
+    expect(submit).toHaveBeenLastCalledWith("ab");
     await send("abcd","\x7f\x7f","\r");
     expect(submit).toHaveBeenLastCalledWith("ab");
     await send("abcd","\x1b[D\x1b[D","!","\r");
@@ -83,7 +88,8 @@ it("App treats a Unix path as a prompt and rejects an empty council mention", as
     checkAllHealth: async () => ({ claude: available, codex: available, agy: available }),
     withAgents: (_:unknown, fn:()=>string) => fn(), previewTeam:vi.fn(() => "preview"),
     planCommand: vi.fn(async () => ({content:"draft", pending:"/plan run 0123456789ab 123"})),
-    sessions:{save:vi.fn(),command:vi.fn(async () => "saved")},
+    resetAllSessions:vi.fn(async()=>{await delay(240);}),
+    sessions:{detach:vi.fn(),save:vi.fn(),command:vi.fn(async () => "saved")},
     runTeamWorkflow: vi.fn(), setAuto:vi.fn(),
     runSingleTurn: vi.fn(async () => ({})), runCouncil: vi.fn(async () => []),
   };
@@ -117,6 +123,10 @@ it("App treats a Unix path as a prompt and rejects an empty council mention", as
     await send("/sessions","\r");
     expect(engine.sessions.command).toHaveBeenCalledWith("");
     await send("@all", "\r", "/home/a.log 帮我分析", "\r");
+    await send("/clear","\r","during reset","\r");
+    expect(engine.sessions.detach).toHaveBeenCalledTimes(1);
+    expect(engine.runSingleTurn).toHaveBeenCalledTimes(1);
+    await delay(250);
     expect(engine.runCouncil).not.toHaveBeenCalled();
     expect(engine.runSingleTurn.mock.calls[0]).toEqual(expect.arrayContaining(["/home/a.log 帮我分析"]));
   } finally { app.unmount(); }
@@ -135,4 +145,16 @@ it("uses space and enter to save a two-agent roster", async () => {
 it("completes exact slash commands and labels Astra consistently",()=>{
   expect(matchSuggestions("/agent")[0].label.split(" ")[0]).toBe("/agent");
   expect(matchSuggestions("@codex:astra")[0].desc).toContain("6.2");
+});
+
+it("applies the displayed default when an effort is unavailable",async()=>{
+  const preset=MODEL_CATALOG.codex.find(m=>m.id!=="default")!;
+  const prior=preset.levels;
+  preset.levels=["high"];
+  const blank={claude:undefined,codex:undefined,agy:undefined};
+  const apply=vi.fn();
+  const {app,send}=terminal(<ModelPicker initialAgent="codex" currentModels={{...blank,codex:preset.id}}
+    currentEfforts={{...blank,codex:"low"}} onApply={apply} onClose={vi.fn()}/>);
+  try { await send("\r"); expect(apply).toHaveBeenCalledWith(expect.objectContaining({effort:undefined})); }
+  finally { preset.levels=prior; app.unmount(); }
 });

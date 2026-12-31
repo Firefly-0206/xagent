@@ -701,3 +701,15 @@ it.each(["claude","codex","agy"])("does not replace a usable native ID on an emp
   expect(result.ok).toBe(false);
   expect(adapter.getSessionId()).toBe("valid-1");
 });
+
+it("does not recover a withdrawn Codex verdict from earlier messages",async()=>{
+  scriptedLines=[JSON.stringify({type:"item.completed",item:{type:"agent_message",id:"a",text:'{"summary":"pass","issues":[]}'}}),
+    JSON.stringify({type:"item.completed",item:{type:"agent_message",id:"b",text:"撤回，测试失败"}}),'{"type":"turn.completed"}'];
+  const res=await new CodexAdapter().runTurn({prompt:"check",mode:"readonly",cwd:".",outputSchema:SCHEMA});
+  expect(res.structured).toBeUndefined();
+  expect(res.text).toBe("撤回，测试失败");
+});
+it("treats an empty terminal failure as authoritative",async()=>{
+  scriptedLines=['{"type":"turn.failed","error":{"message":""}}','{"type":"turn.completed"}'];
+  expect((await new CodexAdapter().runTurn({prompt:"check",mode:"readonly",cwd:"."})).ok).toBe(false);
+});

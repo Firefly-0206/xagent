@@ -35,3 +35,10 @@ it.each(["不进行任何修改，给出分析报告", "请审查这次修改", 
 it.each(["只讨论实现方案","先分析修复方案","Compare ways to implement caching","Discuss fixing this issue"])("keeps consultation read-only: %s",prompt=>{
   expect(routeAuto(prompt).mode).toBe("readonly");
 });
+
+it.each(["查看修改历史","阅读更新日志","别再修复了","评估重构成本","summarize the latest update"])("routes queries and stop requests read-only: %s",prompt=>{
+  expect(routeAuto(prompt).mode).toBe("readonly");
+});
+it.each(["queue add","queue move","queue frobnicate","queue budget calls abc","plan show","plan assign"])("rejects invalid syntax before startup: %s",text=>{
+  expect(()=>parseCli(text.split(" "))).toThrow(/参数/);
+});

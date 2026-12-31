@@ -361,6 +361,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
       const [cmdName, ...restTokens] = raw.trim().split(/\s+/);
       let argText = restTokens.join(" ").trim();
       let cmd = cmdName.toLowerCase();
+      if (cmd==="/queue" || cmd==="/fix") argText=raw.trim().slice(cmdName.length).trim();
       let selection: Selection = {};
       if (["/fix", "/review", "/council", "/team", "/plan"].includes(cmd)) {
         const group = splitSelection(restTokens);
@@ -569,8 +570,11 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
       }
 
       if (cmd === "/clear") {
-        await engine.resetAllSessions();
-        engine.sessions?.detach();
+        setIsBusy(true);
+        try {
+          engine.sessions?.detach();
+          await engine.resetAllSessions();
+        } finally { setIsBusy(false); }
         expanded.current = undefined;
         setTimeline([]);
         appendTimeline({

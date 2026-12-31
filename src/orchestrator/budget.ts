@@ -13,6 +13,8 @@ type Settings = z.infer<typeof budgetSchema>;
 type Meter = { blocked?: boolean; calls: number; tokens: number; missing: number; active: number; queue: Array<() => void> };
 
 interface QueueMeter {
+  entryId:string;
+  paused():boolean;
   limited: boolean;
   canStart(reserve: number): boolean;
   begin(agent: AgentId): void;
@@ -75,6 +77,7 @@ export class TaskBudget {
     else meter.active++;
     try {
       const batch = this.batch.getStore();
+      batch?.paused();
       if (opts.signal?.aborted || !this.canStart(batch && !this.verification.getStore() ? 1 : 0)) {
         if (!opts.signal?.aborted) meter.blocked = true;
         const message = opts.signal?.aborted ? "已取消执行" : batch ? "队列或任务预算不足（预留一次验收）。" : "本次任务预算已达上限，未启动 " + id + "。可调整 /budget 后继续。";
@@ -89,7 +92,7 @@ export class TaskBudget {
       let result: RunTurnResult | undefined;
       try { result = await fn(); return result; }
       finally {
-        if (result?.usage) meter.tokens += result.usage.inputTokens + result.usage.outputTokens;
+        if (result?.usage && !result.usage.tokensUnknown) meter.tokens += result.usage.inputTokens + result.usage.outputTokens;
         else meter.missing++;
         batch?.finish(result);
       }

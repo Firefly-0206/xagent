@@ -32,6 +32,8 @@ export function claudeUsage(result: Record<string, unknown>): TurnUsage | undefi
     reasoningTokens: num(obj(u.output_tokens_details).thinking_tokens),
     costUsd: typeof result.total_cost_usd === "number" ? result.total_cost_usd : undefined,
   };
+  if (usage.costUsd!==undefined && ![u.input_tokens,u.output_tokens,u.cache_read_input_tokens,u.cache_creation_input_tokens]
+      .some(n=>typeof n==="number" && Number.isFinite(n))) usage.tokensUnknown=true;
   return hasAny(usage) ? usage : undefined;
 }
 
@@ -63,6 +65,7 @@ export function addUsage(a: TurnUsage | undefined, b: TurnUsage | undefined): Tu
   if (!a) return b;
   if (!b) return a;
   return {
+    ...(a.tokensUnknown || b.tokensUnknown ? {tokensUnknown:true} : {}),
     inputTokens: a.inputTokens + b.inputTokens,
     cachedInputTokens: a.cachedInputTokens + b.cachedInputTokens,
     outputTokens: a.outputTokens + b.outputTokens,
@@ -87,6 +90,10 @@ export function formatUsage(u: TurnUsage): string {
     `输入 ${formatTokens(u.inputTokens)}${u.cachedInputTokens > 0 ? `（缓存 ${formatTokens(u.cachedInputTokens)}）` : ""}`,
     `输出 ${formatTokens(u.outputTokens)}${u.reasoningTokens > 0 ? `（思考 ${formatTokens(u.reasoningTokens)}）` : ""}`,
   ];
+  if (u.tokensUnknown) {
+    if (!u.inputTokens && !u.outputTokens) parts.length=0;
+    parts.push("Token 用量未知或不完整");
+  }
   if (u.costUsd !== undefined) parts.push(`≈${formatCost(u.costUsd)}`);
   return parts.join(" · ");
 }

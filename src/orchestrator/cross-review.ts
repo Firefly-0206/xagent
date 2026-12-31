@@ -73,7 +73,7 @@ export async function crossReview(ctx: {
             raw = { ...raw, ok: false, text: "", error: "审查操作被拒绝，无法确认审查范围。" };
           }
           const decoded = raw.ok ? raw.structured ?? parseJsonLoose(raw.text) : undefined;
-          const report = parseReviewReport(decoded);
+          const report = review.complete(decoded) ? parseReviewReport(decoded) : undefined;
           if (raw.ok && !report && (review.context || decoded != null || raw.structured !== undefined || /^\s*\{|```json\b|"(?:summary|findings)"\s*:/i.test(raw.text))) {
             raw = { ...raw, ok: false, error: "审查结果不完整或存在冲突，无法确认结论。" };
           }
