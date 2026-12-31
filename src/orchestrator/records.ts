@@ -12,7 +12,7 @@ export const agentId = z.enum(["claude","codex","agy"]);
 
 export class Records<T extends z.infer<typeof identity>> {
   private readonly dir: string;
-  constructor(private root: string, private kind: "plans" | "sessions", private schema: z.ZodType<T>) {
+  constructor(private root: string, private kind: "plans" | "sessions" | "queues" | "reviews", private schema: z.ZodType<T>) {
     this.dir = stateDirectory(root, kind);
   }
   private path(id: string) {

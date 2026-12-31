@@ -12,8 +12,17 @@ export const budgetSchema = z.object({
 type Settings = z.infer<typeof budgetSchema>;
 type Meter = { blocked?: boolean; calls: number; tokens: number; missing: number; active: number; queue: Array<() => void> };
 
+interface QueueMeter {
+  limited: boolean;
+  canStart(reserve: number): boolean;
+  begin(agent: AgentId): void;
+  finish(result?: RunTurnResult): void;
+}
+
 export class TaskBudget {
   private readonly scope = new AsyncLocalStorage<Meter>();
+  readonly batch = new AsyncLocalStorage<QueueMeter>();
+  readonly verification = new AsyncLocalStorage<boolean>();
   private last?: Meter;
   private settings: Settings;
   constructor(config: Settings = {}, private readonly rounds = 1) { this.settings = { ...config }; }
@@ -21,7 +30,7 @@ export class TaskBudget {
   get fixes() { return this.settings.fixes ?? (this.strategy === "eco" ? 0 : this.rounds); }
   get parallel() { return this.settings.parallel ?? (this.strategy === "eco" ? 1 : 5); }
   get callLimit() { return this.settings.calls; }
-  get limited() { return !!(this.settings.calls || this.settings.tokens); }
+  get limited() { return !!(this.batch.getStore()?.limited || this.settings.calls || this.settings.tokens); }
   get lastBlocked() { return this.last?.blocked === true; }
   get blocked() { return this.scope.getStore()?.blocked === true; }
   get active() { return !!this.scope.getStore(); }
@@ -52,9 +61,10 @@ export class TaskBudget {
     return this.label() + "\n并发 " + this.parallel + " · 自动修复 " + this.fixes +
       " 轮 · 每次任务重新计数，Token 达限后停止新调用。配置变更仅本次会话生效。";
   }
-  canStart() {
+  canStart(reserve = 0) {
     const meter = this.scope.getStore();
-    return !meter || ((!this.settings.calls || meter.calls < this.settings.calls) &&
+    if (this.batch.getStore()?.canStart(reserve) === false) return false;
+    return !meter || ((!this.settings.calls || meter.calls + reserve < this.settings.calls) &&
       (!this.settings.tokens || meter.tokens < this.settings.tokens));
   }
   async dispatch(id: AgentId, opts: RunTurnOptions, fn: () => Promise<RunTurnResult>, preflight?: (queued: boolean) => string | undefined): Promise<RunTurnResult> {
@@ -64,21 +74,24 @@ export class TaskBudget {
     if (queued) await new Promise<void>(resolve => meter.queue.push(resolve));
     else meter.active++;
     try {
-      if (opts.signal?.aborted || !this.canStart()) {
+      const batch = this.batch.getStore();
+      if (opts.signal?.aborted || !this.canStart(batch && !this.verification.getStore() ? 1 : 0)) {
         if (!opts.signal?.aborted) meter.blocked = true;
-        const message = opts.signal?.aborted ? "已取消执行" : "本次任务预算已达上限，未启动 " + id + "。可调整 /budget 后继续。";
+        const message = opts.signal?.aborted ? "已取消执行" : batch ? "队列或任务预算不足（预留一次验收）。" : "本次任务预算已达上限，未启动 " + id + "。可调整 /budget 后继续。";
         opts.onEvent?.({ type: "error", agent: id, message });
         return { agent: id, ok: false, notDispatched: true, error: message, text: "", thinking: "", toolCalls: [], durationMs: 0 };
       }
       const unavailable = preflight?.(queued);
       if (unavailable) return { agent:id, ok:false, notDispatched:true, error:unavailable,
         text:"", thinking:"", toolCalls:[], durationMs:0 };
+      batch?.begin(id);
       meter.calls++;
       let result: RunTurnResult | undefined;
       try { result = await fn(); return result; }
       finally {
         if (result?.usage) meter.tokens += result.usage.inputTokens + result.usage.outputTokens;
         else meter.missing++;
+        batch?.finish(result);
       }
     } finally {
       const next = meter.queue.shift();

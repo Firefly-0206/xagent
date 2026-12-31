@@ -5,6 +5,9 @@ export interface SlashCommandSpec {
 }
 
 export const SLASH_COMMANDS: SlashCommandSpec[] = [
+  { command: "/queue", usage: "/queue add [--after ID] 任务 | plan ID | list | start | pause | resume | retry | skip | move | remove | budget", description: "管理项目任务队列" },
+  { command: "/quota", usage: "/quota", description: "查看可用额度、恢复时间和队列预算" },
+  { command: "/fix", usage: "/fix --preview | --high | --all | --report 文件.md", description: "只读核查并生成隔离修复草案" },
   { command: "/plan", usage: "/plan [--agents codex,agy] <任务> | list | show | edit | assign | deps | remove | run | delete", description: "只读规划、编辑和执行保存的计划" },
   { command: "/merge", usage: "/merge <任务ID> [--preview | --confirm 确认码]", description: "预览或交付已验收的隔离提交" },
   { command: "/sessions", usage: "/sessions", description: "查看当前项目的本地会话" },
@@ -58,7 +61,7 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
   },
   {
     command: "/review",
-    usage: "/review [路径或说明]",
+    usage: "/review [路径或说明 | --changed | --staged | --since REF | --last | --task ID | --history]",
     description: "异构交叉代码审查：多模型并行审查 Git 变更/代码并按严重等级去重合并",
   },
   {

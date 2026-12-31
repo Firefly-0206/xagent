@@ -62,6 +62,10 @@ try {
   for (const args of [["merge"], ["merge","--bad"], ["merge","abc","--confirm"],["memory","unknown"],["memory","clear"]]) {
     assert.equal(local(...args).status,2,args.join(" "));
   }
+  assert.match(local("queue","add","smoke").stdout,/pending/);
+  assert.match(local("queue","list").stdout,/smoke/);
+  assert.match(local("review","--history").stdout,/暂无审查/);
+  assert.match(local("fix","--preview").stdout,/没有匹配/);
   assert.match(local("plan", "list").stdout, /plan show/);
   assert.notEqual(local("merge", "0123456789ab", "--preview").status, 0);
   assert.match(local("team", "clean").stdout, /没有可安全清理/);

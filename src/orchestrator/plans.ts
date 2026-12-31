@@ -4,6 +4,7 @@ import { orderedTasks, overlaps, renderTeamPlan } from "./team-plan.js";
 import { agentId, identity, Records } from "./records.js";
 
 const schema = identity.extend({
+  fixBase: z.string().optional(),
   task: z.string().trim().min(1), planner: agentId, agents: z.array(agentId).min(1).max(3),
   plan: TeamPlanSchema, isolated: z.boolean(), started: identity.shape.id.optional(),
 });

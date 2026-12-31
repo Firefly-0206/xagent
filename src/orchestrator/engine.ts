@@ -1,3 +1,4 @@
+import { fixHead, prepareFix } from "./fix.js";
 import { resolveAgyCliModelFlag } from "../models.js";
 import { Sessions } from "./sessions.js";
 import { loadPlan, managePlan, plans, showPlan, type SavedPlan } from "./plans.js";
@@ -37,18 +38,11 @@ import {
   type TeamSubtask,
   type TurnUsage,
 } from "../types.js";
-import { parseJsonLoose } from "../providers/structured.js";
 import { formatResetTime, isQuotaError, parseQuotaReset } from "../providers/quota.js";
 import { firstLine } from "../providers/tool-summary.js";
 import { addUsage } from "../providers/usage.js";
-import {
-  mergeReviewFindings,
-  parseReviewReport,
-  renderMergedReview,
-  renderReviewReport,
-  REVIEW_JSON_SCHEMA,
-  type ReviewReport,
-} from "./review.js";
+import { crossReview } from "./cross-review.js";
+import { queueEstimate } from "./queue.js";
 import { headAndTail, SharedBlackboard } from "./blackboard.js";
 import {
   buildTeamFixPrompt,
@@ -329,6 +323,19 @@ export class OrchestratorEngine {
     return Object.fromEntries(entries.filter(([, v]) => v)) as Partial<Record<AgentId, string>>;
   }
 
+  async quotaReport() {
+    const summaries=await this.getQuotaSummaries();
+    const blocks=this.getQuotaBlocks();
+    const rows=await Promise.all(this.participants().map(async id=>{
+      const block=blocks.find(b=>b.agent===id);
+      if (block) return id+" · 额度耗尽，预计重试 "+block.until.toLocaleString();
+      const {remaining,model}=await this.teamCandidate(id);
+      return id+" · "+model+" · "+(summaries[id] || (remaining===undefined?"剩余额度及恢复时间未知":"剩余 "+remaining+"%"))+
+        (remaining===0?" · 跳过":remaining!==undefined && remaining<=25?" · 低额度，降低优先级":"");
+    }));
+    return [this.agentReport(),...rows,"任务预算 "+this.budget.label(),queueEstimate(this.cwd)].join("\n");
+  }
+
   public getLeadAgent(): AgentId {
     return this.leadAgent;
   }
@@ -336,6 +343,10 @@ export class OrchestratorEngine {
   public setLeadAgent(agent: AgentId): void {
     this.assertAvailable(agent);
     this.leadAgent = agent;
+  }
+
+  endTemporaryGrant() {
+    if (this.access?.singleUse) this.setMode("readonly");
   }
 
   public getMode(): PermissionMode {
@@ -667,162 +678,10 @@ export class OrchestratorEngine {
     signal?: AbortSignal
   ): Promise<RunTurnResult[]> {
     if (!this.budget.active) return this.budget.run(() => this.runCrossReview(scopeArg,callbacks,signal));
-    const available = await this.getAvailableAgents(callbacks, "review");
-    if (available.length === 0) {
-      callbacks?.onSystemNote?.(
-        "当前没有就绪的官方 Agent CLI/SDK，请先运行 `/doctor` 查看配置指引。",
-        "review"
-      );
-      return [];
-    }
-
-    const scopeDesc = scopeArg.trim()
-      ? `目标范围：${scopeArg.trim()}`
-      : "目标范围：当前工作区未提交的 Git 变更（若无 Git 变更则审查核心源码文件）";
-
-    const roleAngles: Record<AgentId, string> = {
-      claude: "重点关注：架构合理性、边界逻辑 Bug、错误处理完整性与可维护性。",
-      codex: "重点关注：并发/异步竞态、安全隐患、输入校验、类型与运行时异常风险。",
-      agy: "重点关注：跨模块接口一致性、性能瓶颈、边缘场景覆盖与改进建议。",
-    };
-
-    callbacks?.onSystemNote?.(
-      `正在启动交叉 Code Review (${available.map((a) => AGENT_META[a].name).join(" + ")})...`,
-      "review"
-    );
-
-    const reviews = await Promise.all(
-      available.map((agent) => {
-        const reviewPrompt = [
-          "请对当前项目执行严格的只读代码审查（Code Review）。",
-          scopeDesc,
-          roleAngles[agent],
-          "请按 CRITICAL / HIGH / MEDIUM / LOW 分级给出每个问题的文件、行号（不确定时为 null）、标题、原因与修复建议；没有发现问题时 findings 为空数组，并在 summary 中说明。",
-          "若无法使用结构化输出，请只输出一个符合上述字段（summary、findings[severity,file,line,title,detail,suggestion]）的 ```json 代码块。",
-        ].join("\n");
-
-        return this.providers[agent]
-          .runTurn({
-            prompt: reviewPrompt,
-            cwd: this.cwd,
-            mode: "readonly",
-            freshSession: true,
-            outputSchema: REVIEW_JSON_SCHEMA,
-            signal,
-            onEvent: withoutAnswerText(callbacks?.onStreamEvent),
-          })
-          .then((raw) => {
-            if (readBlocked(raw)) {
-              raw = { ...raw, ok: false, text: "", error: "审查操作被拒绝，无法确认审查范围。" };
-            }
-            const decoded = raw.ok ? raw.structured ?? parseJsonLoose(raw.text) : undefined;
-            const report = parseReviewReport(decoded);
-            if (raw.ok && !report && (decoded != null || raw.structured !== undefined || /^\s*\{|```json\b|"(?:summary|findings)"\s*:/i.test(raw.text))) {
-              raw = { ...raw, ok: false, error: "审查结果不完整或存在冲突，无法确认结论。" };
-            }
-            // Show a readable report instead of the raw JSON answer.
-            const res: RunTurnResult = {
-              ...raw,
-              text: report ? renderReviewReport(report) : raw.text,
-              notStreamed: true,
-            };
-            callbacks?.onAgentResult?.(res, "review");
-            return { res, report };
-          });
-      })
-    );
-    const results: RunTurnResult[] = reviews.map((r) => r.res);
-
-    const succeeded = results.filter((r) => r.ok && r.text.trim().length > 0);
-    const missing = results.filter(r => !succeeded.includes(r)).map(r => AGENT_META[r.agent].name);
-    const warning = missing.length ? "未完成审查：" + missing.join("、") + "。以下结论仅基于成功返回的报告。\n\n" : "";
-    if (warning) callbacks?.onSystemNote?.(warning.trim(), "review");
-    const structuredReports = reviews.filter(
-      (r): r is { res: RunTurnResult; report: ReviewReport } => r.res.ok && r.report !== undefined
-    );
-
-    if (succeeded.length === 1 && !signal?.aborted) {
-      const only = succeeded[0];
-      this.blackboard.recordTurn(only.agent, "[Review] " + scopeDesc, warning + only.text, { inNativeSession: false });
-    }
-
-    // Every reviewer answered in the schema: merge in code, no extra model call.
-    if (succeeded.length >= 2 && structuredReports.length === succeeded.length && !signal?.aborted) {
-      const reports = structuredReports.map((r) => ({ agent: r.res.agent, report: r.report }));
-      const text = warning + renderMergedReview(mergeReviewFindings(reports), reports);
-      const owner = succeeded.some(r => r.agent === this.leadAgent) ? this.leadAgent : succeeded[0].agent;
-      const merged: RunTurnResult = {
-        agent: owner,
-        modelUsed: "xagent 代码合并（未调用模型）",
-        ok: true,
-        notStreamed: true,
-        text,
-        thinking: "",
-        toolCalls: [],
-        durationMs: 0,
-      };
-      this.blackboard.recordTurn(owner, `[Review] ${scopeDesc}`, text, { inNativeSession: false });
-      callbacks?.onAgentResult?.(merged, "review-summary");
-      results.push(merged);
-      return results;
-    }
-
-    if (succeeded.length >= 2 && !signal?.aborted && (this.budget.strategy === "eco" || !this.budget.canStart())) {
-      for (const r of succeeded) this.blackboard.recordTurn(r.agent, "[Review] " + scopeDesc, r.text, { inNativeSession:false });
-      callbacks?.onSystemNote?.("按预算保留各助手原文，跳过额外汇总调用。", "review");
-      return results;
-    }
-    if (succeeded.length >= 2 && !signal?.aborted) {
-      const unstructured = succeeded
-        .filter((r) => !structuredReports.some((sr) => sr.res === r))
-        .map((r) => AGENT_META[r.agent].name);
-      callbacks?.onSystemNote?.(
-        `${unstructured.join("、")} 没有按要求的结构给出审查结果，改由模型合并（会多调用一次模型）。`,
-        "review"
-      );
-      const synthesizer = succeeded.some(r => r.agent === this.leadAgent)
-        ? this.leadAgent
-        : succeeded[0].agent;
-
-      callbacks?.onSystemNote?.(
-        `正在由 ${AGENT_META[synthesizer].name} 去重合并交叉审查报告...`,
-        "review-summary"
-      );
-
-      const mergePrompt = [
-        `请将以下多模型独立 Code Review 报告去重合并为一份结构清晰的最终审查清单（${scopeDesc}）：`,
-        ...succeeded.map(
-          (r) => `\n=== Reviewer: ${AGENT_META[r.agent].name} ===\n${headAndTail(r.text, 4000)}`
-        ),
-        "\n输出要求：按严重程度排序，标注是由哪几个模型共同发现或单独发现的问题，并给出具体修复优先级。",
-      ].join("\n");
-
-      const merged = await this.providers[synthesizer].runTurn({
-        prompt: mergePrompt,
-        cwd: this.cwd,
-        mode: "readonly",
-        freshSession: true,
-        signal,
-        onEvent: callbacks?.onStreamEvent,
-      });
-
-      if (merged.ok && merged.text.trim().length > 0) {
-        if (warning) merged.text = warning + merged.text;
-        this.blackboard.recordTurn(
-          synthesizer,
-          `[Review] ${scopeDesc}`,
-          merged.text,
-          { inNativeSession: false }
-        );
-      } else {
-        for (const r of succeeded) this.blackboard.recordTurn(r.agent, "[Review] " + scopeDesc,
-          warning + r.text, { inNativeSession: false });
-      }
-      callbacks?.onAgentResult?.(merged, "review-summary");
-      results.push(merged);
-    }
-
-    return results;
+    return crossReview({
+      cwd:this.cwd, providers:this.providers, leadAgent:this.leadAgent, budget:this.budget,
+      blackboard:this.blackboard, ready:()=>this.getAvailableAgents(callbacks,"review"),
+    },scopeArg,callbacks,signal);
   }
 
   public listTeamTasks(id = ""): string {
@@ -847,6 +706,11 @@ export class OrchestratorEngine {
       signal,
       onEvent: withoutAnswerText(callbacks?.onStreamEvent),
     }, opts => this.providers[planner].runTurn(opts));
+  }
+
+  async fixCommand(input:string,callbacks?:OrchestratorCallbacks,signal?:AbortSignal) {
+    return this.budget.run(()=>prepareFix(this.cwd,input,()=>this.getAvailableAgents(callbacks,"team-plan"),
+      this.leadAgent,this.providers,callbacks,signal));
   }
 
   public async planCommand(task: string, callbacks?: OrchestratorCallbacks, signal?: AbortSignal, literal = false):
@@ -918,6 +782,9 @@ export class OrchestratorEngine {
         task = saved.task;
       }
       const state = restore ? store.claim(restore.action, restore.id) : store.create(task, this.useWorktree);
+      if (saved?.fixBase) state.fixBase=saved.fixBase;
+      if (state.fixBase && (!state.isolated || fixHead(this.cwd)!==state.fixBase))
+        throw Error("修复基线已变化，请重新核查。");
       if (!restore && this.scope.getStore()) state.selectedAgents = [...this.scope.getStore()!];
       if (state.isolated !== this.useWorktree) {
         throw new Error("请先恢复原任务的隔离设置 /worktree " + (state.isolated ? "on" : "off"));
@@ -978,6 +845,11 @@ export class OrchestratorEngine {
       if (state.isolated && state.branches.length) {
         callbacks?.onSystemNote?.(`查看隔离分支：/diff ${state.id}。/undo 不会删除分支。`, "team");
       }
+      if (state.fixBase) callbacks?.onSystemNote?.([
+        "修复报告 · "+state.id+" · "+(ok?"复验通过":"未通过："+(state.reason || "请检查验收记录")),
+        ...state.plan!.subtasks.map(t=>t.title+" · "+(state.replies["exec:"+t.id]?"已执行":"未完成")),
+        ok?"/diff "+state.id+" · /merge "+state.id+" --preview · 合并后请 /review --last":"/tasks "+state.id,
+      ].join("\n"),"team");
       if (ok && state.issues.length) {
         try {
           const count = this.memory.suggest([...(state.earlierIssues ?? []), ...state.issues]);
@@ -1013,6 +885,12 @@ export class OrchestratorEngine {
         }
       }
       const eligible = candidates.filter(c => c.remaining !== 0);
+      if (!eligible.length) {
+        for (const c of candidates) {
+          const until=this.providers[c.id].getCachedQuotaReset?.(c.model==="default"?undefined:c.model);
+          if (until && until.getTime()>Date.now()) this.quotaBlocks.set(c.id,{until,message:"本地额度已用完"});
+        }
+      }
       available = eligible.map(c => c.id);
       scheduler = new TeamScheduler(eligible, store.recentAttempts(), this.preferences, notify);
     }
@@ -1189,7 +1067,7 @@ export class OrchestratorEngine {
       store.save(state);
       const { ready, body, addDirs } = await buildRequest(state.outstanding?.length ? state.outstanding : state.issues);
       if (signal?.aborted) return false;
-      const reviewer = await this.pickTeamReviewer(subtasks, scheduler);
+      const reviewer = await this.pickTeamReviewer(subtasks, scheduler, state.fixBase ? state.selectedAgents?.length : undefined);
       if (!reviewer) {
         state.reason = "暂无可用验收 Agent，稍后可从验收阶段恢复。";
         callbacks?.onSystemNote?.(state.reason, "team-verify");
@@ -1197,7 +1075,7 @@ export class OrchestratorEngine {
       }
       callbacks?.onTeamEvent?.({ type: "phase", phase: "验收", agent: reviewer, round: state.round });
       if (!ready) state.reason ??= "执行或集成未通过";
-      const verdict = await this.runTeamVerify(task, subtasks, reviewer, body, addDirs, state.round, ready, state, callbacks, signal);
+      const verdict = await this.budget.verification.run(true, () => this.runTeamVerify(task, subtasks, reviewer, body, addDirs, state.round, ready, state, callbacks, signal));
       callbacks?.onTeamEvent?.({ type: "verdict", blocked: !ready, issues: verdict ? issuesToFix(verdict).length : undefined });
       if (!verdict || signal?.aborted) {
         state.reason ??= "验收未返回有效结果";
@@ -1233,8 +1111,12 @@ export class OrchestratorEngine {
   }
 
   /** A different model family than the main coder, if one is available. */
-  private async pickTeamReviewer(subtasks: TeamSubtask[], scheduler?: TeamScheduler): Promise<AgentId | undefined> {
+  private async pickTeamReviewer(subtasks: TeamSubtask[], scheduler?: TeamScheduler, independent?:number): Promise<AgentId | undefined> {
     const available = (await this.getAvailableAgents()).filter(id => !scheduler || scheduler.candidates.some(c => c.id === id));
+    if (independent) {
+      const other=available.find(id=>subtasks.every(s=>s.assignee!==id));
+      if (other || independent>1) return other;
+    }
     const preferred = this.config.roles?.reviewer;
     if (preferred && preferred !== "auto" && available.includes(preferred)) return preferred;
     return available.find(id => !subtasks.some(sub => sub.assignee === id))
@@ -1297,7 +1179,8 @@ export class OrchestratorEngine {
       callbacks?.onSystemNote?.("复用已完成步骤 " + key, "team");
       return { agent: sub.assignee, ok: true, text: state.replies[key], thinking: "", toolCalls: [], durationMs: 0 };
     }
-    if (state.started.includes(key)) {
+    const alreadyStarted=state.started.includes(key);
+    if (alreadyStarted) {
       options.prompt += "\n这是一次断点恢复，请先检查工作区和 Git 中已完成的部分，保留已有改动，仅补齐尚未完成的工作。";
     } else {
       state.started.push(key);
@@ -1359,6 +1242,10 @@ export class OrchestratorEngine {
       const reason = result.notDispatched && blocked().has(sub.assignee) ? "排队期间执行端不可用"
         : state.isolated && !result.notDispatched ? handoffReason(result) : undefined;
       if (reason && replace(reason)) result = await attempt();
+    }
+    if (result.notDispatched && !alreadyStarted) {
+      state.started=state.started.filter(k=>k!==key);
+      store.save(state);
     }
     const problem = describeTurnProblem(result);
     if (problem) state.reason = sub.title + " · " + problem;
@@ -1725,7 +1612,8 @@ export class OrchestratorEngine {
     );
 
     const verifyRes = await observeTeamTurn(callbacks?.onTeamEvent, {
-      prompt: [`原始需求：\n${task}\n`, ...bodyLines, ...teamVerifyInstructions(subtasks)].join("\n"),
+      prompt: [`原始需求：\n${task}\n`, ...bodyLines, ...teamVerifyInstructions(subtasks),
+        state.fixBase ? "逐项复验并在 notes 中用 [步骤ID] 记录证据，例如 [F1] 测试结果。未验证或未修复项必须列为 must_fix。":""].join("\n"),
       outputSchema: teamVerifyJsonSchema(subtasks.map((s) => s.id)),
       cwd: this.cwd,
       addDirs,
@@ -1759,6 +1647,12 @@ export class OrchestratorEngine {
       return undefined;
     }
     const verdict = verifyRes.ok ? extractTeamVerdict(verifyRes.structured, verifyRes.text, subtasks) : undefined;
+    if (state.fixBase && verdict && !issuesToFix(verdict).length &&
+        (!state.branches.some(b=>b.tip) || subtasks.some(t=>!verdict.notes.includes("["+t.id+"]")))) {
+      state.reason="缺少修复提交或逐项复验证据。";
+      callbacks?.onSystemNote?.(state.reason,"team-verify");
+      return undefined;
+    }
     const shown = !ready && verdict && !issuesToFix(verdict).length
       ? "验收未通过：执行、提交、集成检查或差异完整性存在阻塞。模型未报告额外必修项。"
       : verdict ? renderTeamVerdict(verdict, subtasks) : verifyRes.text;

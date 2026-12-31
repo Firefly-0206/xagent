@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { mergeTeam } from "./orchestrator/merge.js";
+import { queueCommand } from "./orchestrator/queue.js";
 import { executionId } from "./orchestrator/plans.js";
 import { AGENTS, editRoster, selectAgents } from "./agents.js";
 import { MODEL_CATALOG } from "./models.js";
@@ -47,6 +48,11 @@ ${chalk.bold("用法:")}
     --stdin 或 -                   在问题后附加标准输入（UTF-8，最多 1 MiB）
     --json                         输出单个 JSON 对象
   xagent council "<prompt>"        已启用助手并行会诊并输出首席架构师汇总共识
+  xagent queue [add 任务 | plan ID | start | pause | resume | retry | skip | list]
+  xagent queue budget calls|tokens N · move ID 位置 · remove ID
+  xagent quota                     本地额度及队列预算
+  xagent fix [--preview | --high | --all | --report 文件.md]
+  xagent review [--changed | --staged | --since REF | --last | --task ID | --history]
   xagent review [scope]            启动多模型异构交叉 Code Review
   xagent budget | usage [today|week|month|project]
   --budget eco|balanced|quality --max-calls N --max-tokens N --parallel N --fixes N
@@ -287,6 +293,17 @@ async function main(): Promise<void> {
           controller.signal, { modelOverride: ask.modelOverride, effortOverride: ask.effortOverride });
         if (ask.json) response = answerJson(result, controller.signal.aborted, notes);
         passed = result.ok;
+      } else if (sub === "quota") {
+        console.log(terminalText(await engine.quotaReport()));
+        passed = true;
+      } else if (sub === "queue") {
+        const result=await queueCommand(cwd,engine,task,printer,controller.signal);
+        console.log(terminalText(result.content));
+        passed=result.ok;
+      } else if (sub === "fix") {
+        const result=await engine.withAgents(parsed.selection,()=>engine.fixCommand(task,printer,controller.signal));
+        console.log(terminalText(result.content));
+        passed=true;
       } else if (sub === "review" || sub === "council") {
         const results = await engine.withAgents(parsed.selection, () => sub === "review"
           ? engine.runCrossReview(task, printer, controller.signal)

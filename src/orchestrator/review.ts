@@ -33,7 +33,7 @@ export const REVIEW_JSON_SCHEMA: Record<string, unknown> = {
   additionalProperties: false,
 };
 
-const FindingSchema = z.object({
+export const FindingSchema = z.object({
   severity: z.enum(SEVERITIES),
   file: z.string(),
   line: z.number().int().nullable(),

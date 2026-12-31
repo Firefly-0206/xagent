@@ -8,6 +8,46 @@
 - **OpenAI Codex**（复用本地 ChatGPT Plus / Pro 订阅额度）
 - **Google Antigravity**（复用本地 Antigravity 订阅额度，支持官方 `google-antigravity` Python SDK 与 `agy` CLI）
 
+## 持续开发与复验（v1.7.0）
+
+交互命令也能在 Shell 中使用，把开头的 `/` 换成 `xagent ` 即可。下列示例中的 ID 请换成实际输出。
+
+### 让任务依次执行
+
+```text
+/queue add 修复导出文件的编码
+/queue add --after <前置队列ID> 为导出接口补回归测试
+/queue plan <已编辑的计划ID>
+/queue budget calls 12
+/queue budget tokens 100000
+/quota
+/queue start
+```
+
+- `/queue` 或 `/queue list` 查看状态、队列 ID、关联的团队任务 ID、助手和用量。用 `/queue move <队列ID> 1` 调整待办顺序，`/queue remove <队列ID>` 移除待办或已结束的条目。草案按入队时的版本执行，改过后需要重新入队。
+- 前台串行执行，任务内部沿用团队工作流。Esc 或另一终端的 `xagent queue pause` 请求中断。重启后手动 `/queue resume`。失败时核查 `/tasks <任务ID>`，再选择 `/queue retry` 补做或 `/queue skip` 跳过队首。可能已经写入但没有完成记录的步骤须显式重试。不会自动撤销部分写入。
+- 每项都检查权限和隔离设置。一次授权仅覆盖一项。隔离任务从当前 HEAD 开始，独立任务之间不会自动共享提交。依赖项用 `--after`，前置隔离任务需先手动 `/merge`，再继续队列。多个独立任务若从同一基线开始，合并首项后其余项可能需要重新集成和验收。
+- `/budget` 限制单项，`/queue budget` 限制累计值，0 取消对应上限。移除条目保留累计消耗。每次派发前计调用次数，为验收预留一次。Token 仅统计助手返回的用量，未知的单列，已启动的调用可能超出上限。
+- `/quota` 汇总助手状态、客户端提供的剩余额度和队列预算。未提供百分比时显示未知。智能调度降低低额度候选的优先级。额度耗尽后按提示手动恢复，未提供重置时间的限额错误默认等 30 分钟再试。预计重试时间不保证额度已恢复。
+
+### 从增量审查到修复
+
+| 命令 | 范围或行为 |
+| --- | --- |
+| `/review --changed` | 相对 HEAD 的工作区变更，含未忽略的新文件 |
+| `/review --staged` | 暂存区变更 |
+| `/review --since v1.6.0` | 指定提交到 HEAD 的已提交变更 |
+| `/review --task <任务ID>` | 已验收隔离任务的基线与试合并提交之间的差异 |
+| `/review --last` | 与上次成功的 --changed 或 --last 快照相比，提交变化也算。首次按 --changed 处理 |
+| `/review --history` | 最近记录及问题状态 |
+| `/fix --preview` | 本地列出未关闭的问题 |
+| `/fix --high` 或 `/fix --all` | 只读核查严重和高优先级问题或全部未关闭问题 |
+| `/fix --report BUG_REPORT.md` | 发送项目内 Markdown 给只读助手核查，限 80,000 字节，请先移除敏感信息 |
+
+增量审查从 Git 根目录启动。范围为空不调用模型。工作区快照保存路径和内容指纹，问题描述可能包含代码。部分审查、无法解析的结果不会推进基线。仅在工作区复查覆盖该文件且所有返回报告都明确确认修复时关闭旧问题。暂存区和隔离分支的验收不会自动关闭工作区问题。超大补丁请拆分后审查。
+
+修复前先提交涉及的源码，核查结果需要能定位到 HEAD 中的文件和行号。外部报告中的命令不会直接派发给写入助手。请检查模型生成的描述，按需用 `/plan edit` 编辑。使用 `/worktree on` 和 `/plan run <计划ID>` 确认执行。多助手修复保留独立验收者，只有一位时明确自审。验收通过后用 `/diff` 和 `/merge <任务ID> --preview` 核对，再确认合并。合并后运行 `/review --last` 复查。队列及审查历史按项目存于本机 `~/.xagent/queues` 与 `~/.xagent/reviews`。
+
 ## v1.6.1 安全与兼容性说明
 
 - `/undo` 预览列出所有路径。确认时会复查 Git 索引标记和暂存状态，在工作区外保存即将被覆盖或移除的文件，校验副本后才执行撤销。旧版回退点缺少新索引信息时请通过 `/diff` 核对并手动恢复。
@@ -130,12 +170,12 @@ xagent doctor
 - 卸载请运行 `npm uninstall -g @firefly26/xagent-cli`。
 - `xagent update --check` 查询 [GitHub 正式版](https://github.com/Firefly-0206/xagent/releases)，不会自动安装。
 
-### 从 GitHub 附件安装 v1.6.1（可选）
+### 从 GitHub 附件安装 v1.7.0（可选）
 
-从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.6.1) 下载 `firefly26-xagent-cli-1.6.1.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
+从 [GitHub Releases](https://github.com/Firefly-0206/xagent/releases/tag/v1.7.0) 下载 `firefly26-xagent-cli-1.7.0.tgz` 和 `SHA256SUMS`，按[发布清单](docs/release.md)核对 SHA-256，再在附件目录执行以下命令。
 
 ```bash
-npm install -g ./firefly26-xagent-cli-1.6.1.tgz
+npm install -g ./firefly26-xagent-cli-1.7.0.tgz
 xagent --version
 xagent --help
 xagent doctor

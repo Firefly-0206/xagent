@@ -1,3 +1,4 @@
+import { queueCommand } from "../orchestrator/queue.js";
 import { mergeTeam } from "../orchestrator/merge.js";
 import { executionId } from "../orchestrator/plans.js";
 import { AgentPicker } from "./AgentPicker.js";
@@ -117,6 +118,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
   const [pending, setPending] = useState<string>();
   const [seed, setSeed] = useState<{ text: string }>();
   const expanded = useRef<string>();
+  const [queueSummary,setQueueSummary]=useState("");
   const [meter, setMeter] = useState("");
   useEffect(() => {
     if (!isBusy) return;
@@ -360,7 +362,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
       let argText = restTokens.join(" ").trim();
       let cmd = cmdName.toLowerCase();
       let selection: Selection = {};
-      if (["/review", "/council", "/team", "/plan"].includes(cmd)) {
+      if (["/fix", "/review", "/council", "/team", "/plan"].includes(cmd)) {
         const group = splitSelection(restTokens);
         selection = group.selection;
         const clean = cmd === "/team" && group.rest[0] === "clean" && (group.rest.length === 1 || group.rest[1].startsWith("-"));
@@ -368,11 +370,12 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         if (clean && (selection.agents || selection.preset)) throw Error("清理不支持助手选择。");
         const stop = group.rest.indexOf("--");
         literalPlan = cmd === "/plan" && stop === 0;
-        if (!clean && group.rest.slice(0, stop < 0 ? undefined : stop).some(t => t.startsWith("--")))
+        if (!clean && cmd!=="/review" && cmd!=="/fix" && group.rest.slice(0, stop < 0 ? undefined : stop).some(t => t.startsWith("--")))
           throw Error("未知选项，请使用 --agents 或 --preset，正文以 -- 分隔。");
         const offset = 1 + restTokens.length - group.rest.length + Number(group.rest[0] === "--");
         const start = [...raw.matchAll(/\S+/g)][offset]?.index;
         argText = start === undefined ? "" : raw.slice(start).trimEnd();
+        if (cmd==="/review" && stop===0 && argText.startsWith("--")) argText="用户范围："+argText;
         if (stop > 0) argText = argText.replace(/(^|\s)--(?:[ \t]|$|(?=\s))/, "$1").trimEnd();
       }
       if (cmd === "/merge") {
@@ -395,12 +398,19 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
       }
       if (literalPlan && !argText) throw Error("请在 /plan -- 后输入规划正文。");
       const draft = cmd === "/plan" && !literalPlan ? executionId(argText) : undefined;
-      if (cmd === "/plan" && !draft) {
+      if (cmd === "/quota") {
+        if (argText) throw Error("用法 /quota");
+        appendTimeline({role:"system",content:await engine.quotaReport()});
+        return;
+      }
+      if (cmd === "/fix" || cmd === "/plan" && !draft) {
         const controller = new AbortController();
         abortRef.current = controller;
         setIsBusy(true);
         try {
-          const result = await engine.withAgents(selection, () => engine.planCommand(argText,
+          const result = await engine.withAgents(selection, () => cmd==="/fix" ?
+            engine.fixCommand(argText,{ onSystemNote: handleSystemNote, onStreamEvent: handleStreamEvent },controller.signal) :
+            engine.planCommand(argText,
             { onSystemNote: handleSystemNote, onStreamEvent: handleStreamEvent }, controller.signal,literalPlan));
           appendTimeline({ role: "system", content: result.content });
           setPending(result.pending);
@@ -948,7 +958,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
         appendTimeline({ role: "system", content: engine.listTeamTasks(argText) });
         return;
       }
-      if (cmd === "/team" || cmd === "/resume" || cmd === "/retry") {
+      if (cmd === "/queue" || cmd === "/team" || cmd === "/resume" || cmd === "/retry") {
         if (cmd === "/team" && !argText) {
           appendTimeline({
             role: "system",
@@ -970,25 +980,32 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
                 handleSystemNote(event.text.trim().slice(8).trim());
               }
             },
+            onQueueProgress:setQueueSummary,
             onTeamEvent: (event: TeamEvent) => {
+              if (event.type==="start") snapshot=initialProgress();
               snapshot = updateProgress(snapshot, event);
               setTeam(snapshot);
             },
             onSystemNote: handleSystemNote,
             onAgentResult: handleAgentResult,
           };
-          if (cmd === "/team") {
+          if (cmd === "/queue") {
+            const result=await queueCommand(cwd,engine,argText,callbacks,controller.signal);
+            appendTimeline({role:"system",content:result.content,isError:!result.ok});
+            passed=result.ok;
+          } else if (cmd === "/team") {
             passed = await engine.withAgents(selection, () => engine.runTeamWorkflow(argText, callbacks, controller.signal, undefined, draft));
           } else {
             passed = await engine.resumeTeamWorkflow(cmd === "/retry" ? "retry" : "resume", argText, callbacks, controller.signal);
           }
         } finally {
-          if (snapshot.id) {
+          if (snapshot.id && cmd!=="/queue") {
             const status = passed ? "已完成" : controller.signal.aborted || engine.budget?.lastBlocked ? "已暂停" : "未通过";
             lastTeamSummary.current = teamSummary(snapshot, status) +
               (!passed ? "\n恢复任务 /resume " + snapshot.id : "");
             appendTimeline({ role: "system", workflowTag: "team", content: lastTeamSummary.current, isError: status === "未通过" });
           }
+          setQueueSummary("");
           setTeam(undefined);
           setMode(engine.getMode());
           setStopping(false);
@@ -1037,7 +1054,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
 
       if (/^\/[^\s/]+(?:\s|$)/.test(input)) {
         void runSlashCommand(input).catch(reportError).finally(() => {
-          if (/^\/(team|auto|council|review|plan|resume|retry)\b/i.test(input)) checkpoint();
+          if (/^\/(team|auto|council|review|queue|fix|plan|resume|retry)\b/i.test(input)) checkpoint();
           setStopping(false);
         });
         return;
@@ -1181,6 +1198,7 @@ export const App: React.FC<AppProps> = ({ cwd, engine, access }) => {
           onClose={() => setShowModelPicker(false)}
         />
       )}
+      {team && queueSummary && <Text color="cyan" wrap="truncate">{queueSummary}</Text>}
       {isBusy && meter && <Text dimColor>{meter}</Text>}
       {pending && <Text color="cyan">Enter 执行 · E 编辑 · Esc {pending.startsWith("/plan ") ? "保留草案" : "取消"}</Text>}
       <PromptInput

@@ -35,6 +35,7 @@ const checkpoint = z.object({
   pid: z.number().int().positive(),
   isolated: z.boolean(),
   workspaceBranch: z.string().optional(),
+  fixBase: commit.optional(),
   verifiedHead: commit.optional(),
   detachedHead: commit.optional(),
   selectedAgents: z.array(agent).min(1).max(3).optional(),

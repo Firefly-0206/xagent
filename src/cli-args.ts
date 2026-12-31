@@ -5,7 +5,7 @@ import type { AgentId, EffortLevel, PermissionMode } from "./types.js";
 
 export class UsageError extends Error {}
 
-const commands = ["plan", "merge","budget", "usage", "agents", "models", "trust", "diff", "undo", "doctor", "auto", "ask", "review", "council", "team", "tasks", "resume", "retry",
+const commands = ["queue","quota","fix","plan", "merge","budget", "usage", "agents", "models", "trust", "diff", "undo", "doctor", "auto", "ask", "review", "council", "team", "tasks", "resume", "retry",
   "update", "scheduler", "memory", "migrate", "mcp-install", "mcp-server"];
 
 function parseAsk(args: string[], piped: boolean) {
@@ -78,14 +78,14 @@ export function parseCli(argv: string[], piped = false) {
   // Validate adjacency before removing cross-command options.
   const valueFlags = new Set(["--budget","--max-calls","--max-tokens","--parallel","--fixes","--agents","--preset","--confirm"]);
   if (argv[0] === "ask") for (const f of ["--model","--effort","--agent","-a","--mode","-m"]) valueFlags.add(f);
-  if (["ask","auto","team","plan","council","review","resume","retry","undo"].includes(argv[0])) {
+  if (["ask","auto","team","plan","fix","council","review","resume","retry","undo"].includes(argv[0])) {
     for (let i = 1; i < (end < 0 ? argv.length : end); i++) {
       if (valueFlags.has(argv[i]) && (!argv[i+1]?.trim() || argv[i+1].startsWith("-"))) {
         throw new UsageError(argv[i] + " 缺少有效参数。");
       }
     }
   }
-  const once = ["ask", "auto", "team", "plan", "resume", "retry", "undo"].includes(argv[0]) &&
+  const once = ["ask", "auto", "queue", "team", "plan", "resume", "retry", "undo"].includes(argv[0]) &&
     argv.slice(0, end < 0 ? argv.length : end).includes("--allow-once");
   const input = [...argv];
   if (once) input.splice(input.indexOf("--allow-once"), 1);
@@ -93,7 +93,7 @@ export function parseCli(argv: string[], piped = false) {
   if (preview) input.splice(input.indexOf("--preview"), 1);
   if (preview && once) throw new UsageError("预览不接受 --allow-once。");
   const overrides: Record<string,string | number> = {};
-  if (["ask","auto","team","plan","council","review","resume","retry"].includes(input[0])) {
+  if (["ask","auto","team","plan","fix","council","review","resume","retry"].includes(input[0])) {
     const flags = new Map([["--budget","strategy"],["--max-calls","calls"],["--max-tokens","tokens"],["--parallel","parallel"],["--fixes","fixes"]]);
     for (let i = 1; i < input.length && input[i] !== "--"; i++) {
       const key = flags.get(input[i]);
@@ -107,7 +107,7 @@ export function parseCli(argv: string[], piped = false) {
   const budget = budgetSchema.safeParse(overrides);
   if (!budget.success) throw new UsageError("预算策略或数值超出范围。");
   let selection = {};
-  if (["team", "plan", "council", "review"].includes(input[0])) {
+  if (["team", "plan", "fix", "council", "review"].includes(input[0])) {
     try {
       const parsed = splitSelection(input.slice(1));
       selection = parsed.selection;
@@ -122,6 +122,8 @@ export function parseCli(argv: string[], piped = false) {
   if (literalPlan && (!parsed.args.join(" ").trim() || once)) throw new UsageError("plan -- 后需要只读规划正文。");
   if (once && parsed.sub === "plan" && !/^run [a-f0-9]{12}$/.test(parsed.args.join(" ")))
     throw new UsageError("仅 plan run <ID> 可使用 --allow-once。");
+  if (once && parsed.sub==="queue" && !/^(start|retry|resume)$/.test(parsed.args.join(" ")))
+    throw new UsageError("仅 queue start|resume|retry 可使用 --allow-once。");
   if (once && parsed.sub === "undo" && parsed.args[0] !== "--confirm") {
     throw new UsageError("请先执行 xagent undo，查看确认 ID。");
   }
@@ -134,6 +136,18 @@ export function parseCli(argv: string[], piped = false) {
 function parseCommand(argv: string[], piped: boolean) {
   const [sub, ...args] = argv;
   if (sub !== undefined && !commands.includes(sub)) throw new UsageError(`未知命令 ${sub}，请运行 xagent --help。`);
+  if (sub==="review" && ["--changed","--staged","--last","--task","--since","--history"].includes(args[0])) {
+    if (!/^--(changed|last|staged|since [^-\s]\S*|task [a-f0-9]{12}|history)$/.test(args.join(" ")))
+      throw new UsageError("审查范围参数无效。");
+    return {sub,args};
+  }
+  if (sub==="review" && args[0]==="--" && args[1]?.startsWith("--")) args[1]="用户范围："+args[1];
+  if (sub==="fix" || sub==="queue") {
+    if (sub==="fix" && args.length && !/^--(all|preview|high|report .+)$/.test(args.join(" "))) throw new UsageError("修复参数无效。");
+    if (sub==="queue" && args.some((v,i)=>v.startsWith("--") && !(v==="--after" && i===1 && ["add","plan"].includes(args[0]))))
+      throw new UsageError("队列参数无效。");
+    return {sub,args};
+  }
   if (sub === "merge") {
     if (!/^[a-f0-9]{12}$/.test(args[0]) || !(args.length === 1 || args.length === 2 && args[1] === "--preview" ||
         args.length === 3 && args[1] === "--confirm" && /^[a-f0-9]{12}$/.test(args[2])))
@@ -168,7 +182,7 @@ function parseCommand(argv: string[], piped: boolean) {
     const option = args.slice(0, separator < 0 ? args.length : separator).find(v => v.startsWith("-"));
     if (option) throw new UsageError(`${sub} 不支持选项 ${option}。以 - 开头的正文请放在 -- 后。`);
     if (separator >= 0) args.splice(separator, 1);
-    if (["doctor", "scheduler", "mcp-install", "mcp-server"].includes(sub) && args.length) {
+    if (["quota", "doctor", "scheduler", "mcp-install", "mcp-server"].includes(sub) && args.length) {
       throw new UsageError(`用法：xagent ${sub}`);
     }
     if (["diff", "tasks", "resume", "retry"].includes(sub) && (args.length > 1 || args[0]?.trim() === "")) {

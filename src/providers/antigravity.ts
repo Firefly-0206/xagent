@@ -102,6 +102,14 @@ export class AntigravityAdapter implements ProviderAdapter {
     return windows;
   }
 
+  public getCachedQuotaReset(selected?: string): Date | undefined {
+    if (!this.usageCache || Date.now()-this.usageCache.at>=30_000) return;
+    const group=agyModelGroup(selected ?? this.activeModel);
+    if (!group) return;
+    const status=agyGroupStatus(this.usageCache.windows,group);
+    return status.exhausted ? status.resetsAt : undefined;
+  }
+
   public async getRemainingQuotaPct(selected?: string): Promise<number | undefined> {
     const bin = resolveAgyBinary(this.configuredAgyBinary);
     if (!bin) return undefined;

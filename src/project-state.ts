@@ -7,9 +7,9 @@ import type { ProjectAccess } from "./project-access.js";
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 type Store = "memory" | "tasks";
 
-type Kind = Store | "sessions" | "plans";
+type Kind = Store | "sessions" | "plans" | "queues" | "reviews";
 function base(kind: Kind) {
-  if (kind === "plans" || kind === "sessions") return process.env["XAGENT_" + kind.toUpperCase() + "_DIR"] ||
+  if (kind !== "memory" && kind !== "tasks") return process.env["XAGENT_" + kind.toUpperCase() + "_DIR"] ||
     join(process.env.XAGENT_TASKS_DIR || join(homedir(), ".xagent"), kind);
   return process.env[kind === "tasks" ? "XAGENT_TASKS_DIR" : "XAGENT_MEMORY_DIR"] ||
     join(homedir(), ".xagent", kind);
